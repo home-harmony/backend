@@ -167,21 +167,21 @@ pub async fn normalize_legacy_other_roles(pool: &PgPool) -> Result<u64> {
 /// Set `use_async = true` on Aurora DSQL (`ALTER TABLE ASYNC ... VALIDATE CONSTRAINT`)
 /// and `false` on standard PostgreSQL 16.
 pub async fn validate_role_check_constraints(pool: &PgPool, use_async: bool) -> Result<()> {
-    let prefix = if use_async {
-        "ALTER TABLE ASYNC"
+    let (members_sql, invites_sql) = if use_async {
+        (
+            "ALTER TABLE ASYNC family_members VALIDATE CONSTRAINT family_members_role_check",
+            "ALTER TABLE ASYNC family_invite_tokens VALIDATE CONSTRAINT family_invite_tokens_role_check",
+        )
     } else {
-        "ALTER TABLE"
+        (
+            "ALTER TABLE family_members VALIDATE CONSTRAINT family_members_role_check",
+            "ALTER TABLE family_invite_tokens VALIDATE CONSTRAINT family_invite_tokens_role_check",
+        )
     };
-    let members_sql = format!(
-        "{prefix} family_members VALIDATE CONSTRAINT family_members_role_check"
-    );
-    let invites_sql = format!(
-        "{prefix} family_invite_tokens VALIDATE CONSTRAINT family_invite_tokens_role_check"
-    );
     let occ = OCCRetryConfig::default();
     retry_on_occ(&occ, || async {
-        sqlx::query(&members_sql).execute(pool).await?;
-        sqlx::query(&invites_sql).execute(pool).await?;
+        sqlx::query(members_sql).execute(pool).await?;
+        sqlx::query(invites_sql).execute(pool).await?;
         Ok::<(), sqlx::Error>(())
     })
     .await
