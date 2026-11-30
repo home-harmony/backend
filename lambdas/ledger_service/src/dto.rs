@@ -22,6 +22,19 @@ pub struct ListCategoriesQuery {
     pub include_deleted: bool,
 }
 
+/// Raw query parameters for `GET /transactions` parsed into exact RFC 9457 error codes.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ListTransactionsQuery {
+    pub cursor: Option<String>,
+    pub limit: Option<String>,
+    pub category: Option<String>,
+    pub account: Option<String>,
+    pub kind: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub include_audit: Option<String>,
+}
+
 /// Request body for `POST /categories`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateCategoryRequest {
@@ -90,7 +103,7 @@ pub struct CreateTransactionRequest {
     pub idempotency_key: Uuid,
 }
 
-/// Response body for transaction endpoints (`POST /transactions`).
+/// Response body for transaction endpoints (`GET/POST /transactions`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TransactionResponse {
     pub id: TransactionId,
@@ -113,6 +126,34 @@ pub struct TransactionResponse {
     pub deleted_at: Option<DateTime<Utc>>,
 }
 
+impl TransactionResponse {
+    /// Builds a wire [`TransactionResponse`] using `Transaction::implied_rate()` and the
+    /// supplied optional FX spread.
+    #[must_use]
+    pub fn from_transaction(tx: &Transaction, fx_spread: Option<SignedMoney>) -> Self {
+        Self {
+            id: tx.id(),
+            family_id: tx.family_id(),
+            recorded_by: tx.recorded_by(),
+            kind: tx.kind(),
+            amount: tx.amount().clone(),
+            destination_amount: tx.destination_amount().cloned(),
+            source_account_id: tx.source_account_id(),
+            destination_account_id: tx.destination_account_id(),
+            category_id: tx.category_id(),
+            amendment_of_id: tx.amendment_of_id(),
+            tags: tx.tags().to_vec(),
+            description: tx.description().cloned(),
+            implied_rate: tx.implied_rate().map(|rate| rate.normalize().to_string()),
+            fx_spread,
+            occurred_at: tx.occurred_at(),
+            created_at: tx.created_at(),
+            idempotency_key: tx.idempotency_key(),
+            deleted_at: tx.deleted_at(),
+        }
+    }
+}
+
 impl From<&Category> for CategoryResponse {
     fn from(category: &Category) -> Self {
         Self {
@@ -130,32 +171,6 @@ impl From<&Category> for CategoryResponse {
 
 impl From<&Transaction> for TransactionResponse {
     fn from(tx: &Transaction) -> Self {
-        Self {
-            id: tx.id(),
-            family_id: tx.family_id(),
-            recorded_by: tx.recorded_by(),
-            kind: tx.kind(),
-            amount: tx.amount().clone(),
-            destination_amount: tx.destination_amount().cloned(),
-            source_account_id: tx.source_account_id(),
-            destination_account_id: tx.destination_account_id(),
-            category_id: tx.category_id(),
-            amendment_of_id: tx.amendment_of_id(),
-            tags: tx.tags().to_vec(),
-            description: tx.description().cloned(),
-            implied_rate: compute_implied_rate(tx),
-            fx_spread: None,
-            occurred_at: tx.occurred_at(),
-            created_at: tx.created_at(),
-            idempotency_key: tx.idempotency_key(),
-            deleted_at: tx.deleted_at(),
-        }
+        Self::from_transaction(tx, None)
     }
-}
-
-fn compute_implied_rate(tx: &Transaction) -> Option<String> {
-    let dest = tx.destination_amount()?;
-    dest.amount()
-        .checked_div(tx.amount().amount())
-        .map(|rate| rate.normalize().to_string())
 }

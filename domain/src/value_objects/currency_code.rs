@@ -30,6 +30,8 @@ use crate::errors::DomainError;
         Clone,
         PartialEq,
         Eq,
+        PartialOrd,
+        Ord,
         Hash,
         AsRef,
         Display,

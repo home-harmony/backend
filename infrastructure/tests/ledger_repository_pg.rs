@@ -1,5 +1,6 @@
 //! Layer 2a PostgreSQL 16 integration tests for [`DsqlCategoryRepository`],
-//! [`DsqlTransactionRepository`], and [`DsqlAccountAccessReader`].
+//! [`DsqlTransactionRepository`], [`DsqlAccountAccessReader`], [`DsqlExchangeRateReader`],
+//! and [`DsqlFamilyRepository`] currency lookup.
 //!
 //! Run with Docker active:
 //! `cargo test -p infrastructure -- --ignored`
@@ -21,34 +22,48 @@ use domain::{
     },
     errors::DomainError,
     ports::{
-        AccountAccessReader, CategoryRepository, FamilyRepository, PaymentAccountRepository,
-        RecordOutcome, TransactionRepository,
+        AccountAccessReader, CategoryRepository, ExchangeRateReader, FamilyCurrencyReader,
+        FamilyRepository, PaymentAccountRepository, RecordOutcome, TransactionListFilter,
+        TransactionRepository,
     },
     value_objects::{
         AccountId, AccountKind, AccountName, CategoryIcon, CategoryId, CategoryKind, CategoryName,
-        CurrencyCode, FamilyId, FamilyName, HexColor, MemberDisplayName, MemberId, PositiveMoney,
-        Role, SignedMoney, Tag, TransactionDescription, UserId,
+        CurrencyCode, FamilyId, FamilyName, HexColor, InviteTtl, MemberDisplayName, MemberId,
+        PositiveMoney, Role, SignedMoney, Tag, TransactionDescription, TransactionId,
+        TransactionKind, UserId,
     },
 };
 use infrastructure::{
-    db::{migrations::run_postgres_migrations, seed::{SYSTEM_CATEGORIES, seed_system_categories}},
+    db::{
+        migrations::run_postgres_migrations,
+        pagination::{Page, PageLimit},
+        seed::{SYSTEM_CATEGORIES, seed_system_categories},
+    },
     repositories::{
-        DsqlAccountAccessReader, DsqlCategoryRepository, DsqlFamilyRepository,
-        DsqlPaymentAccountRepository, DsqlTransactionRepository,
+        DsqlAccountAccessReader, DsqlCategoryRepository, DsqlExchangeRateReader,
+        DsqlFamilyRepository, DsqlPaymentAccountRepository, DsqlTransactionRepository,
     },
 };
 
 struct LedgerRepos {
+    pool: PgPool,
     families: DsqlFamilyRepository,
     accounts: DsqlPaymentAccountRepository,
     categories: DsqlCategoryRepository,
     transactions: DsqlTransactionRepository,
     account_access: DsqlAccountAccessReader,
+    exchange_rates: DsqlExchangeRateReader,
 }
 
 struct FamilyFixture {
     family_id: FamilyId,
     owner_member_id: MemberId,
+}
+
+struct MultiMemberFixture {
+    family: FamilyFixture,
+    member_id: MemberId,
+    child_id: MemberId,
 }
 
 #[tokio::test]
@@ -319,6 +334,109 @@ async fn concurrent_opposite_direction_transfers_never_deadlock() -> Result<()> 
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn list_keyset_paginates_stably_across_identical_occurred_at_timestamps() -> Result<()> {
+    let (_container, repos) = start_repos().await?;
+    let fam = seed_family(&repos.families, "Keyset Home").await?;
+    let t0 = Utc::now().trunc_subsecs(6);
+    let acct = register_account(&repos.accounts, &fam, "Checking", AccountKind::DebitCard, "USD", t0).await?;
+    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+
+    let mut seeded = Vec::new();
+    for offset_secs in [-3600_i64, 0, 0, 0, 0, 0, 3600] {
+        let occurred = t0 + Duration::seconds(offset_secs);
+        let tx = record_expense(&repos.transactions, &fam, acct.id(), groceries, Decimal::new(1500, 2), occurred, Uuid::new_v4()).await?;
+        seeded.push(tx);
+    }
+
+    seeded.sort_by_key(|a| std::cmp::Reverse((a.occurred_at(), a.id().into_inner())));
+    let expected_ids: Vec<TransactionId> = seeded.iter().map(Transaction::id).collect();
+    let collected = collect_all_keyset_pages(&repos.transactions, fam.family_id, PageLimit::try_new(2)?).await?;
+
+    assert_eq!(collected, expected_ids);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn list_keyset_applies_filters_audit_toggle_and_tenant_isolation() -> Result<()> {
+    let (_container, repos) = start_repos().await?;
+    let fam = seed_family(&repos.families, "Filter Home").await?;
+    let other_fam = seed_family(&repos.families, "Isolated Home").await?;
+    let t0 = Utc::now().trunc_subsecs(6);
+
+    let checking = register_account(&repos.accounts, &fam, "Checking", AccountKind::DebitCard, "USD", t0).await?;
+    let savings = register_account(&repos.accounts, &fam, "Savings", AccountKind::BankAccount, "USD", t0).await?;
+    let salary_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[0].id);
+    let groceries_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let utilities_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[5].id);
+
+    let inc = record_income(&repos.transactions, &fam, savings.id(), salary_id, Decimal::new(500000, 2), t0 - Duration::hours(2), Uuid::new_v4()).await?;
+    let superseded = record_expense(&repos.transactions, &fam, checking.id(), groceries_id, Decimal::new(4000, 2), t0 - Duration::hours(1), Uuid::new_v4()).await?;
+    let rev_id = insert_reversal_row(&repos.pool, &fam, &superseded, t0 - Duration::minutes(30)).await?;
+    let active_exp = record_expense(&repos.transactions, &fam, checking.id(), utilities_id, Decimal::new(8500, 2), t0, Uuid::new_v4()).await?;
+    let xfer = record_transfer(&repos.transactions, &fam, checking.id(), savings.id(), None, Decimal::new(20000, 2), t0 + Duration::hours(1), Uuid::new_v4()).await?;
+
+    assert_list_filters(&repos.transactions, fam.family_id, other_fam.family_id, checking.id(), savings.id(), utilities_id, t0, &[xfer.id(), active_exp.id(), rev_id, superseded.id(), inc.id()]).await
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn list_keyset_member_scope_includes_own_records_and_inbound_allowance_transfers() -> Result<()> {
+    let (_container, repos) = start_repos().await?;
+    let group = seed_multi_member_family(&repos.families, "Scoped Home").await?;
+    let t0 = Utc::now().trunc_subsecs(6);
+    let groceries_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+
+    let owner_acct = register_account_for(&repos.accounts, &group.family, group.family.owner_member_id, "Owner Card", AccountKind::DebitCard, "USD", t0).await?;
+    let member_acct = register_account_for(&repos.accounts, &group.family, group.member_id, "Member Card", AccountKind::DebitCard, "USD", t0).await?;
+    let child_acct = register_account_for(&repos.accounts, &group.family, group.child_id, "Child Wallet", AccountKind::Cash, "USD", t0).await?;
+
+    let child_exp = record_expense_as(&repos.transactions, group.family.family_id, group.child_id, Role::Child, child_acct.id(), groceries_id, Decimal::new(500, 2), t0, Uuid::new_v4()).await?;
+    let allowance = record_transfer(&repos.transactions, &group.family, owner_acct.id(), child_acct.id(), None, Decimal::new(2000, 2), t0 + Duration::minutes(1), Uuid::new_v4()).await?;
+    let owner_to_member = record_transfer(&repos.transactions, &group.family, owner_acct.id(), member_acct.id(), None, Decimal::new(15000, 2), t0 + Duration::minutes(2), Uuid::new_v4()).await?;
+    let member_exp = record_expense_as(&repos.transactions, group.family.family_id, group.member_id, Role::Member, member_acct.id(), groceries_id, Decimal::new(3500, 2), t0 + Duration::minutes(3), Uuid::new_v4()).await?;
+
+    let scoped = repos.transactions.list_keyset(group.family.family_id, &TransactionListFilter { fetch_limit: 20, scoped_to_member_id: Some(group.child_id), ..Default::default() }).await?;
+    let scoped_ids: Vec<TransactionId> = scoped.iter().map(Transaction::id).collect();
+    assert_eq!(scoped_ids, vec![allowance.id(), child_exp.id()]);
+
+    let unscoped = repos.transactions.list_keyset(group.family.family_id, &TransactionListFilter { fetch_limit: 20, ..Default::default() }).await?;
+    let unscoped_ids: Vec<TransactionId> = unscoped.iter().map(Transaction::id).collect();
+    assert_eq!(unscoped_ids, vec![member_exp.id(), owner_to_member.id(), allowance.id(), child_exp.id()]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn exchange_rate_reader_and_family_currency_reader_return_latest_and_active_values()
+-> Result<()> {
+    let (_container, repos) = start_repos().await?;
+    let fam = seed_family(&repos.families, "FX Currency Home").await?;
+    let t0 = Utc::now().trunc_subsecs(6);
+
+    insert_exchange_rate(&repos.pool, "MDL", "EUR", Decimal::new(1910, 2), t0 - Duration::days(1)).await?;
+    insert_exchange_rate(&repos.pool, "MDL", "EUR", Decimal::new(1920, 2), t0).await?;
+
+    let mdl = CurrencyCode::try_new("MDL")?;
+    let eur = CurrencyCode::try_new("EUR")?;
+    let gbp = CurrencyCode::try_new("GBP")?;
+    assert_eq!(repos.exchange_rates.find_latest_rate(&mdl, &eur).await?, Some(Decimal::new(1920, 2)));
+    assert_eq!(repos.exchange_rates.find_latest_rate(&gbp, &eur).await?, None);
+
+    assert_eq!(repos.families.find_home_currency(fam.family_id).await?, Some(CurrencyCode::try_new("USD")?));
+    assert_eq!(repos.families.find_home_currency(FamilyId::new_v4()).await?, None);
+
+    sqlx::query("UPDATE family_families SET deleted_at = $1 WHERE id = $2")
+        .bind(t0 + Duration::seconds(10))
+        .bind(fam.family_id.into_inner())
+        .execute(&repos.pool)
+        .await?;
+    assert_eq!(repos.families.find_home_currency(fam.family_id).await?, None);
+    Ok(())
+}
+
 async fn assert_system_category_rejected(
     repo: &DsqlCategoryRepository,
     family_id: FamilyId,
@@ -390,7 +508,9 @@ async fn start_repos() -> Result<(ContainerAsync<Postgres>, LedgerRepos)> {
         accounts: DsqlPaymentAccountRepository::new(pool.clone()),
         categories: DsqlCategoryRepository::new(pool.clone()),
         transactions: DsqlTransactionRepository::new(pool.clone()),
-        account_access: DsqlAccountAccessReader::new(pool),
+        account_access: DsqlAccountAccessReader::new(pool.clone()),
+        exchange_rates: DsqlExchangeRateReader::new(pool.clone()),
+        pool,
     };
     Ok((container, repos))
 }
@@ -410,10 +530,11 @@ async fn start_migrated_postgres() -> Result<(ContainerAsync<Postgres>, PgPool)>
 
 async fn seed_family(repo: &DsqlFamilyRepository, name: &str) -> Result<FamilyFixture> {
     let now = Utc::now().trunc_subsecs(6);
+    let owner_user_id = UserId::new_v4();
     let (family, _) = Family::create_at(
         FamilyName::try_new(name)?,
         CurrencyCode::try_new("USD")?,
-        UserId::new_v4(),
+        owner_user_id,
         MemberDisplayName::try_new("Owner")?,
         now,
     )?;
@@ -425,9 +546,50 @@ async fn seed_family(repo: &DsqlFamilyRepository, name: &str) -> Result<FamilyFi
     })
 }
 
+async fn seed_multi_member_family(
+    repo: &DsqlFamilyRepository,
+    name: &str,
+) -> Result<MultiMemberFixture> {
+    let now = Utc::now().trunc_subsecs(6);
+    let owner_user_id = UserId::new_v4();
+    let (mut family, _) = Family::create_at(
+        FamilyName::try_new(name)?,
+        CurrencyCode::try_new("USD")?,
+        owner_user_id,
+        MemberDisplayName::try_new("Owner")?,
+        now,
+    )?;
+    let owner_member_id = family.members()[0].id();
+    let (mem_inv, _) = family.create_invite_at(owner_user_id, Role::Member, vec![], None, InviteTtl::from_hours(24)?, now)?;
+    let (member, _) = family.accept_invite_at(mem_inv.token(), UserId::new_v4(), MemberDisplayName::try_new("Spouse")?, now)?;
+    let (child_inv, _) = family.create_invite_at(owner_user_id, Role::Child, vec![], None, InviteTtl::from_hours(24)?, now)?;
+    let (child, _) = family.accept_invite_at(child_inv.token(), UserId::new_v4(), MemberDisplayName::try_new("Kid")?, now)?;
+    repo.insert_new(&family).await?;
+    Ok(MultiMemberFixture {
+        family: FamilyFixture {
+            family_id: family.id(),
+            owner_member_id,
+        },
+        member_id: member.id(),
+        child_id: child.id(),
+    })
+}
+
 async fn register_account(
     repo: &DsqlPaymentAccountRepository,
     fam: &FamilyFixture,
+    name: &str,
+    kind: AccountKind,
+    currency: &str,
+    now: DateTime<Utc>,
+) -> Result<PaymentAccount> {
+    register_account_for(repo, fam, fam.owner_member_id, name, kind, currency, now).await
+}
+
+async fn register_account_for(
+    repo: &DsqlPaymentAccountRepository,
+    fam: &FamilyFixture,
+    owner_member_id: MemberId,
     name: &str,
     kind: AccountKind,
     currency: &str,
@@ -440,7 +602,7 @@ async fn register_account(
             caller_member_id: fam.owner_member_id,
             caller_role: Role::Owner,
             caller_permissions: vec![],
-            owner_member_id: fam.owner_member_id,
+            owner_member_id,
             name: AccountName::try_new(name)?,
             kind,
             currency: code.clone(),
@@ -793,5 +955,181 @@ fn assert_one_created_and_one_conflict(
             Ok(())
         }
         (a, b) => anyhow::bail!("expected 1 Created + 1 IdempotencyConflict, got ({a:?}, {b:?})"),
+    }
+}
+
+async fn collect_all_keyset_pages(
+    repo: &DsqlTransactionRepository,
+    family_id: FamilyId,
+    limit: PageLimit,
+) -> Result<Vec<TransactionId>> {
+    let mut cursor = None;
+    let mut collected = Vec::new();
+    let fetch_limit = u32::try_from(limit.query_limit_plus_one())?;
+
+    loop {
+        let rows = repo
+            .list_keyset(
+                family_id,
+                &TransactionListFilter {
+                    cursor,
+                    fetch_limit,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let page = Page::from_limited_query_result(rows, limit, |tx| {
+            (tx.occurred_at(), tx.id().into_inner())
+        });
+        collected.extend(page.items.iter().map(Transaction::id));
+        let Some(next) = page.next_cursor else {
+            assert!(!page.has_more);
+            break;
+        };
+        assert!(page.has_more);
+        cursor = Some((next.timestamp, TransactionId::from_uuid(next.id)));
+    }
+    Ok(collected)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn assert_list_filters(
+    repo: &DsqlTransactionRepository,
+    family_id: FamilyId,
+    other_family_id: FamilyId,
+    checking_id: AccountId,
+    savings_id: AccountId,
+    utilities_id: CategoryId,
+    t0: DateTime<Utc>,
+    all_desc: &[TransactionId],
+) -> Result<()> {
+    let default_rows = repo.list_keyset(family_id, &TransactionListFilter { fetch_limit: 20, ..Default::default() }).await?;
+    assert_eq!(ids(&default_rows), vec![all_desc[0], all_desc[1], all_desc[4]]);
+
+    let audit_rows = repo.list_keyset(family_id, &TransactionListFilter { fetch_limit: 20, include_audit: true, ..Default::default() }).await?;
+    assert_eq!(ids(&audit_rows), all_desc);
+
+    let by_cat = repo.list_keyset(family_id, &TransactionListFilter { fetch_limit: 20, category_id: Some(utilities_id), ..Default::default() }).await?;
+    assert_eq!(ids(&by_cat), vec![all_desc[1]]);
+
+    let by_savings = repo.list_keyset(family_id, &TransactionListFilter { fetch_limit: 20, account_id: Some(savings_id), ..Default::default() }).await?;
+    assert_eq!(ids(&by_savings), vec![all_desc[0], all_desc[4]]);
+
+    let by_checking = repo.list_keyset(family_id, &TransactionListFilter { fetch_limit: 20, account_id: Some(checking_id), ..Default::default() }).await?;
+    assert_eq!(ids(&by_checking), vec![all_desc[0], all_desc[1]]);
+
+    let by_kind = repo.list_keyset(family_id, &TransactionListFilter { fetch_limit: 20, kind: Some(TransactionKind::Transfer), ..Default::default() }).await?;
+    assert_eq!(ids(&by_kind), vec![all_desc[0]]);
+
+    let by_range = repo.list_keyset(family_id, &TransactionListFilter { fetch_limit: 20, from: Some(t0 - Duration::hours(1)), to: Some(t0), include_audit: true, ..Default::default() }).await?;
+    assert_eq!(ids(&by_range), vec![all_desc[1], all_desc[2], all_desc[3]]);
+
+    let other_rows = repo.list_keyset(other_family_id, &TransactionListFilter { fetch_limit: 20, include_audit: true, ..Default::default() }).await?;
+    assert!(other_rows.is_empty());
+    Ok(())
+}
+
+fn ids(rows: &[Transaction]) -> Vec<TransactionId> {
+    rows.iter().map(Transaction::id).collect()
+}
+
+async fn insert_reversal_row(
+    pool: &PgPool,
+    fam: &FamilyFixture,
+    original: &Transaction,
+    occurred_at: DateTime<Utc>,
+) -> Result<TransactionId> {
+    let rev_id = TransactionId::now_v7();
+    sqlx::query(
+        "INSERT INTO ledger_transactions \
+             (id, family_id, recorded_by, kind, amount_value, amount_currency, \
+              source_account_id, category_id, amendment_of_id, tags, \
+              occurred_at, created_at, idempotency_key) \
+         VALUES ($1, $2, $3, 'reversal', $4, $5, $6, $7, $8, '[]'::jsonb, $9, $9, $10)",
+    )
+    .bind(rev_id.into_inner())
+    .bind(fam.family_id.into_inner())
+    .bind(fam.owner_member_id.into_inner())
+    .bind(original.amount().amount())
+    .bind(original.amount().currency().as_str())
+    .bind(original.source_account_id().map(AccountId::into_inner))
+    .bind(original.category_id().map(CategoryId::into_inner))
+    .bind(original.id().into_inner())
+    .bind(occurred_at)
+    .bind(Uuid::new_v4())
+    .execute(pool)
+    .await?;
+    Ok(rev_id)
+}
+
+async fn insert_exchange_rate(
+    pool: &PgPool,
+    base: &str,
+    quote: &str,
+    rate: Decimal,
+    fetched_at: DateTime<Utc>,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO exchange_rates (id, base_currency, quote_currency, rate, fetched_at) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(base)
+    .bind(quote)
+    .bind(rate)
+    .bind(fetched_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_expense_as(
+    repo: &DsqlTransactionRepository,
+    family_id: FamilyId,
+    caller_member_id: MemberId,
+    caller_role: Role,
+    source_id: AccountId,
+    cat_id: CategoryId,
+    amount_val: Decimal,
+    now: DateTime<Utc>,
+    idempotency_key: Uuid,
+) -> Result<Transaction> {
+    let amount = PositiveMoney::new(amount_val, CurrencyCode::try_new("USD")?)?;
+    let expected = TransactionIdempotencyPayload {
+        kind: TransactionKind::Expense,
+        amount: amount.clone(),
+        destination_amount: None,
+        source_account_id: Some(source_id),
+        destination_account_id: None,
+        category_id: Some(cat_id),
+        tags: vec![],
+        description: None,
+        occurred_at: now,
+    };
+    let (outcome, _) = repo
+        .record(family_id, idempotency_key, &expected, Some(source_id), None, Some(cat_id), move |ctx| {
+            let src = ctx.source_account.as_ref().ok_or(DomainError::AccountNotFound { account_id: source_id })?;
+            Transaction::record_expense_at(
+                RecordExpenseParams {
+                    family_id,
+                    caller_member_id,
+                    caller_role,
+                    caller_permissions: &[],
+                    source_account: src,
+                    category: ctx.category.as_ref(),
+                    amount: amount.clone(),
+                    tags: vec![],
+                    description: None,
+                    occurred_at: now,
+                    idempotency_key,
+                },
+                now,
+            )
+        })
+        .await?;
+    match outcome {
+        RecordOutcome::Created(tx) => Ok(tx),
+        RecordOutcome::Replayed(_) => anyhow::bail!("expected Created outcome"),
     }
 }

@@ -1,7 +1,13 @@
 //! Shared Layer 2b HTTP test harness and in-memory fakes for `ledger_service`.
 #![allow(dead_code)]
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -16,6 +22,7 @@ use lambda_http::{
     },
     request::RequestContext,
 };
+use rust_decimal::Decimal;
 use serde_json::Value;
 use tokio::sync::Mutex;
 use tower::ServiceExt;
@@ -28,12 +35,13 @@ use domain::{
     errors::DomainError,
     events::DomainEvent,
     ports::{
-        AccountAccess, CategoryRepository, MemberAccess, MembershipReader, RecordOutcome,
-        RecordTransactionContext, TransactionRepository, Updated,
+        AccountAccess, CategoryRepository, ExchangeRateReader, FamilyCurrencyReader, MemberAccess,
+        MembershipReader, RecordOutcome, RecordTransactionContext, TransactionListFilter,
+        TransactionRepository, Updated,
     },
     value_objects::{
         AccountId, AccountKind, CategoryIcon, CategoryId, CategoryKind, CategoryName, CurrencyCode,
-        FamilyId, HexColor, MemberId, Permission, Role, TransactionId, UserId,
+        FamilyId, HexColor, MemberId, Permission, Role, TransactionId, TransactionKind, UserId,
     },
 };
 use infrastructure::events::SpyPublisher;
@@ -89,10 +97,21 @@ pub struct InMemoryTransactionRepo {
     fail_on_write: Option<String>,
 }
 
-/// In-memory [`MembershipReader`] fake for Layer 2b Axum handler tests.
+/// In-memory [`MembershipReader`] + [`FamilyCurrencyReader`] fake for Layer 2b tests.
 #[derive(Default)]
 pub struct InMemoryMembershipReader {
     members: Mutex<Vec<(FamilyId, TestActor)>>,
+    home_currencies: Mutex<HashMap<FamilyId, CurrencyCode>>,
+    home_currency_calls: AtomicUsize,
+    fail_all: Option<String>,
+}
+
+/// In-memory [`ExchangeRateReader`] fake with call tracking for zero-N+1 & fast-path assertions.
+#[derive(Default)]
+pub struct FakeExchangeRateReader {
+    rates: Mutex<HashMap<(CurrencyCode, CurrencyCode), Decimal>>,
+    queried_pairs: Mutex<Vec<(CurrencyCode, CurrencyCode)>>,
+    calls: AtomicUsize,
     fail_all: Option<String>,
 }
 
@@ -247,6 +266,10 @@ impl InMemoryTransactionRepo {
         }
     }
 
+    pub async fn seed_transactions(&self, txs: Vec<Transaction>) {
+        self.transactions.lock().await.extend(txs);
+    }
+
     pub async fn stored_count(&self) -> usize {
         self.transactions.lock().await.len()
     }
@@ -308,6 +331,16 @@ impl InMemoryTransactionRepo {
             .map(Some)
             .ok_or(DomainError::CategoryNotFound { category_id: id })
     }
+
+    async fn owned_account_ids(&self, family_id: FamilyId, member_id: MemberId) -> HashSet<AccountId> {
+        self.accounts
+            .lock()
+            .await
+            .iter()
+            .filter(|(fid, acc)| *fid == family_id && acc.owner_member_id == member_id)
+            .map(|(_, acc)| acc.account_id)
+            .collect()
+    }
 }
 
 impl TransactionRepository for InMemoryTransactionRepo {
@@ -324,6 +357,37 @@ impl TransactionRepository for InMemoryTransactionRepo {
             .iter()
             .find(|t| t.family_id() == family_id && t.id() == transaction_id)
             .cloned())
+    }
+
+    async fn list_keyset(
+        &self,
+        family_id: FamilyId,
+        filter: &TransactionListFilter,
+    ) -> Result<Vec<Transaction>, DomainError> {
+        self.check_fail_all()?;
+        let owned_accounts = match filter.scoped_to_member_id {
+            Some(mid) => self.owned_account_ids(family_id, mid).await,
+            None => HashSet::new(),
+        };
+        let txs = self.transactions.lock().await;
+        let superseded: HashSet<TransactionId> = txs
+            .iter()
+            .filter(|t| t.family_id() == family_id && !t.is_deleted())
+            .filter_map(Transaction::amendment_of_id)
+            .collect();
+        let mut matched: Vec<Transaction> = txs
+            .iter()
+            .filter(|t| matches_list_filter(t, family_id, filter, &superseded, &owned_accounts))
+            .cloned()
+            .collect();
+        matched.sort_by(|a, b| {
+            b.occurred_at()
+                .cmp(&a.occurred_at())
+                .then_with(|| b.id().cmp(&a.id()))
+        });
+        let limit = filter.fetch_limit.clamp(1, 51) as usize;
+        matched.truncate(limit);
+        Ok(matched)
     }
 
     async fn record<F>(
@@ -371,6 +435,10 @@ impl TransactionRepository for InMemoryTransactionRepo {
 
 impl InMemoryMembershipReader {
     pub fn from_fixture(fixture: &RoleMatrixFixture) -> Self {
+        Self::from_fixture_with_currency(fixture, "USD")
+    }
+
+    pub fn from_fixture_with_currency(fixture: &RoleMatrixFixture, home_currency: &str) -> Self {
         let fid = fixture.family_id;
         let members = vec![
             (fid, fixture.owner.clone()),
@@ -382,10 +450,25 @@ impl InMemoryMembershipReader {
             (fid, fixture.guest_record_any.clone()),
             (fixture.other_family_id, fixture.owner.clone()),
         ];
+        let mut home_currencies = HashMap::new();
+        if let Ok(code) = CurrencyCode::try_new(home_currency) {
+            home_currencies.insert(fid, code.clone());
+            home_currencies.insert(fixture.other_family_id, code);
+        }
         Self {
             members: Mutex::new(members),
+            home_currencies: Mutex::new(home_currencies),
+            home_currency_calls: AtomicUsize::new(0),
             fail_all: None,
         }
+    }
+
+    pub fn home_currency_call_count(&self) -> usize {
+        self.home_currency_calls.load(Ordering::SeqCst)
+    }
+
+    pub async fn clear_home_currency(&self, family_id: FamilyId) {
+        self.home_currencies.lock().await.remove(&family_id);
     }
 }
 
@@ -432,6 +515,80 @@ impl MembershipReader for InMemoryMembershipReader {
     }
 }
 
+impl FamilyCurrencyReader for InMemoryMembershipReader {
+    async fn find_home_currency(
+        &self,
+        family_id: FamilyId,
+    ) -> Result<Option<CurrencyCode>, DomainError> {
+        self.home_currency_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(message) = &self.fail_all {
+            return Err(DomainError::Internal {
+                message: message.clone(),
+            });
+        }
+        Ok(self.home_currencies.lock().await.get(&family_id).cloned())
+    }
+}
+
+impl FakeExchangeRateReader {
+    pub fn with_rates(entries: &[(&str, &str, Decimal)]) -> Result<Self> {
+        let mut map = HashMap::new();
+        for &(base, quote, rate) in entries {
+            let base_code = CurrencyCode::try_new(base)?;
+            let quote_code = CurrencyCode::try_new(quote)?;
+            map.insert((base_code, quote_code), rate);
+        }
+        Ok(Self {
+            rates: Mutex::new(map),
+            queried_pairs: Mutex::new(Vec::new()),
+            calls: AtomicUsize::new(0),
+            fail_all: None,
+        })
+    }
+
+    pub fn failing(message: impl Into<String>) -> Self {
+        Self {
+            rates: Mutex::new(HashMap::new()),
+            queried_pairs: Mutex::new(Vec::new()),
+            calls: AtomicUsize::new(0),
+            fail_all: Some(message.into()),
+        }
+    }
+
+    pub fn call_count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    pub async fn queried_pairs(&self) -> Vec<(CurrencyCode, CurrencyCode)> {
+        self.queried_pairs.lock().await.clone()
+    }
+}
+
+impl ExchangeRateReader for FakeExchangeRateReader {
+    async fn find_latest_rate(
+        &self,
+        base_currency: &CurrencyCode,
+        quote_currency: &CurrencyCode,
+    ) -> Result<Option<Decimal>, DomainError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.queried_pairs
+            .lock()
+            .await
+            .push((base_currency.clone(), quote_currency.clone()));
+        if let Some(message) = &self.fail_all {
+            return Err(DomainError::Internal {
+                message: message.clone(),
+            });
+        }
+        Ok(self
+            .rates
+            .lock()
+            .await
+            .get(&(base_currency.clone(), quote_currency.clone()))
+            .copied())
+    }
+}
+
 impl RoleMatrixFixture {
     pub fn new() -> Self {
         Self {
@@ -460,7 +617,29 @@ pub fn test_app(
     membership: Arc<InMemoryMembershipReader>,
     spy: Arc<SpyPublisher>,
 ) -> Router {
-    build_router(AppState::new(category_repo, tx_repo, membership, spy))
+    test_app_with_rates(
+        category_repo,
+        tx_repo,
+        membership,
+        Arc::new(FakeExchangeRateReader::default()),
+        spy,
+    )
+}
+
+pub fn test_app_with_rates(
+    category_repo: Arc<InMemoryCategoryRepo>,
+    tx_repo: Arc<InMemoryTransactionRepo>,
+    membership: Arc<InMemoryMembershipReader>,
+    rate_reader: Arc<FakeExchangeRateReader>,
+    spy: Arc<SpyPublisher>,
+) -> Router {
+    build_router(AppState::new(
+        category_repo,
+        tx_repo,
+        membership,
+        rate_reader,
+        spy,
+    ))
 }
 
 pub fn seed_system_category(name: &str, kind: CategoryKind) -> Result<Category> {
@@ -639,6 +818,57 @@ pub fn assert_security_headers(headers: &HeaderMap) -> Result<()> {
     );
     anyhow::ensure!(cache == Some("no-store"), "missing no-store header: {cache:?}");
     Ok(())
+}
+
+fn matches_list_filter(
+    tx: &Transaction,
+    family_id: FamilyId,
+    filter: &TransactionListFilter,
+    superseded: &HashSet<TransactionId>,
+    owned_accounts: &HashSet<AccountId>,
+) -> bool {
+    if tx.family_id() != family_id || tx.is_deleted() {
+        return false;
+    }
+    if let Some((cursor_ts, cursor_id)) = filter.cursor
+        && (tx.occurred_at(), tx.id()) >= (cursor_ts, cursor_id)
+    {
+        return false;
+    }
+    if filter.category_id.is_some_and(|cid| tx.category_id() != Some(cid)) {
+        return false;
+    }
+    if filter.account_id.is_some_and(|aid| {
+        tx.source_account_id() != Some(aid) && tx.destination_account_id() != Some(aid)
+    }) {
+        return false;
+    }
+    if filter.kind.is_some_and(|k| tx.kind() != k) {
+        return false;
+    }
+    if filter.from.is_some_and(|from| tx.occurred_at() < from) {
+        return false;
+    }
+    if filter.to.is_some_and(|to| tx.occurred_at() > to) {
+        return false;
+    }
+    if !filter.include_audit
+        && (tx.kind() == TransactionKind::Reversal || superseded.contains(&tx.id()))
+    {
+        return false;
+    }
+    if let Some(mid) = filter.scoped_to_member_id {
+        let touches_owned = tx
+            .source_account_id()
+            .is_some_and(|id| owned_accounts.contains(&id))
+            || tx
+                .destination_account_id()
+                .is_some_and(|id| owned_accounts.contains(&id));
+        if tx.recorded_by() != mid && !touches_owned {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_visible_category(category: &Category, family_id: FamilyId) -> bool {

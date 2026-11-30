@@ -14,7 +14,7 @@ use crate::events::DomainEvent;
 use crate::value_objects::{
     AccountId, AccountKind, CategoryId, CategoryKind, CurrencyCode, FamilyId, FamilyName,
     InviteTokenId, MemberDisplayName, MemberId, Permission, PositiveMoney, Role, TransactionId,
-    UserId,
+    TransactionKind, UserId,
 };
 
 /// Resolved active membership permissions for an authenticated caller in a family.
@@ -292,6 +292,20 @@ pub enum RecordOutcome {
     Replayed(Transaction),
 }
 
+/// Filter and keyset pagination parameters for [`TransactionRepository::list_keyset`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransactionListFilter {
+    pub cursor: Option<(DateTime<Utc>, TransactionId)>,
+    pub fetch_limit: u32,
+    pub category_id: Option<CategoryId>,
+    pub account_id: Option<AccountId>,
+    pub kind: Option<TransactionKind>,
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+    pub include_audit: bool,
+    pub scoped_to_member_id: Option<MemberId>,
+}
+
 /// Persistence port for the immutable [`Transaction`] aggregate root.
 pub trait TransactionRepository: Send + Sync {
     /// Read-only load of a [`Transaction`] scoped to `family_id`.
@@ -300,6 +314,14 @@ pub trait TransactionRepository: Send + Sync {
         family_id: FamilyId,
         transaction_id: TransactionId,
     ) -> impl Future<Output = Result<Option<Transaction>, DomainError>> + Send;
+
+    /// Lists transactions in `family_id` ordered by `(occurred_at DESC, id DESC)` using keyset
+    /// pagination and optional filters in `filter`.
+    fn list_keyset(
+        &self,
+        family_id: FamilyId,
+        filter: &TransactionListFilter,
+    ) -> impl Future<Output = Result<Vec<Transaction>, DomainError>> + Send;
 
     /// Atomically verifies idempotency, locks and loads referenced accounts/category, invokes
     /// `build`, and inserts the new [`Transaction`] inside an OCC-retried transaction.

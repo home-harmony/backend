@@ -9,7 +9,10 @@ use api::auth::strip_apigw_stage_prefix;
 use infrastructure::{
     db::pool::create_service_pool,
     events::EventBridgePublisher,
-    repositories::{DsqlCategoryRepository, DsqlFamilyRepository, DsqlTransactionRepository},
+    repositories::{
+        DsqlCategoryRepository, DsqlExchangeRateReader, DsqlFamilyRepository,
+        DsqlTransactionRepository,
+    },
 };
 use ledger_service::{AppState, build_router};
 
@@ -25,7 +28,8 @@ async fn main() -> Result<(), lambda_http::Error> {
     let pool = create_service_pool().await?;
     let category_repo = Arc::new(DsqlCategoryRepository::new(pool.clone()));
     let tx_repo = Arc::new(DsqlTransactionRepository::new(pool.clone()));
-    let membership_reader = Arc::new(DsqlFamilyRepository::new(pool));
+    let membership_reader = Arc::new(DsqlFamilyRepository::new(pool.clone()));
+    let rate_reader = Arc::new(DsqlExchangeRateReader::new(pool));
     let publisher = Arc::new(EventBridgePublisher::from_env(EVENT_SOURCE).await?);
     let app = ServiceBuilder::new()
         .map_request(strip_apigw_stage_prefix)
@@ -33,6 +37,7 @@ async fn main() -> Result<(), lambda_http::Error> {
             category_repo,
             tx_repo,
             membership_reader,
+            rate_reader,
             publisher,
         )));
 

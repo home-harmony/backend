@@ -3,7 +3,9 @@
 use aurora_dsql_sqlx_connector::{OCCRetryConfig, retry_on_occ};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::{PgConnection, PgPool, Postgres, Transaction as SqlxTransaction, types::Decimal};
+use sqlx::{
+    PgConnection, PgPool, Postgres, QueryBuilder, Transaction as SqlxTransaction, types::Decimal,
+};
 use uuid::Uuid;
 
 use domain::{
@@ -12,7 +14,7 @@ use domain::{
     events::DomainEvent,
     ports::{
         AccountAccess, AccountAccessReader, RecordOutcome, RecordTransactionContext,
-        TransactionRepository,
+        TransactionListFilter, TransactionRepository,
     },
     value_objects::{
         AccountId, AccountKind, CategoryId, CurrencyCode, FamilyId, MemberId, PositiveMoney, Tag,
@@ -23,6 +25,15 @@ use domain::{
 use super::category_repository::{CategoryRow, reconstitute_category};
 
 const PG_UNIQUE_VIOLATION: &str = "23505";
+const MAX_LIST_FETCH_LIMIT: u32 = 51;
+
+const LIST_TX_BASE_SQL: &str = "\
+    SELECT id, family_id, recorded_by, kind, amount_value, amount_currency, \
+           source_account_id, destination_account_id, destination_amount_value, \
+           destination_amount_currency, category_id, amendment_of_id, tags, \
+           description, occurred_at, created_at, idempotency_key, deleted_at \
+    FROM ledger_transactions t \
+    WHERE t.family_id = ";
 
 const SELECT_TX_BY_ID_SQL: &str = "\
     SELECT id, family_id, recorded_by, kind, amount_value, amount_currency, \
@@ -201,6 +212,31 @@ impl TransactionRepository for DsqlTransactionRepository {
         row.map(reconstitute_transaction).transpose()
     }
 
+    async fn list_keyset(
+        &self,
+        family_id: FamilyId,
+        filter: &TransactionListFilter,
+    ) -> Result<Vec<Transaction>, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN READ ONLY")
+            .await
+            .map_err(|err| internal_err("Failed to begin read-only transaction list tx", err))?;
+
+        let mut qb = build_list_keyset_query(family_id, filter);
+        let rows = qb
+            .build_query_as::<TransactionRow>()
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|err| internal_err("Failed to query ledger_transactions keyset page", err))?;
+
+        tx.commit()
+            .await
+            .map_err(|err| internal_err("Failed to commit read-only transaction list tx", err))?;
+
+        rows.into_iter().map(reconstitute_transaction).collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn record<F>(
         &self,
@@ -230,6 +266,82 @@ impl TransactionRepository for DsqlTransactionRepository {
         })
         .await
         .map_err(|err| internal_err("Failed to record Transaction aggregate", err))?
+    }
+}
+
+fn build_list_keyset_query(
+    family_id: FamilyId,
+    filter: &TransactionListFilter,
+) -> QueryBuilder<Postgres> {
+    let mut qb = QueryBuilder::<Postgres>::new(LIST_TX_BASE_SQL);
+    qb.push_bind(family_id.into_inner());
+    qb.push(" AND t.deleted_at IS NULL");
+    push_list_filters(&mut qb, filter);
+    push_audit_and_member_scope(&mut qb, filter);
+
+    let fetch_limit = i64::from(filter.fetch_limit.clamp(1, MAX_LIST_FETCH_LIMIT));
+    qb.push(" ORDER BY t.occurred_at DESC, t.id DESC LIMIT ")
+        .push_bind(fetch_limit);
+    qb
+}
+
+fn push_list_filters(qb: &mut QueryBuilder<Postgres>, filter: &TransactionListFilter) {
+    if let Some((ts, id)) = filter.cursor {
+        qb.push(" AND (t.occurred_at, t.id) < (")
+            .push_bind(ts)
+            .push(", ")
+            .push_bind(id.into_inner())
+            .push(")");
+    }
+    if let Some(cid) = filter.category_id {
+        qb.push(" AND t.category_id = ").push_bind(cid.into_inner());
+    }
+    if let Some(aid) = filter.account_id {
+        let raw = aid.into_inner();
+        qb.push(" AND (t.source_account_id = ")
+            .push_bind(raw)
+            .push(" OR t.destination_account_id = ")
+            .push_bind(raw)
+            .push(")");
+    }
+    if let Some(kind) = filter.kind {
+        qb.push(" AND t.kind = ").push_bind(kind.as_str());
+    }
+    if let Some(from) = filter.from {
+        qb.push(" AND t.occurred_at >= ").push_bind(from);
+    }
+    if let Some(to) = filter.to {
+        qb.push(" AND t.occurred_at <= ").push_bind(to);
+    }
+}
+
+fn push_audit_and_member_scope(
+    qb: &mut QueryBuilder<Postgres>,
+    filter: &TransactionListFilter,
+) {
+    if !filter.include_audit {
+        qb.push(
+            " AND t.kind <> 'reversal' \
+              AND NOT EXISTS (\
+                  SELECT 1 FROM ledger_transactions rev \
+                  WHERE rev.family_id = t.family_id \
+                    AND rev.amendment_of_id = t.id \
+                    AND rev.deleted_at IS NULL\
+              )",
+        );
+    }
+    if let Some(mid) = filter.scoped_to_member_id {
+        let raw = mid.into_inner();
+        qb.push(" AND (t.recorded_by = ")
+            .push_bind(raw)
+            .push(
+                " OR EXISTS (\
+                    SELECT 1 FROM payment_accounts pa \
+                    WHERE pa.family_id = t.family_id \
+                      AND pa.owner_member_id = ",
+            )
+            .push_bind(raw)
+            .push(" AND (pa.id = t.source_account_id OR pa.id = t.destination_account_id)))");
     }
 }
 
@@ -657,5 +769,56 @@ mod tests {
             reconstitute_transaction(bad_tags),
             Err(DomainError::Internal { .. })
         ));
+    }
+
+    #[test]
+    fn build_list_keyset_query_uses_parameterized_filters_and_never_offset() {
+        let now = Utc::now().trunc_subsecs(6);
+        let filter = TransactionListFilter {
+            cursor: Some((now, TransactionId::now_v7())),
+            fetch_limit: 99,
+            category_id: Some(CategoryId::new_v4()),
+            account_id: Some(AccountId::new_v4()),
+            kind: Some(TransactionKind::Expense),
+            from: Some(now),
+            to: Some(now),
+            include_audit: false,
+            scoped_to_member_id: Some(MemberId::new_v4()),
+        };
+
+        let qb = build_list_keyset_query(FamilyId::new_v4(), &filter);
+        let sql_str = qb.sql();
+        let sql = sql_str.as_str();
+
+        assert!(!sql.contains("OFFSET"));
+        assert!(sql.contains("WHERE t.family_id = $1 AND t.deleted_at IS NULL"));
+        assert!(sql.contains("AND (t.occurred_at, t.id) < ($2, $3)"));
+        assert!(sql.contains("AND t.category_id = $4"));
+        assert!(sql.contains("AND (t.source_account_id = $5 OR t.destination_account_id = $6)"));
+        assert!(sql.contains("AND t.kind = $7"));
+        assert!(sql.contains("AND t.occurred_at >= $8"));
+        assert!(sql.contains("AND t.occurred_at <= $9"));
+        assert!(sql.contains("AND t.kind <> 'reversal'"));
+        assert!(sql.contains("AND (t.recorded_by = $10 OR EXISTS"));
+        assert!(sql.contains("AND pa.owner_member_id = $11"));
+        assert!(sql.contains("ORDER BY t.occurred_at DESC, t.id DESC LIMIT $12"));
+    }
+
+    #[test]
+    fn build_list_keyset_query_omits_audit_filter_when_include_audit_is_true() {
+        let filter = TransactionListFilter {
+            fetch_limit: 0,
+            include_audit: true,
+            ..TransactionListFilter::default()
+        };
+
+        let qb = build_list_keyset_query(FamilyId::new_v4(), &filter);
+        let sql_str = qb.sql();
+        let sql = sql_str.as_str();
+
+        assert!(!sql.contains("OFFSET"));
+        assert!(!sql.contains("t.kind <> 'reversal'"));
+        assert!(!sql.contains("NOT EXISTS"));
+        assert!(sql.contains("ORDER BY t.occurred_at DESC, t.id DESC LIMIT $2"));
     }
 }

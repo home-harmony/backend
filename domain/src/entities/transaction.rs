@@ -10,11 +10,15 @@
 //! - `Income` requires `CategoryKind::Income`; `Expense` requires `CategoryKind::Expense`;
 //!   `Transfer` and `CashWithdrawal` accept `None` or `Some(CategoryKind::Transfer)` (`LD-05`).
 //! - `Transfer` and `CashWithdrawal` require distinct accounts (`LD-06`) and enforce
-//!   same-currency / cross-currency `destination_amount` matching.
+//!   same-currency / cross-currency `destination_amount` matching (`LD-08`, `LD-09`).
 //! - `CashWithdrawal` requires a non-`Cash` source account and a `Cash` destination account (`LD-07`).
+//! - Cross-currency movements expose pure `implied_rate` and `fx_spread` calculations (`LD-10`).
 //! - Idempotent replay verifies exact normalized payload equality (`LD-18`).
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, SubsecRound, Utc};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -26,8 +30,8 @@ use crate::{
     ports::AccountAccess,
     value_objects::{
         AccountId, AccountKind, CategoryId, CategoryKind, CurrencyCode, DomainAction, FamilyId,
-        MemberId, Permission, PositiveMoney, Role, Tag, TransactionDescription, TransactionId,
-        TransactionKind,
+        MemberId, Permission, PositiveMoney, Role, SignedMoney, Tag, TransactionDescription,
+        TransactionId, TransactionKind,
     },
 };
 
@@ -309,6 +313,32 @@ impl Transaction {
         Err(DomainError::IdempotencyConflict {
             idempotency_key: self.idempotency_key,
         })
+    }
+
+    /// Computes the implied cross-currency exchange rate (`destination_amount / amount`),
+    /// returning `None` when `destination_amount` is absent (`LD-10`).
+    #[must_use]
+    pub fn implied_rate(&self) -> Option<Decimal> {
+        let dest = self.destination_amount.as_ref()?;
+        dest.amount().checked_div(self.amount.amount())
+    }
+
+    /// Computes the realized FX spread in `home_currency` (`source_in_home - dest_in_home`),
+    /// where `rates` maps each quote currency to `1 quote = rate home_currency` (`LD-10`).
+    ///
+    /// Returns `None` for single-currency transactions, when a required rate is missing or
+    /// non-positive, or on decimal arithmetic overflow.
+    #[must_use]
+    pub fn fx_spread(
+        &self,
+        home_currency: &CurrencyCode,
+        rates: &BTreeMap<CurrencyCode, Decimal>,
+    ) -> Option<SignedMoney> {
+        let dest = self.destination_amount.as_ref()?;
+        let source_in_home = convert_leg_to_home(&self.amount, home_currency, rates)?;
+        let dest_in_home = convert_leg_to_home(dest, home_currency, rates)?;
+        let spread = source_in_home.checked_sub(dest_in_home)?;
+        Some(SignedMoney::new(spread, home_currency.clone()))
     }
 
     #[must_use]
@@ -650,6 +680,21 @@ fn build_recorded_event(
     }
 }
 
+fn convert_leg_to_home(
+    leg: &PositiveMoney,
+    home_currency: &CurrencyCode,
+    rates: &BTreeMap<CurrencyCode, Decimal>,
+) -> Option<Decimal> {
+    if leg.currency() == home_currency {
+        return Some(leg.amount());
+    }
+    let rate = *rates.get(leg.currency())?;
+    if rate <= Decimal::ZERO {
+        return None;
+    }
+    leg.amount().checked_mul(rate)
+}
+
 fn normalize_timestamp(ts: DateTime<Utc>) -> DateTime<Utc> {
     ts.trunc_subsecs(TIMESTAMPTZ_SUBSEC_DIGITS)
 }
@@ -658,9 +703,43 @@ fn normalize_timestamp(ts: DateTime<Utc>) -> DateTime<Utc> {
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
+    use rust_decimal_macros::dec;
     use uuid::Variant;
 
     use super::*;
+
+    fn currency(code: &str) -> CurrencyCode {
+        CurrencyCode::try_new(code).unwrap()
+    }
+
+    fn positive(amount: Decimal, code: &str) -> PositiveMoney {
+        PositiveMoney::new(amount, currency(code)).unwrap()
+    }
+
+    fn sample_transfer(
+        amount: PositiveMoney,
+        destination_amount: Option<PositiveMoney>,
+    ) -> Transaction {
+        let now = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
+        Transaction::reconstitute(TransactionParams {
+            id: TransactionId::now_v7(),
+            family_id: FamilyId::new_v4(),
+            recorded_by: MemberId::new_v4(),
+            kind: TransactionKind::Transfer,
+            amount,
+            destination_amount,
+            source_account_id: Some(AccountId::new_v4()),
+            destination_account_id: Some(AccountId::new_v4()),
+            category_id: None,
+            amendment_of_id: None,
+            tags: Vec::new(),
+            description: None,
+            occurred_at: now,
+            created_at: now,
+            idempotency_key: Uuid::new_v4(),
+            deleted_at: None,
+        })
+    }
 
     #[test]
     fn normalize_timestamp_truncates_nanoseconds_to_microseconds() {
@@ -687,8 +766,7 @@ mod tests {
         let base = Utc.with_ymd_and_hms(2026, 11, 30, 12, 34, 56).unwrap();
         let occurred_raw = base + chrono::Duration::nanoseconds(123_456_789);
         let created_raw = base + chrono::Duration::nanoseconds(987_654_321);
-        let usd = CurrencyCode::try_new("USD").unwrap();
-        let amount = PositiveMoney::new(rust_decimal_macros::dec!(42.50), usd).unwrap();
+        let amount = positive(dec!(42.50), "USD");
 
         let (tx, events) = build_recorded_transaction(RecordedSpec {
             family_id: FamilyId::new_v4(),
@@ -716,5 +794,77 @@ mod tests {
         );
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].occurred_at(), tx.occurred_at());
+    }
+
+    #[test]
+    fn implied_rate_returns_none_for_single_currency_and_ratio_for_cross_currency() {
+        let single = sample_transfer(positive(dec!(100.00), "USD"), None);
+        assert_eq!(single.implied_rate(), None);
+
+        let cross = sample_transfer(
+            positive(dec!(1950.00), "MDL"),
+            Some(positive(dec!(100.00), "EUR")),
+        );
+        assert_eq!(cross.implied_rate(), Some(dec!(100.00) / dec!(1950.00)));
+    }
+
+    #[test]
+    fn fx_spread_computes_all_three_currency_topologies() {
+        let mdl = currency("MDL");
+        let rates = BTreeMap::from([
+            (currency("EUR"), dec!(19.20)),
+            (currency("USD"), dec!(17.50)),
+        ]);
+
+        // source == home (MDL -> EUR): 1950 - 100 * 19.20 = 30.00 MDL
+        let src_home = sample_transfer(
+            positive(dec!(1950.00), "MDL"),
+            Some(positive(dec!(100.00), "EUR")),
+        );
+        assert_eq!(
+            src_home.fx_spread(&mdl, &rates),
+            Some(SignedMoney::new(dec!(30.00), mdl.clone()))
+        );
+
+        // dest == home (EUR -> MDL): 100 * 19.20 - 1900 = 20.00 MDL
+        let dst_home = sample_transfer(
+            positive(dec!(100.00), "EUR"),
+            Some(positive(dec!(1900.00), "MDL")),
+        );
+        assert_eq!(
+            dst_home.fx_spread(&mdl, &rates),
+            Some(SignedMoney::new(dec!(20.00), mdl.clone()))
+        );
+
+        // neither == home (USD -> EUR): 100 * 17.50 - 85 * 19.20 = 1750 - 1632 = 118.00 MDL
+        let neither_home = sample_transfer(
+            positive(dec!(100.00), "USD"),
+            Some(positive(dec!(85.00), "EUR")),
+        );
+        assert_eq!(
+            neither_home.fx_spread(&mdl, &rates),
+            Some(SignedMoney::new(dec!(118.00), mdl))
+        );
+    }
+
+    #[test]
+    fn fx_spread_returns_none_when_single_currency_missing_rate_or_non_positive_rate() {
+        let mdl = currency("MDL");
+        let empty = BTreeMap::new();
+
+        let single = sample_transfer(positive(dec!(100.00), "MDL"), None);
+        assert_eq!(single.fx_spread(&mdl, &empty), None);
+
+        let cross = sample_transfer(
+            positive(dec!(1950.00), "MDL"),
+            Some(positive(dec!(100.00), "EUR")),
+        );
+        assert_eq!(cross.fx_spread(&mdl, &empty), None);
+
+        let zero_rate = BTreeMap::from([(currency("EUR"), dec!(0))]);
+        assert_eq!(cross.fx_spread(&mdl, &zero_rate), None);
+
+        let negative_rate = BTreeMap::from([(currency("EUR"), dec!(-19.20))]);
+        assert_eq!(cross.fx_spread(&mdl, &negative_rate), None);
     }
 }

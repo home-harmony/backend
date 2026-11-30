@@ -1,7 +1,10 @@
-//! Ledger Transactions HTTP handlers (`POST /transactions`).
+//! Ledger Transactions HTTP handlers (`GET /transactions`, `POST /transactions`).
+
+use std::str::FromStr;
 
 use axum::{
-    extract::State,
+    extract::{Query, State, rejection::QueryRejection},
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
@@ -9,7 +12,7 @@ use uuid::Uuid;
 
 use api::{
     auth::AuthClaims,
-    errors::{ApiJson, domain_error_response},
+    errors::{ApiError, ApiJson, domain_error_response},
     response::{created, ok},
 };
 use domain::{
@@ -20,20 +23,34 @@ use domain::{
     errors::DomainError,
     events::DomainEvent,
     ports::{
-        AccountAccess, EventPublisher, RecordOutcome, RecordTransactionContext,
-        TransactionRepository,
+        AccountAccess, EventPublisher, ExchangeRateReader, FamilyCurrencyReader, RecordOutcome,
+        RecordTransactionContext, TransactionListFilter, TransactionRepository,
     },
     value_objects::{
-        AccountId, CategoryId, CurrencyCode, PositiveMoney, Tag, TransactionDescription,
-        TransactionKind, validate_tags,
+        AccountId, CategoryId, CurrencyCode, FamilyId, Permission, PositiveMoney, Tag,
+        TransactionDescription, TransactionId, TransactionKind, validate_tags,
     },
 };
+use infrastructure::db::pagination::{Page, PageCursor, PageLimit};
 
-use super::{parse_numeric_19_4, publish_best_effort};
+use super::{
+    fx::{enrich_transaction, enrich_transactions},
+    parse_numeric_19_4, publish_best_effort,
+};
 use crate::{
     app_state::AppState,
-    dto::{CreateTransactionRequest, MoneyInput, TransactionResponse},
+    dto::{CreateTransactionRequest, ListTransactionsQuery, MoneyInput, TransactionResponse},
 };
+
+struct ParsedListQuery {
+    filter: TransactionListFilter,
+    limit: PageLimit,
+}
+
+struct DateRange {
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+}
 
 struct ParsedTransactionInput {
     kind: TransactionKind,
@@ -69,16 +86,40 @@ impl ParsedTransactionInput {
     }
 }
 
+/// `GET /transactions` — keyset-paginated, filtered, role-scoped, FX-enriched ledger feed.
+pub async fn get_transactions<C, T, M, E, P>(
+    State(state): State<AppState<C, T, M, E, P>>,
+    claims: AuthClaims,
+    query: Result<Query<ListTransactionsQuery>, QueryRejection>,
+) -> Response
+where
+    C: Send + Sync + 'static,
+    T: TransactionRepository + Send + Sync + 'static,
+    M: FamilyCurrencyReader + Send + Sync + 'static,
+    E: ExchangeRateReader + Send + Sync + 'static,
+    P: Send + Sync + 'static,
+{
+    let parsed = match parse_list_transactions_query(query, &claims) {
+        Ok(parsed) => parsed,
+        Err(err) => return err.into_response(),
+    };
+    match list_transactions_workflow(&state, &claims, parsed).await {
+        Ok(page) => ok(page).into_response(),
+        Err(err) => domain_error_response(err),
+    }
+}
+
 /// `POST /transactions` — records an income, expense, transfer, or cash withdrawal transaction.
-pub async fn post_transactions<C, T, M, P>(
-    State(state): State<AppState<C, T, M, P>>,
+pub async fn post_transactions<C, T, M, E, P>(
+    State(state): State<AppState<C, T, M, E, P>>,
     claims: AuthClaims,
     ApiJson(req): ApiJson<CreateTransactionRequest>,
 ) -> Response
 where
     C: Send + Sync + 'static,
     T: TransactionRepository + Send + Sync + 'static,
-    M: Send + Sync + 'static,
+    M: FamilyCurrencyReader + Send + Sync + 'static,
+    E: ExchangeRateReader + Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     match record_transaction_workflow(&state, &claims, req).await {
@@ -88,13 +129,46 @@ where
     }
 }
 
-async fn record_transaction_workflow<C, T, M, P>(
-    state: &AppState<C, T, M, P>,
+async fn list_transactions_workflow<C, T, M, E, P>(
+    state: &AppState<C, T, M, E, P>,
+    claims: &AuthClaims,
+    parsed: ParsedListQuery,
+) -> Result<Page<TransactionResponse>, DomainError>
+where
+    T: TransactionRepository,
+    M: FamilyCurrencyReader,
+    E: ExchangeRateReader,
+{
+    let rows = state
+        .tx_repo
+        .list_keyset(claims.family_id, &parsed.filter)
+        .await?;
+    let raw_page = Page::from_limited_query_result(rows, parsed.limit, |tx| {
+        (tx.occurred_at(), tx.id().into_inner())
+    });
+    let items = enrich_transactions(
+        &*state.membership_reader,
+        &*state.rate_reader,
+        claims.family_id,
+        &raw_page.items,
+    )
+    .await?;
+    Ok(Page {
+        items,
+        next_cursor: raw_page.next_cursor,
+        has_more: raw_page.has_more,
+    })
+}
+
+async fn record_transaction_workflow<C, T, M, E, P>(
+    state: &AppState<C, T, M, E, P>,
     claims: &AuthClaims,
     req: CreateTransactionRequest,
 ) -> Result<RecordHttpResult, DomainError>
 where
     T: TransactionRepository,
+    M: FamilyCurrencyReader,
+    E: ExchangeRateReader,
     P: EventPublisher,
 {
     let input = parse_transaction_input(req)?;
@@ -111,15 +185,155 @@ where
             |ctx| build_transaction(claims, &input, ctx),
         )
         .await?;
+    finalize_record_outcome(state, claims.family_id, outcome, &events).await
+}
+
+async fn finalize_record_outcome<C, T, M, E, P>(
+    state: &AppState<C, T, M, E, P>,
+    family_id: FamilyId,
+    outcome: RecordOutcome,
+    events: &[DomainEvent],
+) -> Result<RecordHttpResult, DomainError>
+where
+    M: FamilyCurrencyReader,
+    E: ExchangeRateReader,
+    P: EventPublisher,
+{
     match outcome {
         RecordOutcome::Created(tx) => {
-            publish_best_effort(&*state.publisher, &events).await;
-            Ok(RecordHttpResult::Created(TransactionResponse::from(&tx)))
+            publish_best_effort(&*state.publisher, events).await;
+            let resp =
+                enrich_transaction(&*state.membership_reader, &*state.rate_reader, family_id, &tx)
+                    .await?;
+            Ok(RecordHttpResult::Created(resp))
         }
         RecordOutcome::Replayed(tx) => {
-            Ok(RecordHttpResult::Replayed(TransactionResponse::from(&tx)))
+            let resp =
+                enrich_transaction(&*state.membership_reader, &*state.rate_reader, family_id, &tx)
+                    .await?;
+            Ok(RecordHttpResult::Replayed(resp))
         }
     }
+}
+
+fn parse_list_transactions_query(
+    query: Result<Query<ListTransactionsQuery>, QueryRejection>,
+    claims: &AuthClaims,
+) -> Result<ParsedListQuery, ApiError> {
+    let Query(raw) = query.map_err(|err| bad_query(err.body_text()))?;
+    let cursor = raw.cursor.as_deref().map(parse_cursor).transpose()?;
+    let limit = parse_page_limit(raw.limit.as_deref())?;
+    let category_id = raw
+        .category
+        .as_deref()
+        .map(|s| parse_uuid_param::<CategoryId>(s, "category"))
+        .transpose()?;
+    let account_id = raw
+        .account
+        .as_deref()
+        .map(|s| parse_uuid_param::<AccountId>(s, "account"))
+        .transpose()?;
+    let kind = raw.kind.as_deref().map(parse_kind_param).transpose()?;
+    let range = parse_date_range(raw.from.as_deref(), raw.to.as_deref())?;
+    let include_audit = parse_bool_param(raw.include_audit.as_deref())?;
+    let filter = TransactionListFilter {
+        cursor,
+        fetch_limit: u32::try_from(limit.query_limit_plus_one()).unwrap_or(51),
+        category_id,
+        account_id,
+        kind,
+        from: range.from,
+        to: range.to,
+        include_audit,
+        scoped_to_member_id: resolve_member_scope(claims),
+    };
+    Ok(ParsedListQuery { filter, limit })
+}
+
+fn resolve_member_scope(claims: &AuthClaims) -> Option<domain::value_objects::MemberId> {
+    if claims
+        .role
+        .has_permission(&claims.permissions, Permission::ViewAllTransactions)
+    {
+        None
+    } else {
+        Some(claims.member_id)
+    }
+}
+
+fn parse_cursor(raw: &str) -> Result<(DateTime<Utc>, TransactionId), ApiError> {
+    let cursor = PageCursor::decode(raw).map_err(|_| {
+        ApiError::problem(
+            StatusCode::BAD_REQUEST,
+            "INVALID_CURSOR",
+            "Invalid pagination cursor",
+        )
+    })?;
+    Ok((cursor.timestamp, TransactionId::from_uuid(cursor.id)))
+}
+
+fn parse_page_limit(raw: Option<&str>) -> Result<PageLimit, ApiError> {
+    let Some(value) = raw else {
+        return Ok(PageLimit::default());
+    };
+    let parsed = value.parse::<u32>().map_err(|_| invalid_page_limit())?;
+    PageLimit::try_new(parsed).map_err(|_| invalid_page_limit())
+}
+
+fn parse_uuid_param<T: FromStr>(raw: &str, name: &str) -> Result<T, ApiError> {
+    raw.parse::<T>()
+        .map_err(|_| bad_query(format!("Invalid '{name}' query parameter; expected UUID")))
+}
+
+fn parse_kind_param(raw: &str) -> Result<TransactionKind, ApiError> {
+    TransactionKind::try_from(raw)
+        .map_err(|_| bad_query("Invalid 'kind' query parameter; unknown transaction kind"))
+}
+
+fn parse_date_range(
+    raw_from: Option<&str>,
+    raw_to: Option<&str>,
+) -> Result<DateRange, ApiError> {
+    let from = raw_from.map(|s| parse_rfc3339(s, "from")).transpose()?;
+    let to = raw_to.map(|s| parse_rfc3339(s, "to")).transpose()?;
+    if let (Some(start), Some(end)) = (from, to)
+        && start > end
+    {
+        return Err(bad_query("'from' must be less than or equal to 'to'"));
+    }
+    Ok(DateRange { from, to })
+}
+
+fn parse_rfc3339(raw: &str, name: &str) -> Result<DateTime<Utc>, ApiError> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|_| {
+            bad_query(format!(
+                "Invalid '{name}' query parameter; expected RFC 3339 timestamp"
+            ))
+        })
+}
+
+fn parse_bool_param(raw: Option<&str>) -> Result<bool, ApiError> {
+    match raw {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_) => Err(bad_query(
+            "Invalid 'include_audit' query parameter; expected true or false",
+        )),
+    }
+}
+
+fn bad_query(detail: impl Into<String>) -> ApiError {
+    ApiError::problem(StatusCode::BAD_REQUEST, "INVALID_QUERY_PARAM", detail)
+}
+
+fn invalid_page_limit() -> ApiError {
+    ApiError::problem(
+        StatusCode::BAD_REQUEST,
+        "INVALID_PAGE_LIMIT",
+        "Page limit must be an integer between 1 and 50",
+    )
 }
 
 fn parse_transaction_input(
@@ -176,18 +390,20 @@ fn validate_account_and_dest_shape(
     has_destination_amount: bool,
 ) -> Result<(), DomainError> {
     match kind {
-        TransactionKind::Income => {
-            validate_single_leg(destination.is_some() && source.is_none(), has_destination_amount, "Income requires destination_account_id and forbids source_account_id")
-        }
-        TransactionKind::Expense => {
-            validate_single_leg(source.is_some() && destination.is_none(), has_destination_amount, "Expense requires source_account_id and forbids destination_account_id")
-        }
+        TransactionKind::Income => validate_single_leg(
+            destination.is_some() && source.is_none(),
+            has_destination_amount,
+            "Income requires destination_account_id and forbids source_account_id",
+        ),
+        TransactionKind::Expense => validate_single_leg(
+            source.is_some() && destination.is_none(),
+            has_destination_amount,
+            "Expense requires source_account_id and forbids destination_account_id",
+        ),
         TransactionKind::Transfer | TransactionKind::CashWithdrawal => {
             validate_two_leg(source.is_some() && destination.is_some())
         }
-        TransactionKind::Reversal | TransactionKind::LoanPayment => {
-            validate_creatable_kind(kind)
-        }
+        TransactionKind::Reversal | TransactionKind::LoanPayment => validate_creatable_kind(kind),
     }
 }
 

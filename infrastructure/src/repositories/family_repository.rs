@@ -1,4 +1,5 @@
-//! Aurora DSQL persistence adapter for [`FamilyRepository`] and [`MembershipReader`].
+//! Aurora DSQL persistence adapter for [`FamilyRepository`], [`MembershipReader`],
+//! and [`FamilyCurrencyReader`].
 
 use aurora_dsql_sqlx_connector::{OCCRetryConfig, retry_on_occ};
 use chrono::{DateTime, Utc};
@@ -14,8 +15,8 @@ use domain::{
     errors::DomainError,
     events::DomainEvent,
     ports::{
-        FamilyRepository, FamilySummary, MemberAccess, MemberSummary, MembershipReader, TokenScope,
-        Updated, UserFamilySummary,
+        FamilyCurrencyReader, FamilyRepository, FamilySummary, MemberAccess, MemberSummary,
+        MembershipReader, TokenScope, Updated, UserFamilySummary,
     },
     value_objects::{
         CurrencyCode, FamilyId, FamilyName, InviteId, InviteTokenHash, MemberDisplayName, MemberId,
@@ -27,7 +28,8 @@ use super::family_writes::{
     Snapshot, TxFailure, apply_changes, ensure_change_budget, insert_aggregate,
 };
 
-/// Aurora DSQL implementation of [`FamilyRepository`] and [`MembershipReader`].
+/// Aurora DSQL implementation of [`FamilyRepository`], [`MembershipReader`],
+/// and [`FamilyCurrencyReader`].
 #[derive(Debug, Clone)]
 pub struct DsqlFamilyRepository {
     pool: PgPool,
@@ -159,6 +161,37 @@ impl MembershipReader for DsqlFamilyRepository {
             .map_err(|err| internal_err("Failed to commit read-only active member tx", err))?;
 
         Ok(exists)
+    }
+}
+
+impl FamilyCurrencyReader for DsqlFamilyRepository {
+    async fn find_home_currency(
+        &self,
+        family_id: FamilyId,
+    ) -> Result<Option<CurrencyCode>, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN READ ONLY")
+            .await
+            .map_err(|err| internal_err("Failed to begin read-only home currency tx", err))?;
+
+        let raw = sqlx::query_scalar::<_, String>(
+            "SELECT home_currency FROM family_families WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(family_id.into_inner())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| internal_err("Failed to query family home_currency", err))?;
+
+        tx.commit()
+            .await
+            .map_err(|err| internal_err("Failed to commit read-only home currency tx", err))?;
+
+        raw.map(|code| {
+            CurrencyCode::try_new(code.trim())
+                .map_err(|err| internal_err("Invalid persisted home currency", err))
+        })
+        .transpose()
     }
 }
 

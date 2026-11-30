@@ -1,6 +1,7 @@
 //! HTTP handlers and shared workflow helpers for `ledger_service`.
 
 mod categories;
+mod fx;
 mod transactions;
 
 use std::str::FromStr;
@@ -20,7 +21,7 @@ use domain::{
 };
 
 pub use categories::{delete_category, get_categories, post_categories, put_category};
-pub use transactions::post_transactions;
+pub use transactions::{get_transactions, post_transactions};
 
 const MAX_DECIMAL_SCALE: u32 = 4;
 const MAX_NUMERIC_19_4_UNITS: u128 = 9_999_999_999_999_999_999;

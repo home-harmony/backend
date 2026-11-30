@@ -35,8 +35,8 @@ struct ParsedCategoryUpdate {
 }
 
 /// `GET /categories` — lists global system and family custom categories.
-pub async fn get_categories<C, T, M, P>(
-    State(state): State<AppState<C, T, M, P>>,
+pub async fn get_categories<C, T, M, E, P>(
+    State(state): State<AppState<C, T, M, E, P>>,
     claims: AuthClaims,
     query: Result<Query<ListCategoriesQuery>, QueryRejection>,
 ) -> Response
@@ -44,6 +44,7 @@ where
     C: CategoryRepository + Send + Sync + 'static,
     T: Send + Sync + 'static,
     M: Send + Sync + 'static,
+    E: Send + Sync + 'static,
     P: Send + Sync + 'static,
 {
     let params = match query {
@@ -64,8 +65,8 @@ where
 }
 
 /// `POST /categories` — creates a custom family category (`Permission::RecordAnyTransaction`).
-pub async fn post_categories<C, T, M, P>(
-    State(state): State<AppState<C, T, M, P>>,
+pub async fn post_categories<C, T, M, E, P>(
+    State(state): State<AppState<C, T, M, E, P>>,
     claims: AuthClaims,
     ApiJson(req): ApiJson<CreateCategoryRequest>,
 ) -> Response
@@ -73,6 +74,7 @@ where
     C: CategoryRepository + Send + Sync + 'static,
     T: Send + Sync + 'static,
     M: Send + Sync + 'static,
+    E: Send + Sync + 'static,
     P: Send + Sync + 'static,
 {
     match create_category_workflow(&*state.category_repo, &claims, req).await {
@@ -82,8 +84,8 @@ where
 }
 
 /// `PUT /categories/{id}` — updates mutable metadata on an active custom category.
-pub async fn put_category<C, T, M, P>(
-    State(state): State<AppState<C, T, M, P>>,
+pub async fn put_category<C, T, M, E, P>(
+    State(state): State<AppState<C, T, M, E, P>>,
     claims: AuthClaims,
     Path(raw_id): Path<String>,
     ApiJson(req): ApiJson<UpdateCategoryRequest>,
@@ -92,6 +94,7 @@ where
     C: CategoryRepository + Send + Sync + 'static,
     T: Send + Sync + 'static,
     M: Send + Sync + 'static,
+    E: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let category_id = match parse_path_category_id(&raw_id) {
@@ -105,8 +108,8 @@ where
 }
 
 /// `DELETE /categories/{id}` — soft-deletes an active custom category.
-pub async fn delete_category<C, T, M, P>(
-    State(state): State<AppState<C, T, M, P>>,
+pub async fn delete_category<C, T, M, E, P>(
+    State(state): State<AppState<C, T, M, E, P>>,
     claims: AuthClaims,
     Path(raw_id): Path<String>,
 ) -> Response
@@ -114,6 +117,7 @@ where
     C: CategoryRepository + Send + Sync + 'static,
     T: Send + Sync + 'static,
     M: Send + Sync + 'static,
+    E: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let category_id = match parse_path_category_id(&raw_id) {
@@ -149,8 +153,8 @@ async fn create_category_workflow<C: CategoryRepository>(
     Ok(CategoryResponse::from(&category))
 }
 
-async fn update_category_workflow<C, T, M, P>(
-    state: &AppState<C, T, M, P>,
+async fn update_category_workflow<C, T, M, E, P>(
+    state: &AppState<C, T, M, E, P>,
     claims: &AuthClaims,
     category_id: CategoryId,
     req: UpdateCategoryRequest,
@@ -170,8 +174,8 @@ where
     Ok(updated.value)
 }
 
-async fn delete_category_workflow<C, T, M, P>(
-    state: &AppState<C, T, M, P>,
+async fn delete_category_workflow<C, T, M, E, P>(
+    state: &AppState<C, T, M, E, P>,
     claims: &AuthClaims,
     category_id: CategoryId,
 ) -> Result<(), DomainError>

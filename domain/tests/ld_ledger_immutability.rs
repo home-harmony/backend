@@ -1,5 +1,7 @@
 //! Blind spec-backed conformance tests for `backend/specs/domain/ledger-immutability.md`
-//! (`LD-01`..`LD-07`, `LD-11`, `LD-12`, `LD-18`).
+//! (`LD-01`..`LD-12`, `LD-18`).
+
+use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
@@ -15,8 +17,8 @@ use domain::events::DomainEvent;
 use domain::ports::AccountAccess;
 use domain::value_objects::{
     AccountId, AccountKind, CategoryIcon, CategoryId, CategoryKind, CategoryName, CurrencyCode,
-    FamilyId, HexColor, MemberId, Permission, PositiveMoney, Role, Tag, TransactionDescription,
-    TransactionKind,
+    FamilyId, HexColor, MemberId, Permission, PositiveMoney, Role, SignedMoney, Tag,
+    TransactionDescription, TransactionKind,
 };
 
 struct CallerSpec {
@@ -225,6 +227,30 @@ fn ld_07_cash_withdrawal_requires_non_cash_source_and_cash_destination() {
 }
 
 #[test]
+fn ld_08_same_currency_transfer_and_withdrawal_reject_destination_amount() {
+    for code in ["USD", "EUR"] {
+        assert_ld_08_same_currency_rejects_dest_amount(code).unwrap();
+        assert_ld_08_same_currency_without_dest_amount_succeeds(code).unwrap();
+    }
+}
+
+#[test]
+fn ld_09_cross_currency_transfer_and_withdrawal_enforce_destination_amount_and_currency() {
+    assert_ld_09_missing_destination_amount_rejected().unwrap();
+    assert_ld_09_mismatched_destination_currency_rejected("USD").unwrap();
+    assert_ld_09_mismatched_destination_currency_rejected("MDL").unwrap();
+    assert_ld_09_valid_cross_currency_transfer_and_withdrawal().unwrap();
+}
+
+#[test]
+fn ld_10_cross_currency_implied_rate_and_fx_spread_calculations() {
+    assert_ld_10_implied_rate_on_cross_and_single_currency().unwrap();
+    assert_ld_10_fx_spread_source_is_home().unwrap();
+    assert_ld_10_fx_spread_dest_is_home().unwrap();
+    assert_ld_10_fx_spread_third_currency_pair().unwrap();
+}
+
+#[test]
 fn ld_11_deleted_accounts_and_categories_rejected_across_all_record_paths() {
     assert_ld_11_deleted_refs_on_income().unwrap();
     assert_ld_11_deleted_refs_on_expense().unwrap();
@@ -259,11 +285,31 @@ fn base_time() -> DateTime<Utc> {
 }
 
 fn usd() -> Result<CurrencyCode, DomainError> {
-    Ok(CurrencyCode::try_new("USD")?)
+    currency("USD")
+}
+
+fn currency(code: &str) -> Result<CurrencyCode, DomainError> {
+    Ok(CurrencyCode::try_new(code)?)
 }
 
 fn positive_usd(cents: i64) -> Result<PositiveMoney, DomainError> {
-    PositiveMoney::new(Decimal::new(cents, 2), usd()?)
+    positive_money(cents, "USD")
+}
+
+fn positive_money(cents: i64, code: &str) -> Result<PositiveMoney, DomainError> {
+    PositiveMoney::new(Decimal::new(cents, 2), currency(code)?)
+}
+
+fn signed_money(cents: i64, code: &str) -> Result<SignedMoney, DomainError> {
+    Ok(SignedMoney::new(Decimal::new(cents, 2), currency(code)?))
+}
+
+fn rate_map(entries: &[(&str, Decimal)]) -> Result<BTreeMap<CurrencyCode, Decimal>, DomainError> {
+    let mut map = BTreeMap::new();
+    for &(code, rate) in entries {
+        map.insert(currency(code)?, rate);
+    }
+    Ok(map)
 }
 
 fn account_access(
@@ -277,6 +323,20 @@ fn account_access(
         kind,
         currency: usd()?,
         is_deleted,
+    })
+}
+
+fn account_with_currency(
+    owner: MemberId,
+    kind: AccountKind,
+    code: &str,
+) -> Result<AccountAccess, DomainError> {
+    Ok(AccountAccess {
+        account_id: AccountId::new_v4(),
+        owner_member_id: owner,
+        kind,
+        currency: currency(code)?,
+        is_deleted: false,
     })
 }
 
@@ -785,6 +845,300 @@ fn assert_ld_07_invalid_destinations_for_source(src_kind: AccountKind) -> Result
             "LD-07: {src_kind:?} -> {dst_kind:?} must fail"
         );
     }
+    Ok(())
+}
+
+fn assert_ld_08_same_currency_rejects_dest_amount(code: &str) -> Result<(), DomainError> {
+    let member_id = MemberId::new_v4();
+    let src = account_with_currency(member_id, AccountKind::DebitCard, code)?;
+    let dst = account_with_currency(member_id, AccountKind::Cash, code)?;
+
+    for dest_cents in [5_000_i64, 10_000_i64] {
+        let transfer_res = Transaction::record_transfer(transfer_params_with_amounts(
+            member_id,
+            &src,
+            &dst,
+            positive_money(10_000, code)?,
+            Some(positive_money(dest_cents, code)?),
+        ));
+        assert_eq!(
+            transfer_res,
+            Err(DomainError::SameCurrencyDestinationForbidden),
+            "LD-08: same-currency transfer ({code}) must reject destination_amount"
+        );
+
+        let withdrawal_res = Transaction::record_cash_withdrawal(transfer_params_with_amounts(
+            member_id,
+            &src,
+            &dst,
+            positive_money(10_000, code)?,
+            Some(positive_money(dest_cents, code)?),
+        ));
+        assert_eq!(
+            withdrawal_res,
+            Err(DomainError::SameCurrencyDestinationForbidden),
+            "LD-08: same-currency withdrawal ({code}) must reject destination_amount"
+        );
+    }
+    Ok(())
+}
+
+fn assert_ld_08_same_currency_without_dest_amount_succeeds(code: &str) -> Result<(), DomainError> {
+    let member_id = MemberId::new_v4();
+    let src = account_with_currency(member_id, AccountKind::BankAccount, code)?;
+    let dst = account_with_currency(member_id, AccountKind::Cash, code)?;
+
+    let (transfer_tx, transfer_events) = Transaction::record_transfer_at(
+        transfer_params_with_amounts(member_id, &src, &dst, positive_money(5_000, code)?, None),
+        base_time(),
+    )?;
+    assert!(transfer_tx.destination_amount().is_none(), "LD-08");
+    assert_recorded_event(&transfer_tx, &transfer_events, "LD-08");
+
+    let (withdrawal_tx, withdrawal_events) = Transaction::record_cash_withdrawal_at(
+        transfer_params_with_amounts(member_id, &src, &dst, positive_money(5_000, code)?, None),
+        base_time(),
+    )?;
+    assert!(withdrawal_tx.destination_amount().is_none(), "LD-08");
+    assert_recorded_event(&withdrawal_tx, &withdrawal_events, "LD-08");
+    Ok(())
+}
+
+fn assert_ld_09_missing_destination_amount_rejected() -> Result<(), DomainError> {
+    let member_id = MemberId::new_v4();
+    let src = account_with_currency(member_id, AccountKind::DebitCard, "MDL")?;
+    let dst = account_with_currency(member_id, AccountKind::Cash, "EUR")?;
+    let expected = Err(DomainError::CrossCurrencyDestinationRequired);
+
+    let transfer_res = Transaction::record_transfer(transfer_params_with_amounts(
+        member_id,
+        &src,
+        &dst,
+        positive_money(195_000, "MDL")?,
+        None,
+    ));
+    assert_eq!(transfer_res, expected, "LD-09: transfer missing dest amt");
+
+    let withdrawal_res = Transaction::record_cash_withdrawal(transfer_params_with_amounts(
+        member_id,
+        &src,
+        &dst,
+        positive_money(195_000, "MDL")?,
+        None,
+    ));
+    assert_eq!(
+        withdrawal_res, expected,
+        "LD-09: withdrawal missing dest amt"
+    );
+    Ok(())
+}
+
+fn assert_ld_09_mismatched_destination_currency_rejected(
+    bad_code: &str,
+) -> Result<(), DomainError> {
+    let member_id = MemberId::new_v4();
+    let src = account_with_currency(member_id, AccountKind::DebitCard, "MDL")?;
+    let dst = account_with_currency(member_id, AccountKind::Cash, "EUR")?;
+    let expected = Err(DomainError::CurrencyMismatch {
+        expected: currency("EUR")?,
+        actual: currency(bad_code)?,
+    });
+
+    let transfer_res = Transaction::record_transfer(transfer_params_with_amounts(
+        member_id,
+        &src,
+        &dst,
+        positive_money(195_000, "MDL")?,
+        Some(positive_money(10_000, bad_code)?),
+    ));
+    assert_eq!(
+        transfer_res, expected,
+        "LD-09: transfer mismatched destination currency {bad_code}"
+    );
+
+    let withdrawal_res = Transaction::record_cash_withdrawal(transfer_params_with_amounts(
+        member_id,
+        &src,
+        &dst,
+        positive_money(195_000, "MDL")?,
+        Some(positive_money(10_000, bad_code)?),
+    ));
+    assert_eq!(
+        withdrawal_res, expected,
+        "LD-09: withdrawal mismatched destination currency {bad_code}"
+    );
+    Ok(())
+}
+
+fn assert_ld_09_valid_cross_currency_transfer_and_withdrawal() -> Result<(), DomainError> {
+    let member_id = MemberId::new_v4();
+    let src = account_with_currency(member_id, AccountKind::BankAccount, "MDL")?;
+    let dst = account_with_currency(member_id, AccountKind::Cash, "EUR")?;
+    let src_amt = positive_money(195_000, "MDL")?;
+    let dst_amt = positive_money(10_000, "EUR")?;
+
+    for (as_withdrawal, expected_kind) in [
+        (false, TransactionKind::Transfer),
+        (true, TransactionKind::CashWithdrawal),
+    ] {
+        let params = transfer_params_with_amounts(
+            member_id,
+            &src,
+            &dst,
+            src_amt.clone(),
+            Some(dst_amt.clone()),
+        );
+        let (tx, events) = if as_withdrawal {
+            Transaction::record_cash_withdrawal_at(params, base_time())?
+        } else {
+            Transaction::record_transfer_at(params, base_time())?
+        };
+        assert_cross_currency_tx(&tx, &events, expected_kind, &src, &dst, &src_amt, &dst_amt);
+    }
+    Ok(())
+}
+
+fn assert_cross_currency_tx(
+    tx: &Transaction,
+    events: &[DomainEvent],
+    kind: TransactionKind,
+    src: &AccountAccess,
+    dst: &AccountAccess,
+    src_amt: &PositiveMoney,
+    dst_amt: &PositiveMoney,
+) {
+    assert_eq!(tx.id().as_uuid().get_version_num(), 7, "LD-09: UUID v7");
+    assert_eq!(tx.kind(), kind, "LD-09");
+    assert_eq!(tx.amount(), src_amt, "LD-09");
+    assert_eq!(tx.destination_amount(), Some(dst_amt), "LD-09");
+    assert_eq!(tx.source_account_id(), Some(src.account_id), "LD-09");
+    assert_eq!(tx.destination_account_id(), Some(dst.account_id), "LD-09");
+    assert_recorded_event(tx, events, "LD-09");
+}
+
+fn assert_ld_10_implied_rate_on_cross_and_single_currency() -> Result<(), DomainError> {
+    let expected_rate = Decimal::from(100) / Decimal::from(1950);
+    let transfer = sample_cross_currency_tx("MDL", 195_000, "EUR", 10_000, false)?;
+    let withdrawal = sample_cross_currency_tx("MDL", 195_000, "EUR", 10_000, true)?;
+    assert_eq!(transfer.implied_rate(), Some(expected_rate), "LD-10");
+    assert_eq!(withdrawal.implied_rate(), Some(expected_rate), "LD-10");
+
+    let member_id = MemberId::new_v4();
+    let bank = account_access(member_id, AccountKind::BankAccount, false)?;
+    let cash = account_access(member_id, AccountKind::Cash, false)?;
+    let inc_cat = system_category(CategoryKind::Income, "Salary")?;
+    let caller = CallerSpec {
+        role: Role::Member,
+        permissions: &[],
+    };
+    let (income, _) = record_income_for(member_id, &caller, &bank, Some(&inc_cat))?;
+    let expense = sample_expense_tx(base_time(), Uuid::new_v4())?;
+    let (same_transfer, _) = record_transfer_for(member_id, &caller, &bank, &cash)?;
+    let (same_withdrawal, _) = record_cash_withdrawal_for(member_id, &caller, &bank, &cash)?;
+    let mdl = currency("MDL")?;
+    let rates = rate_map(&[
+        ("EUR", Decimal::new(1_920, 2)),
+        ("USD", Decimal::new(1_800, 2)),
+    ])?;
+
+    for tx in [income, expense, same_transfer, same_withdrawal] {
+        assert_eq!(tx.implied_rate(), None, "LD-10: single-currency rate");
+        assert_eq!(
+            tx.fx_spread(&mdl, &rates),
+            None,
+            "LD-10: single-currency spread"
+        );
+    }
+    Ok(())
+}
+
+fn assert_ld_10_fx_spread_source_is_home() -> Result<(), DomainError> {
+    let mdl = currency("MDL")?;
+    let transfer = sample_cross_currency_tx("MDL", 195_000, "EUR", 10_000, false)?;
+    let withdrawal = sample_cross_currency_tx("MDL", 195_000, "EUR", 10_000, true)?;
+
+    let official_1920 = rate_map(&[("EUR", Decimal::new(1_920, 2))])?;
+    let official_1980 = rate_map(&[("EUR", Decimal::new(1_980, 2))])?;
+    let official_1950 = rate_map(&[("EUR", Decimal::new(1_950, 2))])?;
+    let empty_rates = BTreeMap::new();
+    let unrelated_rates = rate_map(&[("USD", Decimal::new(1_800, 2))])?;
+
+    for tx in [&transfer, &withdrawal] {
+        assert_eq!(
+            tx.fx_spread(&mdl, &official_1920),
+            Some(signed_money(3_000, "MDL")?),
+            "LD-10: 1950 - 1920 = +30.00 MDL"
+        );
+        assert_eq!(
+            tx.fx_spread(&mdl, &official_1980),
+            Some(signed_money(-3_000, "MDL")?),
+            "LD-10: better-than-official rate gives negative spread -30.00 MDL"
+        );
+        assert_eq!(
+            tx.fx_spread(&mdl, &official_1950),
+            Some(signed_money(0, "MDL")?),
+            "LD-10: exact official rate gives 0.00 MDL spread"
+        );
+        assert_eq!(tx.fx_spread(&mdl, &empty_rates), None, "LD-10: empty map");
+        assert_eq!(
+            tx.fx_spread(&mdl, &unrelated_rates),
+            None,
+            "LD-10: missing EUR rate"
+        );
+    }
+    Ok(())
+}
+
+fn assert_ld_10_fx_spread_dest_is_home() -> Result<(), DomainError> {
+    let mdl = currency("MDL")?;
+    let tx = sample_cross_currency_tx("EUR", 10_000, "MDL", 190_000, false)?;
+
+    let official_1920 = rate_map(&[("EUR", Decimal::new(1_920, 2))])?;
+    let official_1880 = rate_map(&[("EUR", Decimal::new(1_880, 2))])?;
+    let empty_rates = BTreeMap::new();
+
+    assert_eq!(
+        tx.fx_spread(&mdl, &official_1920),
+        Some(signed_money(2_000, "MDL")?),
+        "LD-10: 100 EUR @ 19.20 -> 1900 MDL = +20.00 MDL spread"
+    );
+    assert_eq!(
+        tx.fx_spread(&mdl, &official_1880),
+        Some(signed_money(-2_000, "MDL")?),
+        "LD-10: 100 EUR @ 18.80 -> 1900 MDL = -20.00 MDL spread"
+    );
+    assert_eq!(
+        tx.fx_spread(&mdl, &empty_rates),
+        None,
+        "LD-10: missing EUR rate when dest is home"
+    );
+    Ok(())
+}
+
+fn assert_ld_10_fx_spread_third_currency_pair() -> Result<(), DomainError> {
+    let mdl = currency("MDL")?;
+    let loss_tx = sample_cross_currency_tx("EUR", 10_000, "USD", 10_500, false)?;
+    let gain_tx = sample_cross_currency_tx("EUR", 10_000, "USD", 10_800, false)?;
+
+    let both_rates = rate_map(&[
+        ("EUR", Decimal::new(1_920, 2)),
+        ("USD", Decimal::new(1_800, 2)),
+    ])?;
+    let only_eur = rate_map(&[("EUR", Decimal::new(1_920, 2))])?;
+    let only_usd = rate_map(&[("USD", Decimal::new(1_800, 2))])?;
+
+    assert_eq!(
+        loss_tx.fx_spread(&mdl, &both_rates),
+        Some(signed_money(3_000, "MDL")?),
+        "LD-10: 100 EUR (1920 MDL) -> 105 USD (1890 MDL) = +30.00 MDL"
+    );
+    assert_eq!(
+        gain_tx.fx_spread(&mdl, &both_rates),
+        Some(signed_money(-2_400, "MDL")?),
+        "LD-10: 100 EUR (1920 MDL) -> 108 USD (1944 MDL) = -24.00 MDL"
+    );
+    assert_eq!(loss_tx.fx_spread(&mdl, &only_eur), None, "LD-10: no USD");
+    assert_eq!(loss_tx.fx_spread(&mdl, &only_usd), None, "LD-10: no EUR");
     Ok(())
 }
 
@@ -1320,6 +1674,55 @@ fn record_cash_withdrawal_for(
         None,
     )?;
     Transaction::record_cash_withdrawal(params)
+}
+
+fn transfer_params_with_amounts<'a>(
+    caller_member_id: MemberId,
+    source_account: &'a AccountAccess,
+    destination_account: &'a AccountAccess,
+    amount: PositiveMoney,
+    destination_amount: Option<PositiveMoney>,
+) -> RecordTransferParams<'a> {
+    RecordTransferParams {
+        family_id: FamilyId::new_v4(),
+        caller_member_id,
+        caller_role: Role::Member,
+        caller_permissions: &[],
+        source_account,
+        destination_account,
+        category: None,
+        amount,
+        destination_amount,
+        tags: vec![],
+        description: None,
+        occurred_at: base_time(),
+        idempotency_key: Uuid::new_v4(),
+    }
+}
+
+fn sample_cross_currency_tx(
+    src_code: &str,
+    src_cents: i64,
+    dst_code: &str,
+    dst_cents: i64,
+    as_withdrawal: bool,
+) -> Result<Transaction, DomainError> {
+    let member_id = MemberId::new_v4();
+    let src = account_with_currency(member_id, AccountKind::BankAccount, src_code)?;
+    let dst = account_with_currency(member_id, AccountKind::Cash, dst_code)?;
+    let params = transfer_params_with_amounts(
+        member_id,
+        &src,
+        &dst,
+        positive_money(src_cents, src_code)?,
+        Some(positive_money(dst_cents, dst_code)?),
+    );
+    let (tx, _) = if as_withdrawal {
+        Transaction::record_cash_withdrawal_at(params, base_time())?
+    } else {
+        Transaction::record_transfer_at(params, base_time())?
+    };
+    Ok(tx)
 }
 
 fn assert_recorded_event(tx: &Transaction, events: &[DomainEvent], rule: &str) {

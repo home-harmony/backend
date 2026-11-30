@@ -12,18 +12,22 @@ use api::{
     response::{no_store_cache_layer, nosniff_layer},
 };
 use domain::{
-    ports::{CategoryRepository, EventPublisher, MembershipReader, TransactionRepository},
+    ports::{
+        CategoryRepository, EventPublisher, ExchangeRateReader, FamilyCurrencyReader,
+        MembershipReader, TransactionRepository,
+    },
     value_objects::{DomainAction, Permission},
 };
 
 use crate::{app_state::AppState, handlers};
 
-/// Builds the `ledger_service` Axum [`Router`] for Slice B2 Category and Transaction endpoints.
-pub fn build_router<C, T, M, P>(state: AppState<C, T, M, P>) -> Router
+/// Builds the `ledger_service` Axum [`Router`] for Category and Transaction endpoints.
+pub fn build_router<C, T, M, E, P>(state: AppState<C, T, M, E, P>) -> Router
 where
     C: CategoryRepository + Send + Sync + 'static,
     T: TransactionRepository + Send + Sync + 'static,
-    M: MembershipReader + Send + Sync + 'static,
+    M: MembershipReader + FamilyCurrencyReader + Send + Sync + 'static,
+    E: ExchangeRateReader + Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let router = add_category_collection_routes(Router::new(), &state);
@@ -35,14 +39,15 @@ where
         .with_state(state)
 }
 
-fn add_category_collection_routes<C, T, M, P>(
-    router: Router<AppState<C, T, M, P>>,
-    state: &AppState<C, T, M, P>,
-) -> Router<AppState<C, T, M, P>>
+fn add_category_collection_routes<C, T, M, E, P>(
+    router: Router<AppState<C, T, M, E, P>>,
+    state: &AppState<C, T, M, E, P>,
+) -> Router<AppState<C, T, M, E, P>>
 where
     C: CategoryRepository + Send + Sync + 'static,
     T: Send + Sync + 'static,
     M: MembershipReader + Send + Sync + 'static,
+    E: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     router
@@ -51,7 +56,7 @@ where
             with_family_auth(
                 state,
                 DomainAction::AccessLedger,
-                get(handlers::get_categories::<C, T, M, P>),
+                get(handlers::get_categories::<C, T, M, E, P>),
             ),
         )
         .route(
@@ -59,19 +64,20 @@ where
             with_family_auth(
                 state,
                 DomainAction::Permission(Permission::RecordAnyTransaction),
-                post(handlers::post_categories::<C, T, M, P>),
+                post(handlers::post_categories::<C, T, M, E, P>),
             ),
         )
 }
 
-fn add_category_item_routes<C, T, M, P>(
-    router: Router<AppState<C, T, M, P>>,
-    state: &AppState<C, T, M, P>,
-) -> Router<AppState<C, T, M, P>>
+fn add_category_item_routes<C, T, M, E, P>(
+    router: Router<AppState<C, T, M, E, P>>,
+    state: &AppState<C, T, M, E, P>,
+) -> Router<AppState<C, T, M, E, P>>
 where
     C: CategoryRepository + Send + Sync + 'static,
     T: Send + Sync + 'static,
     M: MembershipReader + Send + Sync + 'static,
+    E: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let mutate_action = DomainAction::Permission(Permission::RecordAnyTransaction);
@@ -81,7 +87,7 @@ where
             with_family_auth(
                 state,
                 mutate_action,
-                put(handlers::put_category::<C, T, M, P>),
+                put(handlers::put_category::<C, T, M, E, P>),
             ),
         )
         .route(
@@ -89,40 +95,51 @@ where
             with_family_auth(
                 state,
                 mutate_action,
-                delete(handlers::delete_category::<C, T, M, P>),
+                delete(handlers::delete_category::<C, T, M, E, P>),
             ),
         )
 }
 
-fn add_transaction_routes<C, T, M, P>(
-    router: Router<AppState<C, T, M, P>>,
-    state: &AppState<C, T, M, P>,
-) -> Router<AppState<C, T, M, P>>
+fn add_transaction_routes<C, T, M, E, P>(
+    router: Router<AppState<C, T, M, E, P>>,
+    state: &AppState<C, T, M, E, P>,
+) -> Router<AppState<C, T, M, E, P>>
 where
     C: Send + Sync + 'static,
     T: TransactionRepository + Send + Sync + 'static,
-    M: MembershipReader + Send + Sync + 'static,
+    M: MembershipReader + FamilyCurrencyReader + Send + Sync + 'static,
+    E: ExchangeRateReader + Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
-    router.route(
-        "/transactions",
-        with_family_auth(
-            state,
-            DomainAction::RecordTransactions,
-            post(handlers::post_transactions::<C, T, M, P>),
-        ),
-    )
+    router
+        .route(
+            "/transactions",
+            with_family_auth(
+                state,
+                DomainAction::AccessLedger,
+                get(handlers::get_transactions::<C, T, M, E, P>),
+            ),
+        )
+        .route(
+            "/transactions",
+            with_family_auth(
+                state,
+                DomainAction::RecordTransactions,
+                post(handlers::post_transactions::<C, T, M, E, P>),
+            ),
+        )
 }
 
-fn with_family_auth<C, T, M, P>(
-    state: &AppState<C, T, M, P>,
+fn with_family_auth<C, T, M, E, P>(
+    state: &AppState<C, T, M, E, P>,
     required_action: DomainAction,
-    method_router: MethodRouter<AppState<C, T, M, P>>,
-) -> MethodRouter<AppState<C, T, M, P>>
+    method_router: MethodRouter<AppState<C, T, M, E, P>>,
+) -> MethodRouter<AppState<C, T, M, E, P>>
 where
     C: Send + Sync + 'static,
     T: Send + Sync + 'static,
     M: MembershipReader + Send + Sync + 'static,
+    E: Send + Sync + 'static,
     P: Send + Sync + 'static,
 {
     let auth_state = FamilyAuthState {
