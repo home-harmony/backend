@@ -130,6 +130,36 @@ impl MembershipReader for DsqlFamilyRepository {
 
         row.map(map_member_access).transpose()
     }
+
+    async fn is_active_member(
+        &self,
+        family_id: FamilyId,
+        member_id: MemberId,
+    ) -> Result<bool, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN READ ONLY")
+            .await
+            .map_err(|err| internal_err("Failed to begin read-only active member tx", err))?;
+
+        let exists = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(\
+                SELECT 1 FROM family_members \
+                WHERE family_id = $1 AND id = $2 AND deleted_at IS NULL\
+             )",
+        )
+        .bind(family_id.into_inner())
+        .bind(member_id.into_inner())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| internal_err("Failed to check active family member", err))?;
+
+        tx.commit()
+            .await
+            .map_err(|err| internal_err("Failed to commit read-only active member tx", err))?;
+
+        Ok(exists)
+    }
 }
 
 impl FamilyRepository for DsqlFamilyRepository {

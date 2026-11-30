@@ -272,6 +272,17 @@ impl MembershipReader for FakeMembershipReader {
     ) -> Result<Option<MemberAccess>, DomainError> {
         Ok(self.memberships.get(&(family_id, user_id)).cloned())
     }
+
+    async fn is_active_member(
+        &self,
+        family_id: FamilyId,
+        member_id: MemberId,
+    ) -> Result<bool, DomainError> {
+        Ok(self
+            .memberships
+            .iter()
+            .any(|((fid, _), access)| *fid == family_id && access.member_id == member_id))
+    }
 }
 
 #[tokio::test]

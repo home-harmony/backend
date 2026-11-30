@@ -14,9 +14,9 @@
 | Term | Meaning / API Symbol | Concrete Representation |
 | :--- | :--- | :--- |
 | `Category` | `domain::entities::Category` | Ledger category (`CategoryId`, `family_id: Option<FamilyId>`, `CategoryName`, `CategoryKind`, `icon: Option<CategoryIcon>`, `color: Option<HexColor>`, `deleted_at`) |
-| `CategoryKind` | `domain::entities::CategoryKind` | `Income`, `Expense`, `Transfer` |
+| `CategoryKind` | `domain::value_objects::CategoryKind` | `Income`, `Expense`, `Transfer` |
 | `Transaction` | `domain::entities::Transaction` | Immutable financial movement (`TransactionId` UUID v7, `FamilyId`, `recorded_by: MemberId`, `TransactionKind`, `amount: PositiveMoney`, `destination_amount: Option<PositiveMoney>`, `source_account_id`, `destination_account_id`, `category_id`, `amendment_of_id`, `tags`, `description`, `occurred_at`, `created_at`, `idempotency_key: Uuid`, `deleted_at`) |
-| `TransactionKind` | `domain::entities::TransactionKind` | `Income`, `Expense`, `Transfer`, `CashWithdrawal`, `LoanPayment`, `Reversal` |
+| `TransactionKind` | `domain::value_objects::TransactionKind` | `Income`, `Expense`, `Transfer`, `CashWithdrawal`, `LoanPayment`, `Reversal` |
 | `AccountContext` | `domain::ports::AccountAccess` | Verified target account metadata (`account_id`, `owner_member_id`, `kind: AccountKind`, `currency: CurrencyCode`, `is_deleted: bool`) |
 | `DomainError` | `domain::errors::DomainError` | Typed domain errors (`CannotModifySystemCategory`, `CategoryDeleted`, `CategoryKindMismatch`, `AccountDeleted`, `CurrencyMismatch`, `SameAccountTransfer`, `InvalidCashWithdrawalAccounts`, `CrossCurrencyDestinationRequired`, `SameCurrencyDestinationForbidden`, `CannotAmendReversal`, `TransactionAlreadyAmended`, `TransactionDeleted`, `InsufficientRole`, `IdempotencyConflict`) |
 

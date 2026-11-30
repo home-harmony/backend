@@ -192,6 +192,19 @@ impl MembershipReader for InMemoryFamilyRepo {
                 permissions: m.permissions().to_vec(),
             }))
     }
+
+    async fn is_active_member(
+        &self,
+        family_id: FamilyId,
+        member_id: MemberId,
+    ) -> Result<bool, DomainError> {
+        self.check_fail_all()?;
+        let guard = self.families.lock().await;
+        Ok(guard
+            .iter()
+            .find(|f| f.id() == family_id)
+            .is_some_and(|f| f.active_members().any(|m| m.id() == member_id)))
+    }
 }
 
 impl FamilyRepository for StubMissingFamilyRepo {
@@ -232,6 +245,14 @@ impl MembershipReader for StubMissingFamilyRepo {
             role: Role::Owner,
             permissions: Vec::new(),
         }))
+    }
+
+    async fn is_active_member(
+        &self,
+        _family_id: FamilyId,
+        _member_id: MemberId,
+    ) -> Result<bool, DomainError> {
+        Ok(false)
     }
 }
 

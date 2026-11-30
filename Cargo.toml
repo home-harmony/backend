@@ -5,6 +5,7 @@ members = [
     "api",
     "lambdas/migrate_runner",
     "lambdas/family_service",
+    "lambdas/accounts_service",
     "lambdas/cognito_pre_signup",
 ]
 resolver = "2"

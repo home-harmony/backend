@@ -1,0 +1,109 @@
+//! Wire DTOs for Payment Accounts HTTP endpoints.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use domain::{
+    entities::PaymentAccount,
+    value_objects::{
+        AccountId, AccountKind, AccountName, BankName, CurrencyCode, FamilyId, HexColor, LastFour,
+        MemberId, Money, SignedMoney,
+    },
+};
+
+/// Query parameters for `GET /accounts`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ListAccountsQuery {
+    #[serde(default)]
+    pub include_deleted: bool,
+}
+
+/// Request body for `POST /accounts`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateAccountRequest {
+    pub name: String,
+    pub kind: AccountKind,
+    pub currency: String,
+    #[serde(default)]
+    pub opening_balance: Option<String>,
+    #[serde(default)]
+    pub credit_limit: Option<String>,
+    #[serde(default)]
+    pub last_four: Option<String>,
+    #[serde(default)]
+    pub bank_name: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default = "default_included_in_budget")]
+    pub included_in_budget: bool,
+    #[serde(default)]
+    pub owner_member_id: Option<MemberId>,
+}
+
+/// Request body for `PUT /accounts/{id}`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateAccountRequest {
+    pub name: String,
+    #[serde(default)]
+    pub credit_limit: Option<String>,
+    #[serde(default)]
+    pub last_four: Option<String>,
+    #[serde(default)]
+    pub bank_name: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    pub included_in_budget: bool,
+}
+
+/// Response body for `POST /accounts`, `GET /accounts/{id}`, `PUT /accounts/{id}`,
+/// and items of `GET /accounts`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountResponse {
+    pub id: AccountId,
+    pub family_id: FamilyId,
+    pub owner_member_id: MemberId,
+    pub name: AccountName,
+    pub kind: AccountKind,
+    pub currency: CurrencyCode,
+    pub opening_balance: SignedMoney,
+    pub current_balance: SignedMoney,
+    pub credit_limit: Option<Money>,
+    pub last_four: Option<LastFour>,
+    pub bank_name: Option<BankName>,
+    pub color: Option<HexColor>,
+    pub included_in_budget: bool,
+    pub created_at: DateTime<Utc>,
+    pub deleted_at: Option<DateTime<Utc>>,
+}
+
+/// Response body for `GET /accounts` (`200 OK`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListAccountsResponse {
+    pub items: Vec<AccountResponse>,
+}
+
+impl From<&PaymentAccount> for AccountResponse {
+    fn from(account: &PaymentAccount) -> Self {
+        Self {
+            id: account.id(),
+            family_id: account.family_id(),
+            owner_member_id: account.owner_member_id(),
+            name: account.name().clone(),
+            kind: account.kind(),
+            currency: account.currency().clone(),
+            opening_balance: account.opening_balance().clone(),
+            current_balance: account.opening_balance().clone(),
+            credit_limit: account.credit_limit().cloned(),
+            last_four: account.last_four().cloned(),
+            bank_name: account.bank_name().cloned(),
+            color: account.color().cloned(),
+            included_in_budget: account.included_in_budget(),
+            created_at: account.created_at(),
+            deleted_at: account.deleted_at(),
+        }
+    }
+}
+
+fn default_included_in_budget() -> bool {
+    true
+}

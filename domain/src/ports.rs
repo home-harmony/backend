@@ -5,7 +5,7 @@ use std::future::Future;
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 
-use crate::entities::Family;
+use crate::entities::{Family, PaymentAccount};
 use crate::errors::DomainError;
 use crate::events::DomainEvent;
 use crate::value_objects::{
@@ -45,7 +45,7 @@ pub struct UserFamilySummary {
     pub membership: MemberSummary,
 }
 
-/// Read-only port resolving active (`deleted_at IS NULL`) membership for `(family_id, user_id)`.
+/// Read-only port resolving active (`deleted_at IS NULL`) membership for a family.
 pub trait MembershipReader: Send + Sync {
     /// Looks up the caller's active role and permissions within `family_id`.
     fn find_active_membership(
@@ -53,6 +53,13 @@ pub trait MembershipReader: Send + Sync {
         family_id: FamilyId,
         user_id: UserId,
     ) -> impl Future<Output = Result<Option<MemberAccess>, DomainError>> + Send;
+
+    /// Returns `true` if `member_id` is an active (`deleted_at IS NULL`) member of `family_id`.
+    fn is_active_member(
+        &self,
+        family_id: FamilyId,
+        member_id: MemberId,
+    ) -> impl Future<Output = Result<bool, DomainError>> + Send;
 }
 
 /// Which invite tokens an atomic [`FamilyRepository::update`] loads into the aggregate.
@@ -112,6 +119,44 @@ pub trait FamilyRepository: Send + Sync {
     where
         T: Send,
         F: Fn(&mut Family) -> Result<(T, Vec<DomainEvent>), DomainError> + Send + Sync;
+}
+
+/// Persistence port for the [`PaymentAccount`] aggregate root.
+pub trait PaymentAccountRepository: Send + Sync {
+    /// Read-only load of a [`PaymentAccount`] (including soft-deleted rows so callers can
+    /// distinguish `404 AccountNotFound` from `410 AccountDeleted`) scoped to `family_id`.
+    fn find_by_id(
+        &self,
+        family_id: FamilyId,
+        account_id: AccountId,
+    ) -> impl Future<Output = Result<Option<PaymentAccount>, DomainError>> + Send;
+
+    /// Lists accounts belonging to `family_id`, filtering out soft-deleted rows unless
+    /// `include_deleted` is `true`.
+    fn list_for_family(
+        &self,
+        family_id: FamilyId,
+        include_deleted: bool,
+    ) -> impl Future<Output = Result<Vec<PaymentAccount>, DomainError>> + Send;
+
+    /// Inserts a newly registered [`PaymentAccount`] after verifying active owner membership.
+    fn insert_new(
+        &self,
+        account: &PaymentAccount,
+    ) -> impl Future<Output = Result<(), DomainError>> + Send;
+
+    /// Atomic read -> mutate -> write of one [`PaymentAccount`] inside an OCC-retried transaction.
+    ///
+    /// Returns [`DomainError::AccountNotFound`] when no matching row exists in `family_id`.
+    fn update<T, F>(
+        &self,
+        family_id: FamilyId,
+        account_id: AccountId,
+        op: F,
+    ) -> impl Future<Output = Result<Updated<T>, DomainError>> + Send
+    where
+        T: Send,
+        F: Fn(&mut PaymentAccount) -> Result<(T, Vec<DomainEvent>), DomainError> + Send + Sync;
 }
 
 /// Outbound port for publishing committed [`DomainEvent`]s to EventBridge (ADR-0017).
