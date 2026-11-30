@@ -4,13 +4,17 @@ use std::future::Future;
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
+use uuid::Uuid;
 
-use crate::entities::{Family, PaymentAccount};
+use crate::entities::{
+    Category, Family, PaymentAccount, Transaction, TransactionIdempotencyPayload,
+};
 use crate::errors::DomainError;
 use crate::events::DomainEvent;
 use crate::value_objects::{
-    AccountId, AccountKind, CurrencyCode, FamilyId, FamilyName, InviteTokenId, MemberDisplayName,
-    MemberId, Permission, PositiveMoney, Role, UserId,
+    AccountId, AccountKind, CategoryId, CategoryKind, CurrencyCode, FamilyId, FamilyName,
+    InviteTokenId, MemberDisplayName, MemberId, Permission, PositiveMoney, Role, TransactionId,
+    UserId,
 };
 
 /// Resolved active membership permissions for an authenticated caller in a family.
@@ -228,4 +232,93 @@ pub trait FamilyCurrencyReader: Send + Sync {
         &self,
         family_id: FamilyId,
     ) -> impl Future<Output = Result<Option<CurrencyCode>, DomainError>> + Send;
+}
+
+/// Persistence port for the [`Category`] aggregate root (global system + family custom categories).
+pub trait CategoryRepository: Send + Sync {
+    /// Read-only load of a [`Category`] visible to `family_id` (custom row for `family_id` or
+    /// global system row where `family_id IS NULL`), including soft-deleted custom rows.
+    fn find_visible_by_id(
+        &self,
+        family_id: FamilyId,
+        category_id: CategoryId,
+    ) -> impl Future<Output = Result<Option<Category>, DomainError>> + Send;
+
+    /// Lists global system categories and `family_id`'s custom categories, optionally filtered by
+    /// `kind`, excluding soft-deleted rows unless `include_deleted` is `true`.
+    fn list_for_family(
+        &self,
+        family_id: FamilyId,
+        kind: Option<CategoryKind>,
+        include_deleted: bool,
+    ) -> impl Future<Output = Result<Vec<Category>, DomainError>> + Send;
+
+    /// Inserts a newly created family-scoped custom [`Category`].
+    fn insert_new(
+        &self,
+        category: &Category,
+    ) -> impl Future<Output = Result<(), DomainError>> + Send;
+
+    /// Atomic read -> mutate -> write of one [`Category`] inside an OCC-retried transaction.
+    ///
+    /// Loads both custom (`family_id = $2`) and system (`family_id IS NULL`) rows so domain
+    /// methods surface [`DomainError::CannotModifySystemCategory`] (`409`) for system rows
+    /// and [`DomainError::CategoryNotFound`] (`404`) when missing or owned by another family.
+    fn update<T, F>(
+        &self,
+        family_id: FamilyId,
+        category_id: CategoryId,
+        op: F,
+    ) -> impl Future<Output = Result<Updated<T>, DomainError>> + Send
+    where
+        T: Send,
+        F: Fn(&mut Category) -> Result<(T, Vec<DomainEvent>), DomainError> + Send + Sync;
+}
+
+/// Verified account and category snapshot loaded inside [`TransactionRepository::record`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordTransactionContext {
+    pub source_account: Option<AccountAccess>,
+    pub destination_account: Option<AccountAccess>,
+    pub category: Option<Category>,
+}
+
+/// Outcome of an idempotent [`TransactionRepository::record`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordOutcome {
+    /// A brand-new transaction was persisted (`201 Created`).
+    Created(Transaction),
+    /// An existing transaction matched `(family_id, idempotency_key)` and normalized payload (`200 OK`).
+    Replayed(Transaction),
+}
+
+/// Persistence port for the immutable [`Transaction`] aggregate root.
+pub trait TransactionRepository: Send + Sync {
+    /// Read-only load of a [`Transaction`] scoped to `family_id`.
+    fn find_by_id(
+        &self,
+        family_id: FamilyId,
+        transaction_id: TransactionId,
+    ) -> impl Future<Output = Result<Option<Transaction>, DomainError>> + Send;
+
+    /// Atomically verifies idempotency, locks and loads referenced accounts/category, invokes
+    /// `build`, and inserts the new [`Transaction`] inside an OCC-retried transaction.
+    ///
+    /// `build` may execute more than once on OCC retry, so it must be pure with respect to
+    /// external state. Returning `Err` rolls back without retry.
+    #[allow(clippy::too_many_arguments)]
+    fn record<F>(
+        &self,
+        family_id: FamilyId,
+        idempotency_key: Uuid,
+        expected: &TransactionIdempotencyPayload,
+        source_account_id: Option<AccountId>,
+        destination_account_id: Option<AccountId>,
+        category_id: Option<CategoryId>,
+        build: F,
+    ) -> impl Future<Output = Result<(RecordOutcome, Vec<DomainEvent>), DomainError>> + Send
+    where
+        F: Fn(&RecordTransactionContext) -> Result<(Transaction, Vec<DomainEvent>), DomainError>
+            + Send
+            + Sync;
 }

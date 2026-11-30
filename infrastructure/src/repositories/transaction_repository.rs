@@ -1,0 +1,661 @@
+//! Aurora DSQL persistence adapters for [`AccountAccessReader`] and [`TransactionRepository`].
+
+use aurora_dsql_sqlx_connector::{OCCRetryConfig, retry_on_occ};
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sqlx::{PgConnection, PgPool, Postgres, Transaction as SqlxTransaction, types::Decimal};
+use uuid::Uuid;
+
+use domain::{
+    entities::{Category, Transaction, TransactionIdempotencyPayload, TransactionParams},
+    errors::DomainError,
+    events::DomainEvent,
+    ports::{
+        AccountAccess, AccountAccessReader, RecordOutcome, RecordTransactionContext,
+        TransactionRepository,
+    },
+    value_objects::{
+        AccountId, AccountKind, CategoryId, CurrencyCode, FamilyId, MemberId, PositiveMoney, Tag,
+        TransactionDescription, TransactionId, TransactionKind,
+    },
+};
+
+use super::category_repository::{CategoryRow, reconstitute_category};
+
+const PG_UNIQUE_VIOLATION: &str = "23505";
+
+const SELECT_TX_BY_ID_SQL: &str = "\
+    SELECT id, family_id, recorded_by, kind, amount_value, amount_currency, \
+           source_account_id, destination_account_id, destination_amount_value, \
+           destination_amount_currency, category_id, amendment_of_id, tags, \
+           description, occurred_at, created_at, idempotency_key, deleted_at \
+    FROM ledger_transactions \
+    WHERE family_id = $1 AND id = $2";
+
+const SELECT_TX_BY_IDEMPOTENCY_SQL: &str = "\
+    SELECT id, family_id, recorded_by, kind, amount_value, amount_currency, \
+           source_account_id, destination_account_id, destination_amount_value, \
+           destination_amount_currency, category_id, amendment_of_id, tags, \
+           description, occurred_at, created_at, idempotency_key, deleted_at \
+    FROM ledger_transactions \
+    WHERE family_id = $1 AND idempotency_key = $2";
+
+const INSERT_TX_SQL: &str = "\
+    INSERT INTO ledger_transactions \
+        (id, family_id, recorded_by, kind, amount_value, amount_currency, \
+         source_account_id, destination_account_id, destination_amount_value, \
+         destination_amount_currency, category_id, amendment_of_id, tags, \
+         description, occurred_at, created_at, idempotency_key, deleted_at) \
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)";
+
+/// Aurora DSQL read-only implementation of [`AccountAccessReader`].
+#[derive(Debug, Clone)]
+pub struct DsqlAccountAccessReader {
+    pool: PgPool,
+}
+
+/// Aurora DSQL implementation of [`TransactionRepository`].
+#[derive(Debug, Clone)]
+pub struct DsqlTransactionRepository {
+    pool: PgPool,
+    occ_config: OCCRetryConfig,
+}
+
+#[derive(sqlx::FromRow)]
+struct AccountAccessRow {
+    id: Uuid,
+    owner_member_id: Uuid,
+    kind: String,
+    currency: String,
+    deleted_at: Option<DateTime<Utc>>,
+}
+
+#[derive(sqlx::FromRow)]
+struct TransactionRow {
+    id: Uuid,
+    family_id: Uuid,
+    recorded_by: Uuid,
+    kind: String,
+    amount_value: Decimal,
+    amount_currency: String,
+    source_account_id: Option<Uuid>,
+    destination_account_id: Option<Uuid>,
+    destination_amount_value: Option<Decimal>,
+    destination_amount_currency: Option<String>,
+    category_id: Option<Uuid>,
+    amendment_of_id: Option<Uuid>,
+    tags: Value,
+    description: Option<String>,
+    occurred_at: DateTime<Utc>,
+    created_at: DateTime<Utc>,
+    idempotency_key: Uuid,
+    deleted_at: Option<DateTime<Utc>>,
+}
+
+struct RecordAttemptParams<'a> {
+    family_id: FamilyId,
+    idempotency_key: Uuid,
+    expected: &'a TransactionIdempotencyPayload,
+    source_account_id: Option<AccountId>,
+    destination_account_id: Option<AccountId>,
+    category_id: Option<CategoryId>,
+}
+
+enum TxFailure {
+    Db(sqlx::Error),
+    Domain(DomainError),
+    UniqueViolation(sqlx::Error),
+}
+
+impl DsqlAccountAccessReader {
+    /// Creates a read-only account access reader backed by `pool`.
+    #[must_use]
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+impl DsqlTransactionRepository {
+    /// Creates a repository using default Aurora DSQL OCC retry configuration.
+    #[must_use]
+    pub fn new(pool: PgPool) -> Self {
+        Self {
+            pool,
+            occ_config: OCCRetryConfig::default(),
+        }
+    }
+
+    /// Creates a repository with an explicit Aurora DSQL OCC retry configuration.
+    #[must_use]
+    pub fn with_occ_config(pool: PgPool, occ_config: OCCRetryConfig) -> Self {
+        Self { pool, occ_config }
+    }
+}
+
+impl From<sqlx::Error> for TxFailure {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Db(err)
+    }
+}
+
+impl From<DomainError> for TxFailure {
+    fn from(err: DomainError) -> Self {
+        Self::Domain(err)
+    }
+}
+
+impl AccountAccessReader for DsqlAccountAccessReader {
+    async fn find_account_access(
+        &self,
+        family_id: FamilyId,
+        account_id: AccountId,
+    ) -> Result<Option<AccountAccess>, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN READ ONLY")
+            .await
+            .map_err(|err| internal_err("Failed to begin read-only account access tx", err))?;
+
+        let row = sqlx::query_as::<_, AccountAccessRow>(
+            "SELECT id, owner_member_id, kind, currency, deleted_at \
+             FROM payment_accounts \
+             WHERE family_id = $1 AND id = $2",
+        )
+        .bind(family_id.into_inner())
+        .bind(account_id.into_inner())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| internal_err("Failed to query payment_accounts access row", err))?;
+
+        tx.commit()
+            .await
+            .map_err(|err| internal_err("Failed to commit read-only account access tx", err))?;
+
+        row.map(reconstitute_account_access).transpose()
+    }
+}
+
+impl TransactionRepository for DsqlTransactionRepository {
+    async fn find_by_id(
+        &self,
+        family_id: FamilyId,
+        transaction_id: TransactionId,
+    ) -> Result<Option<Transaction>, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN READ ONLY")
+            .await
+            .map_err(|err| internal_err("Failed to begin read-only transaction lookup tx", err))?;
+
+        let row = sqlx::query_as::<_, TransactionRow>(SELECT_TX_BY_ID_SQL)
+            .bind(family_id.into_inner())
+            .bind(transaction_id.into_inner())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| internal_err("Failed to query ledger_transactions row", err))?;
+
+        tx.commit()
+            .await
+            .map_err(|err| internal_err("Failed to commit read-only transaction lookup tx", err))?;
+
+        row.map(reconstitute_transaction).transpose()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record<F>(
+        &self,
+        family_id: FamilyId,
+        idempotency_key: Uuid,
+        expected: &TransactionIdempotencyPayload,
+        source_account_id: Option<AccountId>,
+        destination_account_id: Option<AccountId>,
+        category_id: Option<CategoryId>,
+        build: F,
+    ) -> Result<(RecordOutcome, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(&RecordTransactionContext) -> Result<(Transaction, Vec<DomainEvent>), DomainError>
+            + Send
+            + Sync,
+    {
+        let params = RecordAttemptParams {
+            family_id,
+            idempotency_key,
+            expected,
+            source_account_id,
+            destination_account_id,
+            category_id,
+        };
+        retry_on_occ(&self.occ_config, || {
+            attempt_record(&self.pool, &params, &build)
+        })
+        .await
+        .map_err(|err| internal_err("Failed to record Transaction aggregate", err))?
+    }
+}
+
+async fn attempt_record<F>(
+    pool: &PgPool,
+    params: &RecordAttemptParams<'_>,
+    build: &F,
+) -> Result<Result<(RecordOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error>
+where
+    F: Fn(&RecordTransactionContext) -> Result<(Transaction, Vec<DomainEvent>), DomainError>,
+{
+    let mut tx = pool.begin().await?;
+    let result = run_record(&mut tx, params, build).await;
+    finish_record_tx(pool, tx, params, result).await
+}
+
+async fn run_record<F>(
+    conn: &mut PgConnection,
+    params: &RecordAttemptParams<'_>,
+    build: &F,
+) -> Result<(RecordOutcome, Vec<DomainEvent>), TxFailure>
+where
+    F: Fn(&RecordTransactionContext) -> Result<(Transaction, Vec<DomainEvent>), DomainError>,
+{
+    if let Some(row) =
+        fetch_tx_by_idempotency_key(conn, params.family_id, params.idempotency_key).await?
+    {
+        let existing = reconstitute_transaction(row)?;
+        existing.verify_idempotent_replay(params.expected)?;
+        return Ok((RecordOutcome::Replayed(existing), Vec::new()));
+    }
+
+    let ctx = load_and_lock_context(conn, params).await?;
+    let (transaction, events) = build(&ctx)?;
+    insert_transaction_row(conn, &transaction).await?;
+    Ok((RecordOutcome::Created(transaction), events))
+}
+
+async fn finish_record_tx(
+    pool: &PgPool,
+    tx: SqlxTransaction<'_, Postgres>,
+    params: &RecordAttemptParams<'_>,
+    result: Result<(RecordOutcome, Vec<DomainEvent>), TxFailure>,
+) -> Result<Result<(RecordOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error> {
+    match result {
+        Ok(value) => commit_record_tx(pool, tx, params, value).await,
+        Err(TxFailure::Domain(err)) => {
+            tx.rollback().await?;
+            Ok(Err(err))
+        }
+        Err(TxFailure::UniqueViolation(orig_err)) => {
+            let _ = tx.rollback().await;
+            resolve_idempotent_race(pool, params, orig_err).await
+        }
+        Err(TxFailure::Db(err)) => Err(err),
+    }
+}
+
+async fn commit_record_tx(
+    pool: &PgPool,
+    tx: SqlxTransaction<'_, Postgres>,
+    params: &RecordAttemptParams<'_>,
+    value: (RecordOutcome, Vec<DomainEvent>),
+) -> Result<Result<(RecordOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error> {
+    match tx.commit().await {
+        Ok(()) => Ok(Ok(value)),
+        Err(err) if is_unique_violation(&err) => resolve_idempotent_race(pool, params, err).await,
+        Err(err) => Err(err),
+    }
+}
+
+async fn resolve_idempotent_race(
+    pool: &PgPool,
+    params: &RecordAttemptParams<'_>,
+    original_err: sqlx::Error,
+) -> Result<Result<(RecordOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN READ ONLY").await?;
+    let row =
+        fetch_tx_by_idempotency_key(&mut tx, params.family_id, params.idempotency_key).await?;
+    tx.commit().await?;
+
+    let Some(row) = row else {
+        return Err(original_err);
+    };
+    let existing = match reconstitute_transaction(row) {
+        Ok(existing) => existing,
+        Err(err) => return Ok(Err(err)),
+    };
+    match existing.verify_idempotent_replay(params.expected) {
+        Ok(()) => Ok(Ok((RecordOutcome::Replayed(existing), Vec::new()))),
+        Err(err) => Ok(Err(err)),
+    }
+}
+
+async fn load_and_lock_context(
+    conn: &mut PgConnection,
+    params: &RecordAttemptParams<'_>,
+) -> Result<RecordTransactionContext, TxFailure> {
+    let (source_account, destination_account) = lock_accounts_in_order(
+        conn,
+        params.family_id,
+        params.source_account_id,
+        params.destination_account_id,
+    )
+    .await?;
+    let category = lock_optional_category(conn, params.family_id, params.category_id).await?;
+    Ok(RecordTransactionContext {
+        source_account,
+        destination_account,
+        category,
+    })
+}
+
+async fn lock_accounts_in_order(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    source_id: Option<AccountId>,
+    dest_id: Option<AccountId>,
+) -> Result<(Option<AccountAccess>, Option<AccountAccess>), TxFailure> {
+    match (source_id, dest_id) {
+        (None, None) => Ok((None, None)),
+        (Some(src_id), None) => Ok((Some(lock_account(conn, family_id, src_id).await?), None)),
+        (None, Some(dst_id)) => Ok((None, Some(lock_account(conn, family_id, dst_id).await?))),
+        (Some(src_id), Some(dst_id)) if src_id == dst_id => {
+            let account = lock_account(conn, family_id, src_id).await?;
+            Ok((Some(account.clone()), Some(account)))
+        }
+        (Some(src_id), Some(dst_id)) => {
+            lock_distinct_accounts(conn, family_id, src_id, dst_id).await
+        }
+    }
+}
+
+async fn lock_distinct_accounts(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    source_id: AccountId,
+    dest_id: AccountId,
+) -> Result<(Option<AccountAccess>, Option<AccountAccess>), TxFailure> {
+    if source_id.into_inner() < dest_id.into_inner() {
+        let src = lock_account(conn, family_id, source_id).await?;
+        let dst = lock_account(conn, family_id, dest_id).await?;
+        return Ok((Some(src), Some(dst)));
+    }
+    let dst = lock_account(conn, family_id, dest_id).await?;
+    let src = lock_account(conn, family_id, source_id).await?;
+    Ok((Some(src), Some(dst)))
+}
+
+async fn lock_account(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    account_id: AccountId,
+) -> Result<AccountAccess, TxFailure> {
+    let row = sqlx::query_as::<_, AccountAccessRow>(
+        "SELECT id, owner_member_id, kind, currency, deleted_at \
+         FROM payment_accounts \
+         WHERE family_id = $1 AND id = $2 \
+         FOR KEY SHARE",
+    )
+    .bind(family_id.into_inner())
+    .bind(account_id.into_inner())
+    .fetch_optional(conn)
+    .await?
+    .ok_or(DomainError::AccountNotFound { account_id })?;
+
+    Ok(reconstitute_account_access(row)?)
+}
+
+async fn lock_optional_category(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    category_id: Option<CategoryId>,
+) -> Result<Option<Category>, TxFailure> {
+    let Some(category_id) = category_id else {
+        return Ok(None);
+    };
+
+    let row = sqlx::query_as::<_, CategoryRow>(
+        "SELECT id, family_id, name, kind, icon, color, deleted_at \
+         FROM ledger_categories \
+         WHERE id = $1 AND (family_id = $2 OR family_id IS NULL) \
+         FOR KEY SHARE",
+    )
+    .bind(category_id.into_inner())
+    .bind(family_id.into_inner())
+    .fetch_optional(conn)
+    .await?
+    .ok_or(DomainError::CategoryNotFound { category_id })?;
+
+    Ok(Some(reconstitute_category(row)?))
+}
+
+async fn fetch_tx_by_idempotency_key(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    idempotency_key: Uuid,
+) -> Result<Option<TransactionRow>, sqlx::Error> {
+    sqlx::query_as::<_, TransactionRow>(SELECT_TX_BY_IDEMPOTENCY_SQL)
+        .bind(family_id.into_inner())
+        .bind(idempotency_key)
+        .fetch_optional(conn)
+        .await
+}
+
+async fn insert_transaction_row(
+    conn: &mut PgConnection,
+    tx: &Transaction,
+) -> Result<(), TxFailure> {
+    let tags_json = serialize_tags(tx.tags())?;
+    let result = sqlx::query(INSERT_TX_SQL)
+        .bind(tx.id().into_inner())
+        .bind(tx.family_id().into_inner())
+        .bind(tx.recorded_by().into_inner())
+        .bind(tx.kind().as_str())
+        .bind(tx.amount().amount())
+        .bind(tx.amount().currency().as_str())
+        .bind(tx.source_account_id().map(AccountId::into_inner))
+        .bind(tx.destination_account_id().map(AccountId::into_inner))
+        .bind(tx.destination_amount().map(PositiveMoney::amount))
+        .bind(tx.destination_amount().map(|m| m.currency().as_str()))
+        .bind(tx.category_id().map(CategoryId::into_inner))
+        .bind(tx.amendment_of_id().map(TransactionId::into_inner))
+        .bind(tags_json)
+        .bind(tx.description().map(TransactionDescription::as_str))
+        .bind(tx.occurred_at())
+        .bind(tx.created_at())
+        .bind(tx.idempotency_key())
+        .bind(tx.deleted_at())
+        .execute(conn)
+        .await;
+
+    match result {
+        Ok(_) => Ok(()),
+        Err(err) if is_unique_violation(&err) => Err(TxFailure::UniqueViolation(err)),
+        Err(err) => Err(TxFailure::Db(err)),
+    }
+}
+
+fn serialize_tags(tags: &[Tag]) -> Result<Value, DomainError> {
+    let raw_tags: Vec<&str> = tags.iter().map(Tag::as_str).collect();
+    serde_json::to_value(raw_tags)
+        .map_err(|err| internal_err("Failed to serialize transaction tags", err))
+}
+
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    matches!(
+        err,
+        sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some(PG_UNIQUE_VIOLATION)
+    )
+}
+
+fn reconstitute_account_access(row: AccountAccessRow) -> Result<AccountAccess, DomainError> {
+    let kind = AccountKind::try_from(row.kind.as_str())
+        .map_err(|err| internal_err("Invalid persisted account kind", err))?;
+    let currency = CurrencyCode::try_new(row.currency.trim())
+        .map_err(|err| internal_err("Invalid persisted account currency", err))?;
+
+    Ok(AccountAccess {
+        account_id: AccountId::from_uuid(row.id),
+        owner_member_id: MemberId::from_uuid(row.owner_member_id),
+        kind,
+        currency,
+        is_deleted: row.deleted_at.is_some(),
+    })
+}
+
+fn reconstitute_transaction(row: TransactionRow) -> Result<Transaction, DomainError> {
+    let kind = TransactionKind::try_from(row.kind.as_str())
+        .map_err(|err| internal_err("Invalid persisted transaction kind", err))?;
+    let amount_currency = CurrencyCode::try_new(row.amount_currency.trim())
+        .map_err(|err| internal_err("Invalid persisted transaction currency", err))?;
+    let amount = PositiveMoney::new(row.amount_value, amount_currency)
+        .map_err(|err| internal_err("Invalid persisted transaction amount", err))?;
+    let destination_amount = parse_optional_destination_amount(
+        row.destination_amount_value,
+        row.destination_amount_currency,
+    )?;
+    let tags = parse_tags(row.tags)?;
+    let description = parse_optional_description(row.description)?;
+
+    Ok(Transaction::reconstitute(TransactionParams {
+        id: TransactionId::from_uuid(row.id),
+        family_id: FamilyId::from_uuid(row.family_id),
+        recorded_by: MemberId::from_uuid(row.recorded_by),
+        kind,
+        amount,
+        destination_amount,
+        source_account_id: row.source_account_id.map(AccountId::from_uuid),
+        destination_account_id: row.destination_account_id.map(AccountId::from_uuid),
+        category_id: row.category_id.map(CategoryId::from_uuid),
+        amendment_of_id: row.amendment_of_id.map(TransactionId::from_uuid),
+        tags,
+        description,
+        occurred_at: row.occurred_at,
+        created_at: row.created_at,
+        idempotency_key: row.idempotency_key,
+        deleted_at: row.deleted_at,
+    }))
+}
+
+fn parse_optional_destination_amount(
+    value: Option<Decimal>,
+    currency: Option<String>,
+) -> Result<Option<PositiveMoney>, DomainError> {
+    match (value, currency) {
+        (Some(amount), Some(raw_currency)) => {
+            let code = CurrencyCode::try_new(raw_currency.trim())
+                .map_err(|err| internal_err("Invalid persisted destination currency", err))?;
+            let money = PositiveMoney::new(amount, code)
+                .map_err(|err| internal_err("Invalid persisted destination amount", err))?;
+            Ok(Some(money))
+        }
+        (None, None) => Ok(None),
+        _ => Err(DomainError::Internal {
+            message: "Corrupt persisted destination_amount columns".to_owned(),
+        }),
+    }
+}
+
+fn parse_tags(raw: Value) -> Result<Vec<Tag>, DomainError> {
+    let strings: Vec<String> = serde_json::from_value(raw)
+        .map_err(|err| internal_err("Invalid persisted transaction tags JSONB", err))?;
+    strings
+        .into_iter()
+        .map(Tag::try_new)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| internal_err("Invalid persisted transaction tag", err))
+}
+
+fn parse_optional_description(
+    raw: Option<String>,
+) -> Result<Option<TransactionDescription>, DomainError> {
+    raw.map(TransactionDescription::try_new)
+        .transpose()
+        .map_err(|err| internal_err("Invalid persisted transaction description", err))
+}
+
+fn internal_err(context: &'static str, err: impl std::fmt::Display) -> DomainError {
+    DomainError::Internal {
+        message: format!("{context}: {err}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::SubsecRound;
+    use serde_json::json;
+
+    use super::*;
+
+    fn valid_tx_row() -> TransactionRow {
+        let now = Utc::now().trunc_subsecs(6);
+        TransactionRow {
+            id: Uuid::now_v7(),
+            family_id: Uuid::new_v4(),
+            recorded_by: Uuid::new_v4(),
+            kind: "transfer".to_owned(),
+            amount_value: Decimal::new(15050, 2),
+            amount_currency: "USD  ".to_owned(),
+            source_account_id: Some(Uuid::new_v4()),
+            destination_account_id: Some(Uuid::new_v4()),
+            destination_amount_value: Some(Decimal::new(13925, 2)),
+            destination_amount_currency: Some("EUR ".to_owned()),
+            category_id: Some(Uuid::new_v4()),
+            amendment_of_id: None,
+            tags: json!(["travel", "fx"]),
+            description: Some("Airport exchange".to_owned()),
+            occurred_at: now,
+            created_at: now,
+            idempotency_key: Uuid::new_v4(),
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn reconstitute_account_access_trims_currency_and_sets_deleted_flag() {
+        let row = AccountAccessRow {
+            id: Uuid::new_v4(),
+            owner_member_id: Uuid::new_v4(),
+            kind: "cash".to_owned(),
+            currency: "EUR  ".to_owned(),
+            deleted_at: Some(Utc::now()),
+        };
+        let access = reconstitute_account_access(row).expect("valid account access row");
+        assert_eq!(access.kind, AccountKind::Cash);
+        assert_eq!(access.currency.as_str(), "EUR");
+        assert!(access.is_deleted);
+    }
+
+    #[test]
+    fn reconstitute_transaction_trims_currencies_and_parses_tags() {
+        let row = valid_tx_row();
+        let expected_id = TransactionId::from_uuid(row.id);
+        let tx = reconstitute_transaction(row).expect("valid transaction row");
+
+        assert_eq!(tx.id(), expected_id);
+        assert_eq!(tx.id().as_uuid().get_version_num(), 7);
+        assert_eq!(tx.kind(), TransactionKind::Transfer);
+        assert_eq!(tx.amount().currency().as_str(), "USD");
+        assert_eq!(
+            tx.destination_amount().map(|m| m.currency().as_str()),
+            Some("EUR")
+        );
+        let tag_strs: Vec<&str> = tx.tags().iter().map(Tag::as_str).collect();
+        assert_eq!(tag_strs, vec!["travel", "fx"]);
+        assert_eq!(
+            tx.description().map(TransactionDescription::as_str),
+            Some("Airport exchange")
+        );
+    }
+
+    #[test]
+    fn reconstitute_transaction_rejects_corrupt_destination_amount_or_tags() {
+        let mut partial_dest = valid_tx_row();
+        partial_dest.destination_amount_currency = None;
+        assert!(matches!(
+            reconstitute_transaction(partial_dest),
+            Err(DomainError::Internal { .. })
+        ));
+
+        let mut bad_tags = valid_tx_row();
+        bad_tags.tags = json!({"not": "an-array"});
+        assert!(matches!(
+            reconstitute_transaction(bad_tags),
+            Err(DomainError::Internal { .. })
+        ));
+    }
+}

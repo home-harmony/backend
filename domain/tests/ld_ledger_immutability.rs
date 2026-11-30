@@ -1,0 +1,1343 @@
+//! Blind spec-backed conformance tests for `backend/specs/domain/ledger-immutability.md`
+//! (`LD-01`..`LD-07`, `LD-11`, `LD-12`, `LD-18`).
+
+use chrono::{DateTime, Duration, Utc};
+use rust_decimal::Decimal;
+use uuid::Uuid;
+
+use domain::entities::{
+    Category, CategoryParams, CreateCategoryParams, RecordCashWithdrawalParams,
+    RecordExpenseParams, RecordIncomeParams, RecordTransferParams, Transaction,
+    TransactionIdempotencyPayload, UpdateCategoryParams, derive_reversal_idempotency_key,
+};
+use domain::errors::DomainError;
+use domain::events::DomainEvent;
+use domain::ports::AccountAccess;
+use domain::value_objects::{
+    AccountId, AccountKind, CategoryIcon, CategoryId, CategoryKind, CategoryName, CurrencyCode,
+    FamilyId, HexColor, MemberId, Permission, PositiveMoney, Role, Tag, TransactionDescription,
+    TransactionKind,
+};
+
+struct CallerSpec {
+    role: Role,
+    permissions: &'static [Permission],
+}
+
+const ALL_CATEGORY_CALLERS: &[CallerSpec] = &[
+    CallerSpec {
+        role: Role::Owner,
+        permissions: &[],
+    },
+    CallerSpec {
+        role: Role::Member,
+        permissions: &[],
+    },
+    CallerSpec {
+        role: Role::Guest,
+        permissions: &[Permission::RecordAnyTransaction],
+    },
+    CallerSpec {
+        role: Role::Child,
+        permissions: &[],
+    },
+    CallerSpec {
+        role: Role::Guest,
+        permissions: &[Permission::RecordOwnTransactions],
+    },
+    CallerSpec {
+        role: Role::Guest,
+        permissions: &[],
+    },
+];
+
+const RECORD_ANY_CALLERS: &[CallerSpec] = &[
+    CallerSpec {
+        role: Role::Owner,
+        permissions: &[],
+    },
+    CallerSpec {
+        role: Role::Member,
+        permissions: &[],
+    },
+    CallerSpec {
+        role: Role::Guest,
+        permissions: &[Permission::RecordAnyTransaction],
+    },
+    CallerSpec {
+        role: Role::Guest,
+        permissions: &[
+            Permission::RecordAnyTransaction,
+            Permission::RecordOwnTransactions,
+        ],
+    },
+];
+
+const LACKS_RECORD_ANY_CALLERS: &[CallerSpec] = &[
+    CallerSpec {
+        role: Role::Child,
+        permissions: &[],
+    },
+    CallerSpec {
+        role: Role::Child,
+        permissions: &[Permission::RecordAnyTransaction],
+    },
+    CallerSpec {
+        role: Role::Guest,
+        permissions: &[],
+    },
+    CallerSpec {
+        role: Role::Guest,
+        permissions: &[Permission::RecordOwnTransactions],
+    },
+    CallerSpec {
+        role: Role::Guest,
+        permissions: &[Permission::ViewAllTransactions],
+    },
+    CallerSpec {
+        role: Role::Guest,
+        permissions: &[Permission::ViewBudget, Permission::ManageOwnAccounts],
+    },
+];
+
+const RECORD_OWN_ONLY_CALLERS: &[CallerSpec] = &[
+    CallerSpec {
+        role: Role::Child,
+        permissions: &[],
+    },
+    CallerSpec {
+        role: Role::Child,
+        permissions: &[Permission::RecordAnyTransaction],
+    },
+    CallerSpec {
+        role: Role::Guest,
+        permissions: &[Permission::RecordOwnTransactions],
+    },
+    CallerSpec {
+        role: Role::Guest,
+        permissions: &[
+            Permission::RecordOwnTransactions,
+            Permission::ViewAllTransactions,
+        ],
+    },
+];
+
+const NO_RECORD_PERMISSION_CALLERS: &[CallerSpec] = &[
+    CallerSpec {
+        role: Role::Guest,
+        permissions: &[],
+    },
+    CallerSpec {
+        role: Role::Guest,
+        permissions: &[Permission::ViewAllTransactions],
+    },
+    CallerSpec {
+        role: Role::Guest,
+        permissions: &[Permission::ViewAllAccounts],
+    },
+    CallerSpec {
+        role: Role::Guest,
+        permissions: &[Permission::ManageOwnAccounts],
+    },
+    CallerSpec {
+        role: Role::Guest,
+        permissions: &[Permission::ViewBudget, Permission::ViewReports],
+    },
+];
+
+const ALL_CATEGORY_KINDS: &[CategoryKind] = &[
+    CategoryKind::Income,
+    CategoryKind::Expense,
+    CategoryKind::Transfer,
+];
+
+const ALL_ACCOUNT_KINDS: &[AccountKind] = &[
+    AccountKind::CreditCard,
+    AccountKind::DebitCard,
+    AccountKind::Cash,
+    AccountKind::BankAccount,
+];
+
+const NON_CASH_ACCOUNT_KINDS: &[AccountKind] = &[
+    AccountKind::CreditCard,
+    AccountKind::DebitCard,
+    AccountKind::BankAccount,
+];
+
+#[test]
+fn ld_01_system_category_rejects_update_and_soft_delete_for_any_role() {
+    for caller in ALL_CATEGORY_CALLERS {
+        assert_ld_01_system_category_immutable(caller).unwrap();
+    }
+}
+
+#[test]
+fn ld_02_custom_category_crud_enforces_record_any_transaction_rbac() {
+    for caller in RECORD_ANY_CALLERS {
+        for &kind in ALL_CATEGORY_KINDS {
+            assert_ld_02_authorized_category_lifecycle(caller, kind).unwrap();
+        }
+        assert_ld_02_authorized_soft_delete_default_clock(caller).unwrap();
+    }
+    for caller in LACKS_RECORD_ANY_CALLERS {
+        assert_ld_02_unauthorized_category_create_rejected(caller).unwrap();
+        assert_ld_02_unauthorized_category_mutate_rejected(caller).unwrap();
+    }
+}
+
+#[test]
+fn ld_03_record_income_creates_uuid_v7_transaction_and_emits_event() {
+    assert_ld_03_income_with_category(false).unwrap();
+    assert_ld_03_income_with_category(true).unwrap();
+    assert_ld_03_income_default_clock().unwrap();
+}
+
+#[test]
+fn ld_04_record_expense_creates_uuid_v7_transaction_and_emits_event() {
+    assert_ld_04_expense_with_category(false).unwrap();
+    assert_ld_04_expense_with_category(true).unwrap();
+    assert_ld_04_expense_default_clock().unwrap();
+}
+
+#[test]
+fn ld_05_category_kind_mismatch_rejected_and_transfer_optional_categories_accepted() {
+    assert_ld_05_income_rejects_invalid_categories().unwrap();
+    assert_ld_05_expense_rejects_invalid_categories().unwrap();
+    assert_ld_05_transfer_category_rules().unwrap();
+    assert_ld_05_cash_withdrawal_category_rules().unwrap();
+}
+
+#[test]
+fn ld_06_same_account_rejected_for_transfer_and_cash_withdrawal() {
+    for &kind in ALL_ACCOUNT_KINDS {
+        assert_ld_06_same_account_rejected(kind).unwrap();
+    }
+}
+
+#[test]
+fn ld_07_cash_withdrawal_requires_non_cash_source_and_cash_destination() {
+    for &src_kind in NON_CASH_ACCOUNT_KINDS {
+        assert_ld_07_valid_cash_withdrawal(src_kind).unwrap();
+    }
+    for &src_kind in ALL_ACCOUNT_KINDS {
+        assert_ld_07_invalid_destinations_for_source(src_kind).unwrap();
+    }
+}
+
+#[test]
+fn ld_11_deleted_accounts_and_categories_rejected_across_all_record_paths() {
+    assert_ld_11_deleted_refs_on_income().unwrap();
+    assert_ld_11_deleted_refs_on_expense().unwrap();
+    assert_ld_11_deleted_refs_on_transfer().unwrap();
+    assert_ld_11_deleted_refs_on_cash_withdrawal().unwrap();
+}
+
+#[test]
+fn ld_12_record_transactions_enforce_own_vs_any_account_ownership_matrix() {
+    for caller in NO_RECORD_PERMISSION_CALLERS {
+        assert_ld_12_no_record_permission_rejected(caller).unwrap();
+    }
+    for caller in RECORD_OWN_ONLY_CALLERS {
+        assert_ld_12_record_own_succeeds(caller).unwrap();
+        assert_ld_12_record_own_rejects_other_member_accounts(caller).unwrap();
+    }
+    for caller in RECORD_ANY_CALLERS {
+        assert_ld_12_record_any_allowed_on_other_member_accounts(caller).unwrap();
+    }
+}
+
+#[test]
+fn ld_18_idempotent_replay_detection_conflicts_and_reversal_key_derivation() {
+    assert_ld_18_replay_match_and_normalization().unwrap();
+    assert_ld_18_expense_field_conflicts().unwrap();
+    assert_ld_18_transfer_replay_and_conflicts().unwrap();
+    assert_ld_18_derive_reversal_key_properties();
+}
+
+fn base_time() -> DateTime<Utc> {
+    DateTime::UNIX_EPOCH + Duration::days(20_000)
+}
+
+fn usd() -> Result<CurrencyCode, DomainError> {
+    Ok(CurrencyCode::try_new("USD")?)
+}
+
+fn positive_usd(cents: i64) -> Result<PositiveMoney, DomainError> {
+    PositiveMoney::new(Decimal::new(cents, 2), usd()?)
+}
+
+fn account_access(
+    owner: MemberId,
+    kind: AccountKind,
+    is_deleted: bool,
+) -> Result<AccountAccess, DomainError> {
+    Ok(AccountAccess {
+        account_id: AccountId::new_v4(),
+        owner_member_id: owner,
+        kind,
+        currency: usd()?,
+        is_deleted,
+    })
+}
+
+fn system_category(kind: CategoryKind, name: &str) -> Result<Category, DomainError> {
+    Ok(Category::reconstitute(CategoryParams {
+        id: CategoryId::new_v4(),
+        family_id: None,
+        name: CategoryName::try_new(name)?,
+        kind,
+        icon: Some(CategoryIcon::try_new("tag")?),
+        color: Some(HexColor::try_new("#336699")?),
+        deleted_at: None,
+    }))
+}
+
+fn custom_category(
+    family_id: FamilyId,
+    kind: CategoryKind,
+    name: &str,
+    deleted_at: Option<DateTime<Utc>>,
+) -> Result<Category, DomainError> {
+    Ok(Category::reconstitute(CategoryParams {
+        id: CategoryId::new_v4(),
+        family_id: Some(family_id),
+        name: CategoryName::try_new(name)?,
+        kind,
+        icon: Some(CategoryIcon::try_new("wallet")?),
+        color: Some(HexColor::try_new("#1A2B3C")?),
+        deleted_at,
+    }))
+}
+
+fn sample_tags() -> Result<Vec<Tag>, DomainError> {
+    Ok(vec![Tag::try_new("groceries")?, Tag::try_new("monthly")?])
+}
+
+fn sample_description() -> Result<Option<TransactionDescription>, DomainError> {
+    Ok(Some(TransactionDescription::try_new("Monthly settlement")?))
+}
+
+fn assert_ld_01_system_category_immutable(caller: &CallerSpec) -> Result<(), DomainError> {
+    let mut cat = system_category(CategoryKind::Expense, "Food & Dining")?;
+    let before = cat.clone();
+    let expected = Err(DomainError::CannotModifySystemCategory {
+        category_id: cat.id(),
+    });
+
+    assert!(cat.is_system() && cat.family_id().is_none(), "LD-01");
+    let update_res = cat.update(UpdateCategoryParams {
+        caller_role: caller.role,
+        caller_permissions: caller.permissions.to_vec(),
+        name: CategoryName::try_new("Renamed System")?,
+        icon: None,
+        color: None,
+    });
+    assert_eq!(update_res, expected, "LD-01: update by {:?}", caller.role);
+    assert_eq!(cat, before, "LD-01: rejected update must not mutate state");
+
+    let del_res = cat.soft_delete(caller.role, caller.permissions);
+    assert_eq!(del_res, expected, "LD-01: soft_delete by {:?}", caller.role);
+
+    let del_at_res = cat.soft_delete_at(caller.role, caller.permissions, base_time());
+    assert_eq!(
+        del_at_res, expected,
+        "LD-01: soft_delete_at by {:?}",
+        caller.role
+    );
+    assert!(!cat.is_deleted() && cat.deleted_at().is_none(), "LD-01");
+    Ok(())
+}
+
+fn assert_ld_02_authorized_category_lifecycle(
+    caller: &CallerSpec,
+    kind: CategoryKind,
+) -> Result<(), DomainError> {
+    let family_id = FamilyId::new_v4();
+    let mut cat = Category::create_custom(CreateCategoryParams {
+        family_id,
+        caller_role: caller.role,
+        caller_permissions: caller.permissions.to_vec(),
+        name: CategoryName::try_new("Side Hustle")?,
+        kind,
+        icon: Some(CategoryIcon::try_new("briefcase")?),
+        color: Some(HexColor::try_new("#00AA55")?),
+    })?;
+    assert_eq!(cat.family_id(), Some(family_id), "LD-02");
+    assert!(!cat.is_system() && !cat.is_deleted(), "LD-02");
+    assert_eq!(cat.kind(), kind, "LD-02");
+
+    let new_name = CategoryName::try_new("Updated Category")?;
+    let update_events = cat.update(UpdateCategoryParams {
+        caller_role: caller.role,
+        caller_permissions: caller.permissions.to_vec(),
+        name: new_name.clone(),
+        icon: None,
+        color: Some(HexColor::try_new("#112233")?),
+    })?;
+    assert!(update_events.is_empty(), "LD-02");
+    assert_eq!(cat.name(), &new_name, "LD-02");
+    assert!(cat.icon().is_none(), "LD-02");
+
+    let deleted_ts = base_time() + Duration::hours(1);
+    let del_events = cat.soft_delete_at(caller.role, caller.permissions, deleted_ts)?;
+    assert!(del_events.is_empty(), "LD-02");
+    assert!(
+        cat.is_deleted() && cat.deleted_at() == Some(deleted_ts),
+        "LD-02"
+    );
+    Ok(())
+}
+
+fn assert_ld_02_authorized_soft_delete_default_clock(
+    caller: &CallerSpec,
+) -> Result<(), DomainError> {
+    let mut cat = custom_category(FamilyId::new_v4(), CategoryKind::Expense, "Temp", None)?;
+    let events = cat.soft_delete(caller.role, caller.permissions)?;
+    assert!(events.is_empty(), "LD-02");
+    assert!(cat.is_deleted() && cat.deleted_at().is_some(), "LD-02");
+    Ok(())
+}
+
+fn assert_ld_02_unauthorized_category_create_rejected(
+    caller: &CallerSpec,
+) -> Result<(), DomainError> {
+    let create_res = Category::create_custom(CreateCategoryParams {
+        family_id: FamilyId::new_v4(),
+        caller_role: caller.role,
+        caller_permissions: caller.permissions.to_vec(),
+        name: CategoryName::try_new("Blocked")?,
+        kind: CategoryKind::Expense,
+        icon: None,
+        color: None,
+    });
+    assert_eq!(
+        create_res.err(),
+        Some(DomainError::InsufficientRole { role: caller.role }),
+        "LD-02: create_custom"
+    );
+    Ok(())
+}
+
+fn assert_ld_02_unauthorized_category_mutate_rejected(
+    caller: &CallerSpec,
+) -> Result<(), DomainError> {
+    let mut cat = custom_category(FamilyId::new_v4(), CategoryKind::Expense, "Custom", None)?;
+    let before = cat.clone();
+    let expected = Err(DomainError::InsufficientRole { role: caller.role });
+
+    let upd_res = cat.update(UpdateCategoryParams {
+        caller_role: caller.role,
+        caller_permissions: caller.permissions.to_vec(),
+        name: CategoryName::try_new("Edited")?,
+        icon: None,
+        color: None,
+    });
+    assert_eq!(upd_res, expected, "LD-02: update");
+    assert_eq!(cat, before, "LD-02: rejected update must not mutate state");
+
+    assert_eq!(
+        cat.soft_delete(caller.role, caller.permissions),
+        expected,
+        "LD-02: soft_delete"
+    );
+    assert!(!cat.is_deleted(), "LD-02");
+    Ok(())
+}
+
+fn assert_ld_03_income_with_category(use_system: bool) -> Result<(), DomainError> {
+    let family_id = FamilyId::new_v4();
+    let member_id = MemberId::new_v4();
+    let dest = account_access(member_id, AccountKind::BankAccount, false)?;
+    let cat = income_category(family_id, use_system)?;
+    let occurred_at = base_time() - Duration::hours(3);
+    let now = base_time();
+    let key = Uuid::new_v4();
+    let params = RecordIncomeParams {
+        family_id,
+        caller_member_id: member_id,
+        caller_role: Role::Member,
+        caller_permissions: &[],
+        destination_account: &dest,
+        category: Some(&cat),
+        amount: positive_usd(250_000)?,
+        tags: sample_tags()?,
+        description: sample_description()?,
+        occurred_at,
+        idempotency_key: key,
+    };
+
+    let (tx, events) = Transaction::record_income_at(params, now)?;
+    assert_income_fields(
+        &tx,
+        family_id,
+        member_id,
+        dest.account_id,
+        cat.id(),
+        now,
+        key,
+    )?;
+    assert_eq!(tx.occurred_at(), occurred_at, "LD-03");
+    assert_recorded_event(&tx, &events, "LD-03");
+    Ok(())
+}
+
+fn assert_income_fields(
+    tx: &Transaction,
+    family_id: FamilyId,
+    member_id: MemberId,
+    dest_id: AccountId,
+    cat_id: CategoryId,
+    now: DateTime<Utc>,
+    key: Uuid,
+) -> Result<(), DomainError> {
+    assert_eq!(tx.id().as_uuid().get_version_num(), 7, "LD-03: UUID v7");
+    assert_eq!(tx.family_id(), family_id, "LD-03");
+    assert_eq!(tx.recorded_by(), member_id, "LD-03");
+    assert_eq!(tx.kind(), TransactionKind::Income, "LD-03");
+    assert_eq!(tx.amount(), &positive_usd(250_000)?, "LD-03");
+    assert!(tx.destination_amount().is_none(), "LD-03");
+    assert!(tx.source_account_id().is_none(), "LD-03");
+    assert_eq!(tx.destination_account_id(), Some(dest_id), "LD-03");
+    assert_eq!(tx.category_id(), Some(cat_id), "LD-03");
+    assert!(tx.amendment_of_id().is_none(), "LD-03");
+    assert_eq!(tx.tags(), sample_tags()?.as_slice(), "LD-03");
+    assert_eq!(tx.description(), sample_description()?.as_ref(), "LD-03");
+    assert_eq!(tx.created_at(), now, "LD-03");
+    assert_eq!(tx.idempotency_key(), key, "LD-03");
+    assert!(tx.deleted_at().is_none() && !tx.is_deleted(), "LD-03");
+    Ok(())
+}
+
+fn assert_ld_03_income_default_clock() -> Result<(), DomainError> {
+    let member_id = MemberId::new_v4();
+    let dest = account_access(member_id, AccountKind::BankAccount, false)?;
+    let cat = system_category(CategoryKind::Income, "Salary")?;
+    let (tx, events) = record_income_for(
+        member_id,
+        &CallerSpec {
+            role: Role::Owner,
+            permissions: &[],
+        },
+        &dest,
+        Some(&cat),
+    )?;
+    assert_eq!(tx.id().as_uuid().get_version_num(), 7, "LD-03: UUID v7");
+    assert_recorded_event(&tx, &events, "LD-03");
+    Ok(())
+}
+
+fn assert_ld_04_expense_with_category(use_system: bool) -> Result<(), DomainError> {
+    let family_id = FamilyId::new_v4();
+    let member_id = MemberId::new_v4();
+    let src = account_access(member_id, AccountKind::DebitCard, false)?;
+    let cat = expense_category(family_id, use_system)?;
+    let amount = positive_usd(4_550)?;
+    let now = base_time();
+    let (tx, events) = Transaction::record_expense_at(
+        RecordExpenseParams {
+            family_id,
+            caller_member_id: member_id,
+            caller_role: Role::Member,
+            caller_permissions: &[],
+            source_account: &src,
+            category: Some(&cat),
+            amount: amount.clone(),
+            tags: sample_tags()?,
+            description: sample_description()?,
+            occurred_at: now - Duration::minutes(30),
+            idempotency_key: Uuid::new_v4(),
+        },
+        now,
+    )?;
+
+    assert_eq!(tx.id().as_uuid().get_version_num(), 7, "LD-04: UUID v7");
+    assert_eq!(tx.kind(), TransactionKind::Expense, "LD-04");
+    assert_eq!(tx.amount(), &amount, "LD-04");
+    assert_eq!(tx.source_account_id(), Some(src.account_id), "LD-04");
+    assert!(
+        tx.destination_account_id().is_none() && tx.destination_amount().is_none(),
+        "LD-04"
+    );
+    assert_eq!(tx.category_id(), Some(cat.id()), "LD-04");
+    assert_eq!(tx.created_at(), now, "LD-04");
+    assert!(tx.deleted_at().is_none() && !tx.is_deleted(), "LD-04");
+    assert_recorded_event(&tx, &events, "LD-04");
+    Ok(())
+}
+
+fn assert_ld_04_expense_default_clock() -> Result<(), DomainError> {
+    let member_id = MemberId::new_v4();
+    let src = account_access(member_id, AccountKind::CreditCard, false)?;
+    let cat = system_category(CategoryKind::Expense, "Dining")?;
+    let (tx, events) = record_expense_for(
+        member_id,
+        &CallerSpec {
+            role: Role::Member,
+            permissions: &[],
+        },
+        &src,
+        Some(&cat),
+    )?;
+    assert_eq!(tx.id().as_uuid().get_version_num(), 7, "LD-04: UUID v7");
+    assert_recorded_event(&tx, &events, "LD-04");
+    Ok(())
+}
+
+fn assert_ld_05_income_rejects_invalid_categories() -> Result<(), DomainError> {
+    let member_id = MemberId::new_v4();
+    let dest = account_access(member_id, AccountKind::BankAccount, false)?;
+    let expense_cat = system_category(CategoryKind::Expense, "Groceries")?;
+    let transfer_cat = system_category(CategoryKind::Transfer, "Internal Transfer")?;
+    let caller = CallerSpec {
+        role: Role::Member,
+        permissions: &[],
+    };
+
+    for bad_cat in [None, Some(&expense_cat), Some(&transfer_cat)] {
+        let res = record_income_for(member_id, &caller, &dest, bad_cat);
+        assert!(
+            matches!(res, Err(DomainError::CategoryKindMismatch { .. })),
+            "LD-05: Income must reject category {bad_cat:?}, got {res:?}"
+        );
+    }
+    Ok(())
+}
+
+fn assert_ld_05_expense_rejects_invalid_categories() -> Result<(), DomainError> {
+    let member_id = MemberId::new_v4();
+    let src = account_access(member_id, AccountKind::DebitCard, false)?;
+    let income_cat = system_category(CategoryKind::Income, "Salary")?;
+    let transfer_cat = system_category(CategoryKind::Transfer, "Internal Transfer")?;
+    let caller = CallerSpec {
+        role: Role::Member,
+        permissions: &[],
+    };
+
+    for bad_cat in [None, Some(&income_cat), Some(&transfer_cat)] {
+        let res = record_expense_for(member_id, &caller, &src, bad_cat);
+        assert!(
+            matches!(res, Err(DomainError::CategoryKindMismatch { .. })),
+            "LD-05: Expense must reject category {bad_cat:?}, got {res:?}"
+        );
+    }
+    Ok(())
+}
+
+fn assert_ld_05_transfer_category_rules() -> Result<(), DomainError> {
+    let member_id = MemberId::new_v4();
+    let src = account_access(member_id, AccountKind::BankAccount, false)?;
+    let dst = account_access(member_id, AccountKind::DebitCard, false)?;
+    let income_cat = system_category(CategoryKind::Income, "Salary")?;
+    let expense_cat = system_category(CategoryKind::Expense, "Groceries")?;
+    let transfer_cat = system_category(CategoryKind::Transfer, "Account Transfer")?;
+
+    for bad_cat in [Some(&income_cat), Some(&expense_cat)] {
+        let res = Transaction::record_transfer(transfer_params(
+            FamilyId::new_v4(),
+            member_id,
+            Role::Member,
+            &[],
+            &src,
+            &dst,
+            bad_cat,
+        )?);
+        assert!(
+            matches!(res, Err(DomainError::CategoryKindMismatch { .. })),
+            "LD-05: Transfer must reject non-transfer category"
+        );
+    }
+    for ok_cat in [None, Some(&transfer_cat)] {
+        let (tx, events) = Transaction::record_transfer_at(
+            transfer_params(
+                FamilyId::new_v4(),
+                member_id,
+                Role::Member,
+                &[],
+                &src,
+                &dst,
+                ok_cat,
+            )?,
+            base_time(),
+        )?;
+        assert_eq!(tx.kind(), TransactionKind::Transfer, "LD-05");
+        assert_eq!(tx.category_id(), ok_cat.map(Category::id), "LD-05");
+        assert_recorded_event(&tx, &events, "LD-05");
+    }
+    Ok(())
+}
+
+fn assert_ld_05_cash_withdrawal_category_rules() -> Result<(), DomainError> {
+    let member_id = MemberId::new_v4();
+    let src = account_access(member_id, AccountKind::DebitCard, false)?;
+    let dst = account_access(member_id, AccountKind::Cash, false)?;
+    let income_cat = system_category(CategoryKind::Income, "Salary")?;
+    let expense_cat = system_category(CategoryKind::Expense, "Groceries")?;
+    let transfer_cat = system_category(CategoryKind::Transfer, "ATM Withdrawal")?;
+
+    for bad_cat in [Some(&income_cat), Some(&expense_cat)] {
+        let res = Transaction::record_cash_withdrawal(transfer_params(
+            FamilyId::new_v4(),
+            member_id,
+            Role::Member,
+            &[],
+            &src,
+            &dst,
+            bad_cat,
+        )?);
+        assert!(
+            matches!(res, Err(DomainError::CategoryKindMismatch { .. })),
+            "LD-05: CashWithdrawal must reject non-transfer category"
+        );
+    }
+    for ok_cat in [None, Some(&transfer_cat)] {
+        let (tx, events) = Transaction::record_cash_withdrawal(transfer_params(
+            FamilyId::new_v4(),
+            member_id,
+            Role::Member,
+            &[],
+            &src,
+            &dst,
+            ok_cat,
+        )?)?;
+        assert_eq!(tx.kind(), TransactionKind::CashWithdrawal, "LD-05");
+        assert_eq!(tx.category_id(), ok_cat.map(Category::id), "LD-05");
+        assert_recorded_event(&tx, &events, "LD-05");
+    }
+    Ok(())
+}
+
+fn assert_ld_06_same_account_rejected(kind: AccountKind) -> Result<(), DomainError> {
+    let member_id = MemberId::new_v4();
+    let acct = account_access(member_id, kind, false)?;
+    let expected = Err(DomainError::SameAccountTransfer {
+        account_id: acct.account_id,
+    });
+
+    let transfer_res = Transaction::record_transfer(transfer_params(
+        FamilyId::new_v4(),
+        member_id,
+        Role::Member,
+        &[],
+        &acct,
+        &acct,
+        None,
+    )?);
+    assert_eq!(transfer_res, expected, "LD-06: transfer same {kind:?}");
+
+    let withdrawal_res = Transaction::record_cash_withdrawal(transfer_params(
+        FamilyId::new_v4(),
+        member_id,
+        Role::Member,
+        &[],
+        &acct,
+        &acct,
+        None,
+    )?);
+    assert_eq!(withdrawal_res, expected, "LD-06: withdrawal same {kind:?}");
+    Ok(())
+}
+
+fn assert_ld_07_valid_cash_withdrawal(src_kind: AccountKind) -> Result<(), DomainError> {
+    let member_id = MemberId::new_v4();
+    let src = account_access(member_id, src_kind, false)?;
+    let dst = account_access(member_id, AccountKind::Cash, false)?;
+    let (tx, events) = Transaction::record_cash_withdrawal_at(
+        transfer_params(
+            FamilyId::new_v4(),
+            member_id,
+            Role::Member,
+            &[],
+            &src,
+            &dst,
+            None,
+        )?,
+        base_time(),
+    )?;
+    assert_eq!(tx.id().as_uuid().get_version_num(), 7, "LD-07: UUID v7");
+    assert_eq!(tx.kind(), TransactionKind::CashWithdrawal, "LD-07");
+    assert_eq!(tx.source_account_id(), Some(src.account_id), "LD-07");
+    assert_eq!(tx.destination_account_id(), Some(dst.account_id), "LD-07");
+    assert!(tx.destination_amount().is_none(), "LD-07");
+    assert_recorded_event(&tx, &events, "LD-07");
+    Ok(())
+}
+
+fn assert_ld_07_invalid_destinations_for_source(src_kind: AccountKind) -> Result<(), DomainError> {
+    let member_id = MemberId::new_v4();
+    for &dst_kind in ALL_ACCOUNT_KINDS {
+        if src_kind != AccountKind::Cash && dst_kind == AccountKind::Cash {
+            continue;
+        }
+        let src = account_access(member_id, src_kind, false)?;
+        let dst = account_access(member_id, dst_kind, false)?;
+        let res = Transaction::record_cash_withdrawal(transfer_params(
+            FamilyId::new_v4(),
+            member_id,
+            Role::Member,
+            &[],
+            &src,
+            &dst,
+            None,
+        )?);
+        assert_eq!(
+            res,
+            Err(DomainError::InvalidCashWithdrawalAccounts),
+            "LD-07: {src_kind:?} -> {dst_kind:?} must fail"
+        );
+    }
+    Ok(())
+}
+
+fn assert_ld_11_deleted_refs_on_income() -> Result<(), DomainError> {
+    let family_id = FamilyId::new_v4();
+    let member_id = MemberId::new_v4();
+    let caller = CallerSpec {
+        role: Role::Member,
+        permissions: &[],
+    };
+    let deleted_dest = account_access(member_id, AccountKind::BankAccount, true)?;
+    let active_dest = account_access(member_id, AccountKind::BankAccount, false)?;
+    let active_cat = system_category(CategoryKind::Income, "Salary")?;
+    let deleted_cat = custom_category(family_id, CategoryKind::Income, "Old", Some(base_time()))?;
+
+    assert_eq!(
+        record_income_for(member_id, &caller, &deleted_dest, Some(&active_cat)),
+        Err(DomainError::AccountDeleted {
+            account_id: deleted_dest.account_id
+        }),
+        "LD-11: income deleted destination"
+    );
+    assert_eq!(
+        record_income_for(member_id, &caller, &active_dest, Some(&deleted_cat)),
+        Err(DomainError::CategoryDeleted {
+            category_id: deleted_cat.id()
+        }),
+        "LD-11: income deleted category"
+    );
+    Ok(())
+}
+
+fn assert_ld_11_deleted_refs_on_expense() -> Result<(), DomainError> {
+    let family_id = FamilyId::new_v4();
+    let member_id = MemberId::new_v4();
+    let caller = CallerSpec {
+        role: Role::Member,
+        permissions: &[],
+    };
+    let deleted_src = account_access(member_id, AccountKind::DebitCard, true)?;
+    let active_src = account_access(member_id, AccountKind::DebitCard, false)?;
+    let active_cat = system_category(CategoryKind::Expense, "Food")?;
+    let mut deleted_cat = custom_category(family_id, CategoryKind::Expense, "Snacks", None)?;
+    deleted_cat.soft_delete_at(Role::Member, &[], base_time())?;
+
+    assert_eq!(
+        record_expense_for(member_id, &caller, &deleted_src, Some(&active_cat)),
+        Err(DomainError::AccountDeleted {
+            account_id: deleted_src.account_id
+        }),
+        "LD-11: expense deleted source"
+    );
+    assert_eq!(
+        record_expense_for(member_id, &caller, &active_src, Some(&deleted_cat)),
+        Err(DomainError::CategoryDeleted {
+            category_id: deleted_cat.id()
+        }),
+        "LD-11: expense deleted category"
+    );
+    Ok(())
+}
+
+fn assert_ld_11_deleted_refs_on_transfer() -> Result<(), DomainError> {
+    assert_ld_11_two_account_deleted_refs(
+        AccountKind::BankAccount,
+        AccountKind::DebitCard,
+        Transaction::record_transfer,
+        "transfer",
+    )
+}
+
+fn assert_ld_11_deleted_refs_on_cash_withdrawal() -> Result<(), DomainError> {
+    assert_ld_11_two_account_deleted_refs(
+        AccountKind::DebitCard,
+        AccountKind::Cash,
+        Transaction::record_cash_withdrawal,
+        "withdrawal",
+    )
+}
+
+fn assert_ld_11_two_account_deleted_refs<F>(
+    src_kind: AccountKind,
+    dst_kind: AccountKind,
+    record_fn: F,
+    label: &str,
+) -> Result<(), DomainError>
+where
+    F: Fn(RecordTransferParams<'_>) -> Result<(Transaction, Vec<DomainEvent>), DomainError>,
+{
+    let family_id = FamilyId::new_v4();
+    let member_id = MemberId::new_v4();
+    let active_src = account_access(member_id, src_kind, false)?;
+    let active_dst = account_access(member_id, dst_kind, false)?;
+    let deleted_src = account_access(member_id, src_kind, true)?;
+    let deleted_dst = account_access(member_id, dst_kind, true)?;
+    let deleted_cat = custom_category(family_id, CategoryKind::Transfer, "Old", Some(base_time()))?;
+
+    let err_src = DomainError::AccountDeleted {
+        account_id: deleted_src.account_id,
+    };
+    let err_dst = DomainError::AccountDeleted {
+        account_id: deleted_dst.account_id,
+    };
+    let err_cat = DomainError::CategoryDeleted {
+        category_id: deleted_cat.id(),
+    };
+    for (src, dst, cat, err, detail) in [
+        (&deleted_src, &active_dst, None, err_src, "deleted source"),
+        (&active_src, &deleted_dst, None, err_dst, "deleted dest"),
+        (&active_src, &active_dst, Some(&deleted_cat), err_cat, "cat"),
+    ] {
+        let p = transfer_params(family_id, member_id, Role::Member, &[], src, dst, cat)?;
+        assert_eq!(record_fn(p), Err(err), "LD-11: {label} {detail}");
+    }
+    Ok(())
+}
+
+fn assert_ld_12_no_record_permission_rejected(caller: &CallerSpec) -> Result<(), DomainError> {
+    let member_id = MemberId::new_v4();
+    let own_bank = account_access(member_id, AccountKind::BankAccount, false)?;
+    let own_cash = account_access(member_id, AccountKind::Cash, false)?;
+    let income_cat = system_category(CategoryKind::Income, "Salary")?;
+    let expense_cat = system_category(CategoryKind::Expense, "Food")?;
+    let expected = Err(DomainError::InsufficientRole { role: caller.role });
+
+    assert_eq!(
+        record_income_for(member_id, caller, &own_bank, Some(&income_cat)).map(|_| ()),
+        expected,
+        "LD-12: no record perm income"
+    );
+    assert_eq!(
+        record_expense_for(member_id, caller, &own_bank, Some(&expense_cat)).map(|_| ()),
+        expected,
+        "LD-12: no record perm expense"
+    );
+    assert_eq!(
+        record_transfer_for(member_id, caller, &own_bank, &own_cash).map(|_| ()),
+        expected,
+        "LD-12: no record perm transfer"
+    );
+    assert_eq!(
+        record_cash_withdrawal_for(member_id, caller, &own_bank, &own_cash).map(|_| ()),
+        expected,
+        "LD-12: no record perm cash withdrawal"
+    );
+    Ok(())
+}
+
+fn assert_ld_12_record_own_succeeds(caller: &CallerSpec) -> Result<(), DomainError> {
+    let caller_id = MemberId::new_v4();
+    let own_bank = account_access(caller_id, AccountKind::BankAccount, false)?;
+    let own_cash = account_access(caller_id, AccountKind::Cash, false)?;
+    let income_cat = system_category(CategoryKind::Income, "Allowance")?;
+    let expense_cat = system_category(CategoryKind::Expense, "Snacks")?;
+
+    assert!(
+        record_income_for(caller_id, caller, &own_bank, Some(&income_cat)).is_ok(),
+        "LD-12"
+    );
+    assert!(
+        record_expense_for(caller_id, caller, &own_bank, Some(&expense_cat)).is_ok(),
+        "LD-12"
+    );
+    assert!(
+        record_transfer_for(caller_id, caller, &own_bank, &own_cash).is_ok(),
+        "LD-12"
+    );
+    assert!(
+        record_cash_withdrawal_for(caller_id, caller, &own_bank, &own_cash).is_ok(),
+        "LD-12"
+    );
+    Ok(())
+}
+
+fn assert_ld_12_record_own_rejects_other_member_accounts(
+    caller: &CallerSpec,
+) -> Result<(), DomainError> {
+    let caller_id = MemberId::new_v4();
+    let other_id = MemberId::new_v4();
+    let own_bank = account_access(caller_id, AccountKind::BankAccount, false)?;
+    let own_cash = account_access(caller_id, AccountKind::Cash, false)?;
+    let other_bank = account_access(other_id, AccountKind::BankAccount, false)?;
+    let other_cash = account_access(other_id, AccountKind::Cash, false)?;
+    let income_cat = system_category(CategoryKind::Income, "Allowance")?;
+    let expense_cat = system_category(CategoryKind::Expense, "Snacks")?;
+    let expected = Err(DomainError::InsufficientRole { role: caller.role });
+
+    assert_eq!(
+        record_income_for(caller_id, caller, &other_bank, Some(&income_cat)).map(|_| ()),
+        expected,
+        "LD-12"
+    );
+    assert_eq!(
+        record_expense_for(caller_id, caller, &other_bank, Some(&expense_cat)).map(|_| ()),
+        expected,
+        "LD-12"
+    );
+    for (src, dst) in [
+        (&other_bank, &own_cash),
+        (&own_bank, &other_cash),
+        (&other_bank, &other_cash),
+    ] {
+        assert_eq!(
+            record_transfer_for(caller_id, caller, src, dst).map(|_| ()),
+            expected,
+            "LD-12"
+        );
+        assert_eq!(
+            record_cash_withdrawal_for(caller_id, caller, src, dst).map(|_| ()),
+            expected,
+            "LD-12"
+        );
+    }
+    Ok(())
+}
+
+fn assert_ld_12_record_any_allowed_on_other_member_accounts(
+    caller: &CallerSpec,
+) -> Result<(), DomainError> {
+    let caller_id = MemberId::new_v4();
+    let other_id = MemberId::new_v4();
+    let other_bank = account_access(other_id, AccountKind::BankAccount, false)?;
+    let other_cash = account_access(other_id, AccountKind::Cash, false)?;
+    let income_cat = system_category(CategoryKind::Income, "Salary")?;
+    let expense_cat = system_category(CategoryKind::Expense, "Food")?;
+
+    assert!(
+        record_income_for(caller_id, caller, &other_bank, Some(&income_cat)).is_ok(),
+        "LD-12"
+    );
+    assert!(
+        record_expense_for(caller_id, caller, &other_bank, Some(&expense_cat)).is_ok(),
+        "LD-12"
+    );
+    assert!(
+        record_transfer_for(caller_id, caller, &other_bank, &other_cash).is_ok(),
+        "LD-12"
+    );
+    assert!(
+        record_cash_withdrawal_for(caller_id, caller, &other_bank, &other_cash).is_ok(),
+        "LD-12"
+    );
+    Ok(())
+}
+
+fn assert_ld_18_replay_match_and_normalization() -> Result<(), DomainError> {
+    let occurred_at = base_time() + Duration::nanoseconds(123_456_000);
+    let tx = sample_expense_tx(occurred_at, Uuid::new_v4())?;
+    let baseline = payload_from_transaction(&tx);
+    assert_eq!(
+        tx.verify_idempotent_replay(&baseline),
+        Ok(()),
+        "LD-18: exact"
+    );
+
+    let mut sub_micro = baseline.clone();
+    sub_micro.occurred_at = occurred_at + Duration::nanoseconds(789);
+    assert_eq!(
+        tx.verify_idempotent_replay(&sub_micro),
+        Ok(()),
+        "LD-18: sub-us"
+    );
+
+    let mut scaled_amount = baseline;
+    scaled_amount.amount = PositiveMoney::new(Decimal::new(500, 1), usd()?)?;
+    assert_eq!(
+        tx.verify_idempotent_replay(&scaled_amount),
+        Ok(()),
+        "LD-18: scale"
+    );
+    Ok(())
+}
+
+fn assert_ld_18_expense_field_conflicts() -> Result<(), DomainError> {
+    let key = Uuid::new_v4();
+    let tx = sample_expense_tx(base_time(), key)?;
+    let baseline = payload_from_transaction(&tx);
+    for (field, candidate) in expense_conflict_candidates(&baseline)? {
+        assert_eq!(
+            tx.verify_idempotent_replay(&candidate),
+            Err(DomainError::IdempotencyConflict {
+                idempotency_key: key
+            }),
+            "LD-18: conflict on {field}"
+        );
+    }
+    Ok(())
+}
+
+fn expense_conflict_candidates(
+    base: &TransactionIdempotencyPayload,
+) -> Result<Vec<(&'static str, TransactionIdempotencyPayload)>, DomainError> {
+    let mut amount = base.clone();
+    amount.amount = positive_usd(6_000)?;
+    let mut kind = base.clone();
+    kind.kind = TransactionKind::Income;
+    let mut source = base.clone();
+    source.source_account_id = Some(AccountId::new_v4());
+    let mut category = base.clone();
+    category.category_id = Some(CategoryId::new_v4());
+    let mut tags = base.clone();
+    tags.tags = vec![Tag::try_new("different")?];
+    let mut desc = base.clone();
+    desc.description = None;
+    let mut time = base.clone();
+    time.occurred_at += Duration::seconds(1);
+    Ok(vec![
+        ("amount", amount),
+        ("kind", kind),
+        ("source", source),
+        ("category", category),
+        ("tags", tags),
+        ("desc", desc),
+        ("time", time),
+    ])
+}
+
+fn assert_ld_18_transfer_replay_and_conflicts() -> Result<(), DomainError> {
+    let member_id = MemberId::new_v4();
+    let src = account_access(member_id, AccountKind::BankAccount, false)?;
+    let dst = account_access(member_id, AccountKind::Cash, false)?;
+    let (tx, _) = Transaction::record_cash_withdrawal(transfer_params(
+        FamilyId::new_v4(),
+        member_id,
+        Role::Member,
+        &[],
+        &src,
+        &dst,
+        None,
+    )?)?;
+    let baseline = payload_from_transaction(&tx);
+    assert_eq!(
+        tx.verify_idempotent_replay(&baseline),
+        Ok(()),
+        "LD-18: replay"
+    );
+
+    let expected = Err(DomainError::IdempotencyConflict {
+        idempotency_key: tx.idempotency_key(),
+    });
+    let mut bad_dest = baseline.clone();
+    bad_dest.destination_account_id = Some(AccountId::new_v4());
+    assert_eq!(
+        tx.verify_idempotent_replay(&bad_dest),
+        expected,
+        "LD-18: dest"
+    );
+
+    let mut bad_dest_amount = baseline;
+    bad_dest_amount.destination_amount = Some(positive_usd(1_000)?);
+    assert_eq!(
+        tx.verify_idempotent_replay(&bad_dest_amount),
+        expected,
+        "LD-18: destination_amount"
+    );
+    Ok(())
+}
+
+fn assert_ld_18_derive_reversal_key_properties() {
+    let family_a = FamilyId::new_v4();
+    let family_b = FamilyId::new_v4();
+    let key_1 = Uuid::new_v4();
+    let key_2 = Uuid::new_v4();
+
+    let derived_a1 = derive_reversal_idempotency_key(family_a, key_1);
+    let derived_a1_repeat = derive_reversal_idempotency_key(family_a, key_1);
+    let derived_b1 = derive_reversal_idempotency_key(family_b, key_1);
+    let derived_a2 = derive_reversal_idempotency_key(family_a, key_2);
+
+    assert_eq!(derived_a1, derived_a1_repeat, "LD-18: deterministic");
+    assert_ne!(derived_a1, key_1, "LD-18: distinct from original key");
+    assert_ne!(
+        derived_a1, derived_b1,
+        "LD-18: domain-separated by family_id"
+    );
+    assert_ne!(derived_a1, derived_a2, "LD-18: distinct for distinct keys");
+    assert_ne!(
+        derive_reversal_idempotency_key(family_a, Uuid::nil()),
+        Uuid::nil(),
+        "LD-18: distinct from nil key"
+    );
+}
+
+fn sample_expense_tx(occurred_at: DateTime<Utc>, key: Uuid) -> Result<Transaction, DomainError> {
+    let member_id = MemberId::new_v4();
+    let src = account_access(member_id, AccountKind::DebitCard, false)?;
+    let cat = system_category(CategoryKind::Expense, "Groceries")?;
+    let (tx, _) = Transaction::record_expense_at(
+        RecordExpenseParams {
+            family_id: FamilyId::new_v4(),
+            caller_member_id: member_id,
+            caller_role: Role::Member,
+            caller_permissions: &[],
+            source_account: &src,
+            category: Some(&cat),
+            amount: positive_usd(5_000)?,
+            tags: sample_tags()?,
+            description: sample_description()?,
+            occurred_at,
+            idempotency_key: key,
+        },
+        base_time(),
+    )?;
+    Ok(tx)
+}
+
+fn income_category(family_id: FamilyId, use_system: bool) -> Result<Category, DomainError> {
+    if use_system {
+        return system_category(CategoryKind::Income, "Salary");
+    }
+    custom_category(family_id, CategoryKind::Income, "Bonus", None)
+}
+
+fn expense_category(family_id: FamilyId, use_system: bool) -> Result<Category, DomainError> {
+    if use_system {
+        return system_category(CategoryKind::Expense, "Groceries");
+    }
+    custom_category(family_id, CategoryKind::Expense, "Coffee", None)
+}
+
+fn payload_from_transaction(tx: &Transaction) -> TransactionIdempotencyPayload {
+    TransactionIdempotencyPayload {
+        kind: tx.kind(),
+        amount: tx.amount().clone(),
+        destination_amount: tx.destination_amount().cloned(),
+        source_account_id: tx.source_account_id(),
+        destination_account_id: tx.destination_account_id(),
+        category_id: tx.category_id(),
+        tags: tx.tags().to_vec(),
+        description: tx.description().cloned(),
+        occurred_at: tx.occurred_at(),
+    }
+}
+
+fn transfer_params<'a>(
+    family_id: FamilyId,
+    caller_member_id: MemberId,
+    caller_role: Role,
+    caller_permissions: &'a [Permission],
+    source_account: &'a AccountAccess,
+    destination_account: &'a AccountAccess,
+    category: Option<&'a Category>,
+) -> Result<RecordTransferParams<'a>, DomainError> {
+    Ok(RecordTransferParams {
+        family_id,
+        caller_member_id,
+        caller_role,
+        caller_permissions,
+        source_account,
+        destination_account,
+        category,
+        amount: positive_usd(10_000)?,
+        destination_amount: None,
+        tags: vec![],
+        description: None,
+        occurred_at: base_time(),
+        idempotency_key: Uuid::new_v4(),
+    })
+}
+
+fn record_income_for(
+    caller_member_id: MemberId,
+    caller: &CallerSpec,
+    dest: &AccountAccess,
+    cat: Option<&Category>,
+) -> Result<(Transaction, Vec<DomainEvent>), DomainError> {
+    Transaction::record_income(RecordIncomeParams {
+        family_id: FamilyId::new_v4(),
+        caller_member_id,
+        caller_role: caller.role,
+        caller_permissions: caller.permissions,
+        destination_account: dest,
+        category: cat,
+        amount: positive_usd(5_000)?,
+        tags: vec![],
+        description: None,
+        occurred_at: base_time(),
+        idempotency_key: Uuid::new_v4(),
+    })
+}
+
+fn record_expense_for(
+    caller_member_id: MemberId,
+    caller: &CallerSpec,
+    src: &AccountAccess,
+    cat: Option<&Category>,
+) -> Result<(Transaction, Vec<DomainEvent>), DomainError> {
+    Transaction::record_expense(RecordExpenseParams {
+        family_id: FamilyId::new_v4(),
+        caller_member_id,
+        caller_role: caller.role,
+        caller_permissions: caller.permissions,
+        source_account: src,
+        category: cat,
+        amount: positive_usd(2_000)?,
+        tags: vec![],
+        description: None,
+        occurred_at: base_time(),
+        idempotency_key: Uuid::new_v4(),
+    })
+}
+
+fn record_transfer_for(
+    caller_member_id: MemberId,
+    caller: &CallerSpec,
+    src: &AccountAccess,
+    dst: &AccountAccess,
+) -> Result<(Transaction, Vec<DomainEvent>), DomainError> {
+    Transaction::record_transfer(transfer_params(
+        FamilyId::new_v4(),
+        caller_member_id,
+        caller.role,
+        caller.permissions,
+        src,
+        dst,
+        None,
+    )?)
+}
+
+fn record_cash_withdrawal_for(
+    caller_member_id: MemberId,
+    caller: &CallerSpec,
+    src: &AccountAccess,
+    dst: &AccountAccess,
+) -> Result<(Transaction, Vec<DomainEvent>), DomainError> {
+    let params: RecordCashWithdrawalParams<'_> = transfer_params(
+        FamilyId::new_v4(),
+        caller_member_id,
+        caller.role,
+        caller.permissions,
+        src,
+        dst,
+        None,
+    )?;
+    Transaction::record_cash_withdrawal(params)
+}
+
+fn assert_recorded_event(tx: &Transaction, events: &[DomainEvent], rule: &str) {
+    assert_eq!(
+        events,
+        &[DomainEvent::TransactionRecorded {
+            family_id: tx.family_id(),
+            transaction_id: tx.id(),
+            recorded_by: tx.recorded_by(),
+            kind: tx.kind(),
+            amount: tx.amount().clone(),
+            destination_amount: tx.destination_amount().cloned(),
+            source_account_id: tx.source_account_id(),
+            destination_account_id: tx.destination_account_id(),
+            category_id: tx.category_id(),
+            amendment_of_id: tx.amendment_of_id(),
+            occurred_at: tx.occurred_at(),
+        }],
+        "{rule}: expected exact [DomainEvent::TransactionRecorded]"
+    );
+}
