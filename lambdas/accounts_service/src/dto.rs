@@ -4,10 +4,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use domain::{
-    entities::PaymentAccount,
+    entities::{AccountBalanceSnapshot, PaymentAccount},
     value_objects::{
         AccountId, AccountKind, AccountName, BankName, CurrencyCode, FamilyId, HexColor, LastFour,
-        MemberId, Money, SignedMoney,
+        MemberId, Money, SignedMoney, SnapshotId, YearMonth,
     },
 };
 
@@ -16,6 +16,13 @@ use domain::{
 pub struct ListAccountsQuery {
     #[serde(default)]
     pub include_deleted: bool,
+}
+
+/// Raw query parameters for `GET /accounts/{id}/snapshots` parsed into RFC 9457 error codes.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ListSnapshotsQuery {
+    pub cursor: Option<String>,
+    pub limit: Option<String>,
 }
 
 /// Request body for `POST /accounts`.
@@ -82,8 +89,20 @@ pub struct ListAccountsResponse {
     pub items: Vec<AccountResponse>,
 }
 
-impl From<&PaymentAccount> for AccountResponse {
-    fn from(account: &PaymentAccount) -> Self {
+/// Response item for `GET /accounts/{id}/snapshots` (`200 OK`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountSnapshotResponse {
+    pub id: SnapshotId,
+    pub account_id: AccountId,
+    pub year_month: YearMonth,
+    pub closing_balance: SignedMoney,
+    pub computed_at: DateTime<Utc>,
+}
+
+impl AccountResponse {
+    /// Builds an [`AccountResponse`] with a live-derived `current_balance`.
+    #[must_use]
+    pub fn with_current_balance(account: &PaymentAccount, current_balance: SignedMoney) -> Self {
         Self {
             id: account.id(),
             family_id: account.family_id(),
@@ -92,7 +111,7 @@ impl From<&PaymentAccount> for AccountResponse {
             kind: account.kind(),
             currency: account.currency().clone(),
             opening_balance: account.opening_balance().clone(),
-            current_balance: account.opening_balance().clone(),
+            current_balance,
             credit_limit: account.credit_limit().cloned(),
             last_four: account.last_four().cloned(),
             bank_name: account.bank_name().cloned(),
@@ -100,6 +119,24 @@ impl From<&PaymentAccount> for AccountResponse {
             included_in_budget: account.included_in_budget(),
             created_at: account.created_at(),
             deleted_at: account.deleted_at(),
+        }
+    }
+}
+
+impl From<&PaymentAccount> for AccountResponse {
+    fn from(account: &PaymentAccount) -> Self {
+        Self::with_current_balance(account, account.opening_balance().clone())
+    }
+}
+
+impl From<&AccountBalanceSnapshot> for AccountSnapshotResponse {
+    fn from(snapshot: &AccountBalanceSnapshot) -> Self {
+        Self {
+            id: snapshot.id(),
+            account_id: snapshot.account_id(),
+            year_month: snapshot.year_month(),
+            closing_balance: snapshot.closing_balance().clone(),
+            computed_at: snapshot.computed_at(),
         }
     }
 }

@@ -10,7 +10,10 @@ use api::auth::strip_apigw_stage_prefix;
 use infrastructure::{
     db::pool::create_service_pool,
     events::EventBridgePublisher,
-    repositories::{DsqlFamilyRepository, DsqlPaymentAccountRepository},
+    repositories::{
+        DsqlAccountLedgerDeltaReader, DsqlAccountSnapshotRepository, DsqlFamilyRepository,
+        DsqlPaymentAccountRepository,
+    },
 };
 
 const EVENT_SOURCE: &str = "familyledger.accounts_service";
@@ -24,12 +27,16 @@ async fn main() -> Result<(), lambda_http::Error> {
 
     let pool = create_service_pool().await?;
     let repo = Arc::new(DsqlPaymentAccountRepository::new(pool.clone()));
+    let snapshot_repo = Arc::new(DsqlAccountSnapshotRepository::new(pool.clone()));
+    let delta_reader = Arc::new(DsqlAccountLedgerDeltaReader::new(pool.clone()));
     let membership_reader = Arc::new(DsqlFamilyRepository::new(pool));
     let publisher = Arc::new(EventBridgePublisher::from_env(EVENT_SOURCE).await?);
     let app = ServiceBuilder::new()
         .map_request(strip_apigw_stage_prefix)
         .service(build_router(AppState::new(
             repo,
+            snapshot_repo,
+            delta_reader,
             membership_reader,
             publisher,
         )));

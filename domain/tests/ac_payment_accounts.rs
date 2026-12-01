@@ -1,16 +1,18 @@
-//! Blind spec-backed conformance tests for `backend/specs/domain/payment-accounts.md` (`AC-01`..`AC-08`).
+//! Blind spec-backed conformance tests for `backend/specs/domain/payment-accounts.md` (`AC-01`..`AC-14`).
 
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
 
 use domain::entities::{
-    PaymentAccount, PaymentAccountParams, RegisterAccountParams, UpdateAccountParams,
+    AccountBalanceSnapshot, AccountBalanceSnapshotParams, PaymentAccount, PaymentAccountParams,
+    RegisterAccountParams, UpdateAccountParams, compute_month_end_snapshot, derive_current_balance,
 };
 use domain::errors::DomainError;
 use domain::events::DomainEvent;
+use domain::ports::LedgerMovement;
 use domain::value_objects::{
     AccountId, AccountKind, AccountName, BankName, CurrencyCode, FamilyId, HexColor, LastFour,
-    MemberId, Money, Permission, Role, SignedMoney,
+    MemberId, Money, Permission, PositiveMoney, Role, SignedMoney, SnapshotId, YearMonth,
 };
 
 struct CallerSpec {
@@ -374,6 +376,39 @@ fn ac_08_can_view_and_assert_can_view_enforce_visibility_matrix() {
         );
         assert_view_result(case, asserted);
     }
+}
+
+#[test]
+fn ac_09_derive_current_balance_applies_all_same_currency_movement_kinds() {
+    assert_ac_09_spec_case().unwrap();
+    assert_ac_09_negative_balance_and_inbound_transfer().unwrap();
+    assert_ac_09_empty_and_unrelated_movements().unwrap();
+}
+
+#[test]
+fn ac_10_derive_current_balance_handles_cross_currency_transfer_legs() {
+    assert_ac_10_cross_currency_transfer().unwrap();
+}
+
+#[test]
+fn ac_11_derive_current_balance_cancels_amended_cross_currency_transfer_without_mismatch() {
+    assert_ac_11_amended_cross_currency_transfer().unwrap();
+}
+
+#[test]
+fn ac_12_derive_current_balance_anchors_on_snapshot_and_ignores_prior_or_cutoff_movements() {
+    assert_ac_12_snapshot_cutoff_and_post_snapshot_delta().unwrap();
+}
+
+#[test]
+fn ac_13_derive_current_balance_applies_post_snapshot_amendment_without_mutating_snapshot() {
+    assert_ac_13_post_snapshot_amendment().unwrap();
+}
+
+#[test]
+fn ac_14_compute_month_end_snapshot_folds_opening_and_chains_from_prior_snapshot() {
+    assert_ac_14_first_snapshot_folds_opening_and_excludes_next_month().unwrap();
+    assert_ac_14_chained_snapshot_from_prior_month().unwrap();
 }
 
 fn assert_view_result(case: &ViewCase, result: Result<(), DomainError>) {
@@ -922,4 +957,435 @@ fn attempt_minimal_update(
         color: None,
         included_in_budget: false,
     })
+}
+
+fn mdl() -> Result<CurrencyCode, DomainError> {
+    Ok(CurrencyCode::try_new("MDL")?)
+}
+
+fn pos_money(cents: i64, currency: CurrencyCode) -> Result<PositiveMoney, DomainError> {
+    PositiveMoney::new(Decimal::new(cents, 2), currency)
+}
+
+fn utc_rfc3339(ts: &str) -> Result<DateTime<Utc>, DomainError> {
+    DateTime::parse_from_rfc3339(ts)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| DomainError::InvariantViolation {
+            message: e.to_string(),
+        })
+}
+
+fn account_with_opening(
+    family_id: FamilyId,
+    currency: CurrencyCode,
+    opening_cents: i64,
+    kind: AccountKind,
+) -> Result<PaymentAccount, DomainError> {
+    let owner_id = MemberId::new_v4();
+    let params = RegisterAccountParams {
+        family_id,
+        caller_member_id: owner_id,
+        caller_role: Role::Member,
+        caller_permissions: vec![],
+        owner_member_id: owner_id,
+        name: AccountName::try_new("Primary Account")?,
+        kind,
+        currency: currency.clone(),
+        opening_balance: signed_money(opening_cents, currency)?,
+        credit_limit: None,
+        last_four: None,
+        bank_name: None,
+        color: None,
+        included_in_budget: true,
+    };
+    let (account, _) = PaymentAccount::register_at(params, base_time())?;
+    Ok(account)
+}
+
+fn inflow(
+    ts: &str,
+    dst: AccountId,
+    cents: i64,
+    currency: CurrencyCode,
+) -> Result<LedgerMovement, DomainError> {
+    Ok(LedgerMovement {
+        occurred_at: utc_rfc3339(ts)?,
+        source_account_id: None,
+        destination_account_id: Some(dst),
+        amount: pos_money(cents, currency)?,
+        destination_amount: None,
+    })
+}
+
+fn outflow(
+    ts: &str,
+    src: AccountId,
+    cents: i64,
+    currency: CurrencyCode,
+) -> Result<LedgerMovement, DomainError> {
+    Ok(LedgerMovement {
+        occurred_at: utc_rfc3339(ts)?,
+        source_account_id: Some(src),
+        destination_account_id: None,
+        amount: pos_money(cents, currency)?,
+        destination_amount: None,
+    })
+}
+
+fn same_ccy_transfer(
+    ts: &str,
+    src: AccountId,
+    dst: AccountId,
+    cents: i64,
+    currency: CurrencyCode,
+) -> Result<LedgerMovement, DomainError> {
+    Ok(LedgerMovement {
+        occurred_at: utc_rfc3339(ts)?,
+        source_account_id: Some(src),
+        destination_account_id: Some(dst),
+        amount: pos_money(cents, currency)?,
+        destination_amount: None,
+    })
+}
+
+fn fx_transfer(
+    ts: &str,
+    src: AccountId,
+    dst: AccountId,
+    src_amount: PositiveMoney,
+    dst_amount: PositiveMoney,
+) -> Result<LedgerMovement, DomainError> {
+    Ok(LedgerMovement {
+        occurred_at: utc_rfc3339(ts)?,
+        source_account_id: Some(src),
+        destination_account_id: Some(dst),
+        amount: src_amount,
+        destination_amount: Some(dst_amount),
+    })
+}
+
+fn snapshot_for(
+    account: &PaymentAccount,
+    ym: &str,
+    closing_cents: i64,
+    computed_at: DateTime<Utc>,
+) -> Result<AccountBalanceSnapshot, DomainError> {
+    Ok(AccountBalanceSnapshot::reconstitute(
+        AccountBalanceSnapshotParams {
+            id: SnapshotId::now_v7(),
+            account_id: account.id(),
+            family_id: account.family_id(),
+            year_month: YearMonth::try_new(ym)?,
+            closing_balance: signed_money(closing_cents, account.currency().clone())?,
+            computed_at,
+        },
+    ))
+}
+
+fn assert_ac_09_spec_case() -> Result<(), DomainError> {
+    let account = account_with_opening(
+        FamilyId::new_v4(),
+        usd()?,
+        100_000,
+        AccountKind::BankAccount,
+    )?;
+    let id = account.id();
+    let movements = vec![
+        inflow("2026-10-02T09:00:00Z", id, 50_000, usd()?)?,
+        outflow("2026-10-03T10:00:00Z", id, 12_025, usd()?)?,
+        outflow("2026-10-04T11:00:00Z", id, 20_000, usd()?)?,
+        same_ccy_transfer(
+            "2026-10-05T12:00:00Z",
+            id,
+            AccountId::new_v4(),
+            10_000,
+            usd()?,
+        )?,
+        same_ccy_transfer(
+            "2026-10-06T13:00:00Z",
+            id,
+            AccountId::new_v4(),
+            5_000,
+            usd()?,
+        )?,
+    ];
+
+    let balance = derive_current_balance(&account, None, &movements)?;
+    assert_eq!(balance, signed_money(102_975, usd()?)?, "AC-09");
+    Ok(())
+}
+
+fn assert_ac_09_negative_balance_and_inbound_transfer() -> Result<(), DomainError> {
+    let card = account_with_opening(FamilyId::new_v4(), usd()?, -25_000, AccountKind::CreditCard)?;
+    let id = card.id();
+    let movements = vec![
+        outflow("2026-10-10T10:00:00Z", id, 12_550, usd()?)?,
+        same_ccy_transfer(
+            "2026-10-12T10:00:00Z",
+            AccountId::new_v4(),
+            id,
+            7_550,
+            usd()?,
+        )?,
+    ];
+
+    let balance = derive_current_balance(&card, None, &movements)?;
+    assert_eq!(
+        balance,
+        signed_money(-30_000, usd()?)?,
+        "AC-09: negative credit card balance with inbound transfer"
+    );
+    Ok(())
+}
+
+fn assert_ac_09_empty_and_unrelated_movements() -> Result<(), DomainError> {
+    let account = account_with_opening(FamilyId::new_v4(), usd()?, 10_000, AccountKind::DebitCard)?;
+    let unrelated = vec![same_ccy_transfer(
+        "2026-10-08T10:00:00Z",
+        AccountId::new_v4(),
+        AccountId::new_v4(),
+        99_900,
+        usd()?,
+    )?];
+
+    assert_eq!(
+        derive_current_balance(&account, None, &[])?,
+        signed_money(10_000, usd()?)?,
+        "AC-09: empty movements return opening balance"
+    );
+    assert_eq!(
+        derive_current_balance(&account, None, &unrelated)?,
+        signed_money(10_000, usd()?)?,
+        "AC-09: movements for other accounts do not affect balance"
+    );
+    Ok(())
+}
+
+fn assert_ac_10_cross_currency_transfer() -> Result<(), DomainError> {
+    let family_id = FamilyId::new_v4();
+    let acct_a = account_with_opening(family_id, mdl()?, 500_000, AccountKind::BankAccount)?;
+    let acct_b = account_with_opening(family_id, eur()?, 0, AccountKind::BankAccount)?;
+    let movements = vec![fx_transfer(
+        "2026-10-15T12:00:00Z",
+        acct_a.id(),
+        acct_b.id(),
+        pos_money(195_000, mdl()?)?,
+        pos_money(10_000, eur()?)?,
+    )?];
+
+    assert_eq!(
+        derive_current_balance(&acct_a, None, &movements)?,
+        signed_money(305_000, mdl()?)?,
+        "AC-10: source A"
+    );
+    assert_eq!(
+        derive_current_balance(&acct_b, None, &movements)?,
+        signed_money(10_000, eur()?)?,
+        "AC-10: destination B"
+    );
+    Ok(())
+}
+
+fn assert_ac_11_amended_cross_currency_transfer() -> Result<(), DomainError> {
+    let family_id = FamilyId::new_v4();
+    let acct_a = account_with_opening(family_id, mdl()?, 500_000, AccountKind::BankAccount)?;
+    let acct_b = account_with_opening(family_id, eur()?, 0, AccountKind::BankAccount)?;
+    let [original, reversal, corrected] = ac_11_fx_amendment_legs(acct_a.id(), acct_b.id())?;
+
+    let cancelled = [original.clone(), reversal.clone()];
+    assert_eq!(
+        derive_current_balance(&acct_a, None, &cancelled)?,
+        signed_money(500_000, mdl()?)?,
+        "AC-11: original + reversal cancel on A"
+    );
+    assert_eq!(
+        derive_current_balance(&acct_b, None, &cancelled)?,
+        signed_money(0, eur()?)?,
+        "AC-11: original + reversal cancel on B"
+    );
+
+    let all = [original, reversal, corrected];
+    assert_eq!(
+        derive_current_balance(&acct_a, None, &all)?,
+        signed_money(304_000, mdl()?)?,
+        "AC-11: A after amended cross-currency transfer"
+    );
+    assert_eq!(
+        derive_current_balance(&acct_b, None, &all)?,
+        signed_money(10_000, eur()?)?,
+        "AC-11: B after amended cross-currency transfer"
+    );
+    Ok(())
+}
+
+fn ac_11_fx_amendment_legs(
+    acct_a: AccountId,
+    acct_b: AccountId,
+) -> Result<[LedgerMovement; 3], DomainError> {
+    let original = fx_transfer(
+        "2026-10-15T12:00:00Z",
+        acct_a,
+        acct_b,
+        pos_money(195_000, mdl()?)?,
+        pos_money(10_000, eur()?)?,
+    )?;
+    let reversal = fx_transfer(
+        "2026-10-16T09:00:00Z",
+        acct_b,
+        acct_a,
+        pos_money(10_000, eur()?)?,
+        pos_money(195_000, mdl()?)?,
+    )?;
+    let corrected = fx_transfer(
+        "2026-10-16T09:00:01Z",
+        acct_a,
+        acct_b,
+        pos_money(196_000, mdl()?)?,
+        pos_money(10_000, eur()?)?,
+    )?;
+    Ok([original, reversal, corrected])
+}
+
+fn assert_ac_12_snapshot_cutoff_and_post_snapshot_delta() -> Result<(), DomainError> {
+    let account =
+        account_with_opening(FamilyId::new_v4(), usd()?, 50_000, AccountKind::BankAccount)?;
+    let snap = snapshot_for(
+        &account,
+        "2026-10",
+        80_000,
+        utc_rfc3339("2026-11-01T00:05:00Z")?,
+    )?;
+    let id = account.id();
+    let movements = vec![
+        outflow("2026-10-31T23:59:59Z", id, 5_000, usd()?)?,
+        outflow("2026-10-31T23:59:59.999999Z", id, 2_500, usd()?)?,
+        inflow("2026-11-01T00:00:00Z", id, 12_500, usd()?)?,
+    ];
+
+    let balance = derive_current_balance(&account, Some(&snap), &movements)?;
+    assert_eq!(
+        balance,
+        signed_money(92_500, usd()?)?,
+        "AC-12: snapshot anchors balance and ignores movements <= 2026-10-31T23:59:59.999999Z"
+    );
+    Ok(())
+}
+
+fn assert_ac_13_post_snapshot_amendment() -> Result<(), DomainError> {
+    let account =
+        account_with_opening(FamilyId::new_v4(), usd()?, 90_000, AccountKind::BankAccount)?;
+    let snap = snapshot_for(
+        &account,
+        "2026-10",
+        80_000,
+        utc_rfc3339("2026-11-01T00:05:00Z")?,
+    )?;
+    let snap_before = snap.clone();
+    let id = account.id();
+    let oct_original = outflow("2026-10-15T14:00:00Z", id, 10_000, usd()?)?;
+    let nov_reversal = inflow("2026-11-05T10:00:00Z", id, 10_000, usd()?)?;
+    let nov_corrected = outflow("2026-11-05T10:00:01Z", id, 6_000, usd()?)?;
+
+    assert_eq!(
+        derive_current_balance(
+            &account,
+            Some(&snap),
+            &[nov_reversal.clone(), nov_corrected.clone()]
+        )?,
+        signed_money(84_000, usd()?)?,
+        "AC-13: post-October amendment adjusts current balance"
+    );
+    assert_eq!(
+        derive_current_balance(
+            &account,
+            Some(&snap),
+            &[oct_original, nov_reversal, nov_corrected]
+        )?,
+        signed_money(84_000, usd()?)?,
+        "AC-13: original October expense stays ignored when present in slice"
+    );
+    assert_eq!(
+        snap, snap_before,
+        "AC-13: closed 2026-10 snapshot must remain unmutated"
+    );
+    Ok(())
+}
+
+fn assert_ac_14_first_snapshot_folds_opening_and_excludes_next_month() -> Result<(), DomainError> {
+    let account =
+        account_with_opening(FamilyId::new_v4(), eur()?, -10_000, AccountKind::CreditCard)?;
+    let id = account.id();
+    let nov_2026 = YearMonth::try_new("2026-11")?;
+    let now = utc_rfc3339("2026-12-01T00:10:00Z")?;
+    let movements = vec![
+        outflow("2026-11-10T12:00:00Z", id, 8_000, eur()?)?,
+        inflow("2026-11-30T23:59:59.999999Z", id, 3_000, eur()?)?,
+        inflow("2026-12-01T00:00:00Z", id, 30_000, eur()?)?,
+    ];
+
+    let (snap, events) = compute_month_end_snapshot(&account, None, nov_2026, &movements, now)?;
+    let expected_closing = signed_money(-15_000, eur()?)?;
+    assert_snapshot_and_event(&snap, &events, &account, nov_2026, &expected_closing, now);
+    Ok(())
+}
+
+fn assert_ac_14_chained_snapshot_from_prior_month() -> Result<(), DomainError> {
+    let account = account_with_opening(
+        FamilyId::new_v4(),
+        eur()?,
+        -10_000,
+        AccountKind::BankAccount,
+    )?;
+    let prior = snapshot_for(
+        &account,
+        "2026-10",
+        20_000,
+        utc_rfc3339("2026-11-01T00:05:00Z")?,
+    )?;
+    let id = account.id();
+    let nov_2026 = YearMonth::try_new("2026-11")?;
+    let now = utc_rfc3339("2026-12-01T00:15:00Z")?;
+    let movements = vec![
+        outflow("2026-10-31T23:59:59.999999Z", id, 99_900, eur()?)?,
+        inflow("2026-11-01T00:00:00Z", id, 7_550, eur()?)?,
+        outflow("2026-11-30T23:59:59.999999Z", id, 2_550, eur()?)?,
+        inflow("2026-12-01T00:00:00Z", id, 50_000, eur()?)?,
+    ];
+
+    let (snap, events) =
+        compute_month_end_snapshot(&account, Some(&prior), nov_2026, &movements, now)?;
+    let expected_closing = signed_money(25_000, eur()?)?;
+    assert_snapshot_and_event(&snap, &events, &account, nov_2026, &expected_closing, now);
+    Ok(())
+}
+
+fn assert_snapshot_and_event(
+    snap: &AccountBalanceSnapshot,
+    events: &[DomainEvent],
+    account: &PaymentAccount,
+    expected_month: YearMonth,
+    expected_closing: &SignedMoney,
+    expected_now: DateTime<Utc>,
+) {
+    assert_eq!(
+        snap.id().as_uuid().get_version_num(),
+        7,
+        "AC-14: SnapshotId must be UUID v7"
+    );
+    assert_eq!(snap.account_id(), account.id(), "AC-14");
+    assert_eq!(snap.family_id(), account.family_id(), "AC-14");
+    assert_eq!(snap.year_month(), expected_month, "AC-14");
+    assert_eq!(snap.closing_balance(), expected_closing, "AC-14");
+    assert_eq!(snap.computed_at(), expected_now, "AC-14");
+    assert_eq!(
+        events,
+        &[DomainEvent::AccountBalanceSnapshotted {
+            family_id: account.family_id(),
+            account_id: account.id(),
+            year_month: expected_month,
+            closing_balance: expected_closing.clone(),
+            occurred_at: expected_now,
+        }],
+        "AC-14: must emit [DomainEvent::AccountBalanceSnapshotted]"
+    );
 }

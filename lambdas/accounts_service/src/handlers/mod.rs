@@ -1,6 +1,7 @@
 //! HTTP handlers and shared workflow helpers for `accounts_service`.
 
 mod accounts;
+mod snapshots;
 
 use std::str::FromStr;
 
@@ -19,6 +20,7 @@ use domain::{
 };
 
 pub use accounts::{delete_account, get_account, get_accounts, post_accounts, put_account};
+pub use snapshots::get_account_snapshots;
 
 const MAX_DECIMAL_SCALE: u32 = 4;
 const MAX_NUMERIC_19_4_UNITS: u128 = 9_999_999_999_999_999_999;
@@ -65,7 +67,7 @@ fn parse_numeric_19_4(raw: &str, field: &str) -> Result<Decimal, DomainError> {
     })
 }
 
-async fn publish_best_effort<P: EventPublisher>(publisher: &P, events: &[DomainEvent]) {
+pub(crate) async fn publish_best_effort<P: EventPublisher>(publisher: &P, events: &[DomainEvent]) {
     if events.is_empty() {
         return;
     }

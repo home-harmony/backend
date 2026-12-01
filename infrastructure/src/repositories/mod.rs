@@ -1,5 +1,6 @@
 ﻿//! Aurora DSQL repository implementations for pure domain ports.
 
+pub mod account_snapshot_repository;
 pub mod category_repository;
 pub mod exchange_rate_reader;
 pub mod family_repository;
@@ -7,6 +8,9 @@ mod family_writes;
 pub mod payment_account_repository;
 pub mod transaction_repository;
 
+pub use account_snapshot_repository::{
+    DsqlAccountLedgerDeltaReader, DsqlAccountSnapshotRepository,
+};
 pub use category_repository::DsqlCategoryRepository;
 pub use exchange_rate_reader::DsqlExchangeRateReader;
 pub use family_repository::DsqlFamilyRepository;

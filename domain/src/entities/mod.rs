@@ -3,11 +3,16 @@
 //! Each aggregate root enforces its own invariants via methods.
 //! No entity depends on infrastructure (database, HTTP).
 
+pub mod account_balance_snapshot;
 pub mod category;
 pub mod family;
 pub mod payment_account;
 pub mod transaction;
 
+pub use account_balance_snapshot::{
+    compute_month_end_snapshot, derive_current_balance, AccountBalanceSnapshot,
+    AccountBalanceSnapshotParams,
+};
 pub use category::{Category, CategoryParams, CreateCategoryParams, UpdateCategoryParams};
 pub use family::{
     Family, FamilyMember, FamilyMemberParams, FamilyParams, HashedInviteTokenParams, InviteToken,
@@ -17,7 +22,7 @@ pub use payment_account::{
     PaymentAccount, PaymentAccountParams, RegisterAccountParams, UpdateAccountParams,
 };
 pub use transaction::{
-    AmendTransactionParams, AmendedPair, RecordCashWithdrawalParams, RecordExpenseParams,
-    RecordIncomeParams, RecordTransferParams, Transaction, TransactionIdempotencyPayload,
-    TransactionParams, derive_reversal_idempotency_key,
+    derive_reversal_idempotency_key, AmendTransactionParams, AmendedPair,
+    RecordCashWithdrawalParams, RecordExpenseParams, RecordIncomeParams, RecordTransferParams,
+    Transaction, TransactionIdempotencyPayload, TransactionParams,
 };

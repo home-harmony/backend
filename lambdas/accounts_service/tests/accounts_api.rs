@@ -5,19 +5,24 @@ mod common;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
+use chrono::{TimeZone, Utc};
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
+use accounts_service::{compute_and_store_account_snapshot, compute_and_store_family_snapshots};
 use common::{
-    InMemoryAccountRepo, InMemoryMembershipReader, RoleMatrixFixture, TestActor, assert_problem,
-    assert_security_headers, delete_req, get_req, post_req, put_req, seed_account, send, send_json,
-    soft_delete_seed, test_app,
+    InMemoryAccountRepo, InMemoryLedgerDeltaReader, InMemoryMembershipReader,
+    InMemorySnapshotRepo, RoleMatrixFixture, TestActor, assert_problem, assert_security_headers,
+    delete_req, get_req, post_req, put_req, seed_account, seed_movement, seed_snapshot, send,
+    send_json, soft_delete_seed, test_app, test_app_with_ledger,
 };
 use domain::{
+    errors::DomainError,
     events::DomainEvent,
-    value_objects::{AccountId, AccountKind, MemberId},
+    value_objects::{AccountId, AccountKind, MemberId, YearMonth},
 };
-use infrastructure::events::SpyPublisher;
+use infrastructure::{db::pagination::PageCursor, events::SpyPublisher};
 
 #[tokio::test]
 async fn post_accounts_registers_credit_card_with_negative_balance_and_emits_event() {
@@ -608,6 +613,603 @@ async fn auth_middleware_rejects_missing_claims_headers_and_non_members() {
 
     let removed = get_req("/accounts", Some(fx.removed_member.user_id), Some(&fx.family_header())).unwrap();
     assert_problem(app, removed, StatusCode::FORBIDDEN, "USER_NOT_IN_FAMILY").await.unwrap();
+}
+
+#[tokio::test]
+async fn derived_current_balance_on_get_list_get_by_id_and_put_covers_negative_fx_snapshots_and_amendments() {
+    let fx = RoleMatrixFixture::new();
+    let usd_card = seed_account(
+        fx.family_id,
+        &fx.owner,
+        "USD Card",
+        AccountKind::CreditCard,
+        "USD",
+        dec!(-100.00),
+        Some(dec!(5000.00)),
+    )
+    .unwrap();
+    let eur_bank = seed_account(
+        fx.family_id,
+        &fx.owner,
+        "EUR Bank",
+        AccountKind::BankAccount,
+        "EUR",
+        dec!(500.00),
+        None,
+    )
+    .unwrap();
+
+    // October snapshot for USD Card closes at -250.00 (already includes October activity).
+    let oct_snap = seed_snapshot(
+        fx.family_id,
+        usd_card.id(),
+        "2026-10",
+        dec!(-250.00),
+        "USD",
+        Utc.with_ymd_and_hms(2026, 11, 1, 0, 5, 0).unwrap(),
+    )
+    .unwrap();
+
+    // Movements:
+    // 1. Pre-snapshot USD expense (2026-10-15) -> must be ignored because <= 2026-10 end_of_month.
+    // 2. Post-snapshot cross-currency transfer (2026-11-05): USD Card -> EUR Bank (100 USD -> 92 EUR).
+    // 3. Post-snapshot amendment of an October $40 expense to $25 on USD Card (2026-11-10):
+    //    Reversal credits USD Card +40.00, Corrected debits USD Card -25.00 -> net +15.00.
+    // Expected USD Card balance: -250.00 - 100.00 + 40.00 - 25.00 = -335.00.
+    // Expected EUR Bank balance (no snapshot): 500.00 + 92.00 = 592.00.
+    let movements = vec![
+        (
+            fx.family_id,
+            seed_movement(
+                Utc.with_ymd_and_hms(2026, 10, 15, 10, 0, 0).unwrap(),
+                Some(usd_card.id()),
+                None,
+                dec!(40.00),
+                "USD",
+                None,
+            )
+            .unwrap(),
+        ),
+        (
+            fx.family_id,
+            seed_movement(
+                Utc.with_ymd_and_hms(2026, 11, 5, 12, 0, 0).unwrap(),
+                Some(usd_card.id()),
+                Some(eur_bank.id()),
+                dec!(100.00),
+                "USD",
+                Some((dec!(92.00), "EUR")),
+            )
+            .unwrap(),
+        ),
+        (
+            fx.family_id,
+            seed_movement(
+                Utc.with_ymd_and_hms(2026, 11, 10, 9, 0, 0).unwrap(),
+                None,
+                Some(usd_card.id()),
+                dec!(40.00),
+                "USD",
+                None,
+            )
+            .unwrap(),
+        ),
+        (
+            fx.family_id,
+            seed_movement(
+                Utc.with_ymd_and_hms(2026, 11, 10, 9, 0, 1).unwrap(),
+                Some(usd_card.id()),
+                None,
+                dec!(25.00),
+                "USD",
+                None,
+            )
+            .unwrap(),
+        ),
+    ];
+
+    let repo = Arc::new(InMemoryAccountRepo::with_accounts(vec![
+        usd_card.clone(),
+        eur_bank.clone(),
+    ]));
+    let snap_repo = Arc::new(InMemorySnapshotRepo::with_snapshots(vec![oct_snap]));
+    let delta_reader = Arc::new(InMemoryLedgerDeltaReader::with_movements(movements));
+    let app = test_app_with_ledger(
+        repo,
+        snap_repo,
+        delta_reader,
+        Arc::new(InMemoryMembershipReader::from_fixture(&fx)),
+        Arc::new(SpyPublisher::new()),
+    );
+
+    // GET /accounts
+    let req = get_req("/accounts", Some(fx.owner.user_id), Some(&fx.family_header())).unwrap();
+    let (status, headers, body) = send_json(app.clone(), req).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_security_headers(&headers).unwrap();
+    let items = body["items"].as_array().unwrap();
+    let usd_item = items.iter().find(|i| i["id"] == usd_card.id().to_string()).unwrap();
+    let eur_item = items.iter().find(|i| i["id"] == eur_bank.id().to_string()).unwrap();
+    assert_eq!(usd_item["opening_balance"], json!({"amount": "-100.00", "currency": "USD"}));
+    assert_eq!(usd_item["current_balance"], json!({"amount": "-335.00", "currency": "USD"}));
+    assert_eq!(eur_item["opening_balance"], json!({"amount": "500.00", "currency": "EUR"}));
+    assert_eq!(eur_item["current_balance"], json!({"amount": "592.00", "currency": "EUR"}));
+
+    // GET /accounts/{id}
+    let req = get_req(
+        &format!("/accounts/{}", usd_card.id()),
+        Some(fx.owner.user_id),
+        Some(&fx.family_header()),
+    )
+    .unwrap();
+    let (status, _, body) = send_json(app.clone(), req).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["current_balance"], json!({"amount": "-335.00", "currency": "USD"}));
+
+    // PUT /accounts/{id} returns live derived current_balance (not opening_balance)
+    let put_body = json!({
+        "name": "USD Card Updated",
+        "credit_limit": "6000.00",
+        "included_in_budget": true
+    })
+    .to_string();
+    let req = put_req(
+        &format!("/accounts/{}", usd_card.id()),
+        fx.owner.user_id,
+        &fx.family_header(),
+        &put_body,
+    )
+    .unwrap();
+    let (status, _, body) = send_json(app, req).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["name"], "USD Card Updated");
+    assert_eq!(body["opening_balance"], json!({"amount": "-100.00", "currency": "USD"}));
+    assert_eq!(body["current_balance"], json!({"amount": "-335.00", "currency": "USD"}));
+}
+
+#[tokio::test]
+async fn get_account_snapshots_paginates_keyset_and_enforces_default_limit_24() {
+    let fx = RoleMatrixFixture::new();
+    let account = seed_account(
+        fx.family_id,
+        &fx.owner,
+        "Checking",
+        AccountKind::BankAccount,
+        "USD",
+        dec!(100.00),
+        None,
+    )
+    .unwrap();
+
+    // Seed 26 monthly snapshots (2024-01 through 2026-02).
+    let mut snapshots = Vec::new();
+    let computed = Utc.with_ymd_and_hms(2026, 3, 1, 0, 5, 0).unwrap();
+    for idx in 0..26_u32 {
+        let year = 2024 + (idx / 12) as i32;
+        let month = (idx % 12) + 1;
+        let ym = format!("{year:04}-{month:02}");
+        snapshots.push(
+            seed_snapshot(
+                fx.family_id,
+                account.id(),
+                &ym,
+                dec!(100.00) + rust_decimal::Decimal::from(idx),
+                "USD",
+                computed,
+            )
+            .unwrap(),
+        );
+    }
+
+    let repo = Arc::new(InMemoryAccountRepo::with_accounts(vec![account.clone()]));
+    let snap_repo = Arc::new(InMemorySnapshotRepo::with_snapshots(snapshots));
+    let app = test_app_with_ledger(
+        repo,
+        snap_repo,
+        Arc::new(InMemoryLedgerDeltaReader::default()),
+        Arc::new(InMemoryMembershipReader::from_fixture(&fx)),
+        Arc::new(SpyPublisher::new()),
+    );
+
+    // Default limit = 24 -> page 1 has 24 items (2026-02..2024-03), has_more = true.
+    let base_uri = format!("/accounts/{}/snapshots", account.id());
+    let req = get_req(&base_uri, Some(fx.owner.user_id), Some(&fx.family_header())).unwrap();
+    let (status, headers, page1) = send_json(app.clone(), req).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_security_headers(&headers).unwrap();
+    let items1 = page1["items"].as_array().unwrap();
+    assert_eq!(items1.len(), 24);
+    assert_eq!(items1[0]["year_month"], "2026-02");
+    assert_eq!(items1[0]["account_id"], account.id().to_string());
+    assert_eq!(items1[0]["closing_balance"], json!({"amount": "125.00", "currency": "USD"}));
+    assert!(items1[0]["id"].as_str().is_some());
+    assert!(items1[0]["computed_at"].as_str().is_some());
+    assert_eq!(items1[23]["year_month"], "2024-03");
+    assert_eq!(page1["has_more"], true);
+    let cursor1 = page1["next_cursor"].as_str().unwrap();
+
+    // Page 2 via next_cursor -> remaining 2 items (2024-02, 2024-01), has_more = false.
+    let req = get_req(
+        &format!("{base_uri}?cursor={cursor1}"),
+        Some(fx.owner.user_id),
+        Some(&fx.family_header()),
+    )
+    .unwrap();
+    let (status, _, page2) = send_json(app.clone(), req).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let items2 = page2["items"].as_array().unwrap();
+    assert_eq!(items2.len(), 2);
+    assert_eq!(items2[0]["year_month"], "2024-02");
+    assert_eq!(items2[1]["year_month"], "2024-01");
+    assert_eq!(page2["has_more"], false);
+    assert!(page2["next_cursor"].is_null());
+
+    // Explicit small limit = 2 walks strictly descending without overlap.
+    let req = get_req(
+        &format!("{base_uri}?limit=2"),
+        Some(fx.owner.user_id),
+        Some(&fx.family_header()),
+    )
+    .unwrap();
+    let (status, _, small1) = send_json(app.clone(), req).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(small1["items"].as_array().unwrap().len(), 2);
+    assert_eq!(small1["items"][0]["year_month"], "2026-02");
+    assert_eq!(small1["items"][1]["year_month"], "2026-01");
+    assert_eq!(small1["has_more"], true);
+
+    let next_cur = small1["next_cursor"].as_str().unwrap();
+    let req = get_req(
+        &format!("{base_uri}?limit=2&cursor={next_cur}"),
+        Some(fx.owner.user_id),
+        Some(&fx.family_header()),
+    )
+    .unwrap();
+    let (status, _, small2) = send_json(app, req).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(small2["items"][0]["year_month"], "2025-12");
+    assert_eq!(small2["items"][1]["year_month"], "2025-11");
+    assert_eq!(small2["has_more"], true);
+}
+
+#[tokio::test]
+async fn get_account_snapshots_errors_and_seven_actor_rbac_matrix() {
+    let fx = RoleMatrixFixture::new();
+    let member_acc = seed_account(
+        fx.family_id,
+        &fx.member,
+        "Member Checking",
+        AccountKind::BankAccount,
+        "USD",
+        dec!(200.00),
+        None,
+    )
+    .unwrap();
+    let child_acc = seed_account(
+        fx.family_id,
+        &fx.child,
+        "Child Cash",
+        AccountKind::Cash,
+        "USD",
+        dec!(25.00),
+        None,
+    )
+    .unwrap();
+    let mut deleted_acc = seed_account(
+        fx.family_id,
+        &fx.member,
+        "Closed Card",
+        AccountKind::Cash,
+        "USD",
+        dec!(0.00),
+        None,
+    )
+    .unwrap();
+    soft_delete_seed(&mut deleted_acc, &fx.member).unwrap();
+    let other_fam_acc = seed_account(
+        fx.other_family_id,
+        &fx.owner,
+        "Other Family",
+        AccountKind::Cash,
+        "USD",
+        dec!(50.00),
+        None,
+    )
+    .unwrap();
+
+    let repo = Arc::new(InMemoryAccountRepo::with_accounts(vec![
+        member_acc.clone(),
+        child_acc.clone(),
+        deleted_acc.clone(),
+        other_fam_acc.clone(),
+    ]));
+    let app = test_app_with_ledger(
+        repo,
+        Arc::new(InMemorySnapshotRepo::default()),
+        Arc::new(InMemoryLedgerDeltaReader::default()),
+        Arc::new(InMemoryMembershipReader::from_fixture(&fx)),
+        Arc::new(SpyPublisher::new()),
+    );
+
+    // 7-actor RBAC matrix on member_acc
+    let member_uri = format!("/accounts/{}/snapshots", member_acc.id());
+    for allowed in [&fx.owner, &fx.member, &fx.guest_view, &fx.guest_both] {
+        let req = get_req(&member_uri, Some(allowed.user_id), Some(&fx.family_header())).unwrap();
+        let (status, headers, body) = send_json(app.clone(), req).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_security_headers(&headers).unwrap();
+        assert_eq!(body["items"].as_array().unwrap().len(), 0);
+        assert_eq!(body["has_more"], false);
+        assert!(body["next_cursor"].is_null());
+    }
+    for denied in [&fx.child, &fx.guest_manage, &fx.guest_none] {
+        let req = get_req(&member_uri, Some(denied.user_id), Some(&fx.family_header())).unwrap();
+        assert_problem(app.clone(), req, StatusCode::FORBIDDEN, "INSUFFICIENT_ROLE")
+            .await
+            .unwrap();
+    }
+
+    // Child can view own account's snapshots
+    let child_uri = format!("/accounts/{}/snapshots", child_acc.id());
+    let req = get_req(&child_uri, Some(fx.child.user_id), Some(&fx.family_header())).unwrap();
+    let (status, _, _) = send_json(app.clone(), req).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+
+    // 400 INVALID_ACCOUNT_ID
+    let req = get_req("/accounts/not-a-uuid/snapshots", Some(fx.owner.user_id), Some(&fx.family_header())).unwrap();
+    assert_problem(app.clone(), req, StatusCode::BAD_REQUEST, "INVALID_ACCOUNT_ID")
+        .await
+        .unwrap();
+
+    // 400 INVALID_CURSOR (malformed base64, invalid JSON, year out of 1970..=9999)
+    let out_of_range_cursor = PageCursor::new(
+        Utc.with_ymd_and_hms(1969, 12, 31, 23, 59, 59).unwrap(),
+        Uuid::now_v7(),
+    )
+    .encode();
+    for bad_cursor in ["not-valid!!", "aW52YWxpZA", "", &out_of_range_cursor] {
+        let req = get_req(
+            &format!("{member_uri}?cursor={bad_cursor}"),
+            Some(fx.owner.user_id),
+            Some(&fx.family_header()),
+        )
+        .unwrap();
+        assert_problem(app.clone(), req, StatusCode::BAD_REQUEST, "INVALID_CURSOR")
+            .await
+            .unwrap();
+    }
+
+    // 400 INVALID_PAGE_LIMIT (0, 51, non-integer, negative, empty)
+    for bad_limit in ["0", "51", "abc", "-5", ""] {
+        let req = get_req(
+            &format!("{member_uri}?limit={bad_limit}"),
+            Some(fx.owner.user_id),
+            Some(&fx.family_header()),
+        )
+        .unwrap();
+        assert_problem(app.clone(), req, StatusCode::BAD_REQUEST, "INVALID_PAGE_LIMIT")
+            .await
+            .unwrap();
+    }
+
+    // 404 ACCOUNT_NOT_FOUND (missing + cross-tenant isolation)
+    for missing_id in [AccountId::new_v4(), other_fam_acc.id()] {
+        let req = get_req(
+            &format!("/accounts/{missing_id}/snapshots"),
+            Some(fx.owner.user_id),
+            Some(&fx.family_header()),
+        )
+        .unwrap();
+        assert_problem(app.clone(), req, StatusCode::NOT_FOUND, "ACCOUNT_NOT_FOUND")
+            .await
+            .unwrap();
+    }
+
+    // 410 ACCOUNT_DELETED (and 403 for non-viewer on deleted account)
+    let del_uri = format!("/accounts/{}/snapshots", deleted_acc.id());
+    let req = get_req(&del_uri, Some(fx.owner.user_id), Some(&fx.family_header())).unwrap();
+    assert_problem(app.clone(), req, StatusCode::GONE, "ACCOUNT_DELETED")
+        .await
+        .unwrap();
+
+    let req = get_req(&del_uri, Some(fx.child.user_id), Some(&fx.family_header())).unwrap();
+    assert_problem(app, req, StatusCode::FORBIDDEN, "INSUFFICIENT_ROLE")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn snapshot_service_computes_persists_idempotently_and_emits_events_for_account_and_family() {
+    let fx = RoleMatrixFixture::new();
+    let acc1 = seed_account(
+        fx.family_id,
+        &fx.owner,
+        "Checking",
+        AccountKind::BankAccount,
+        "USD",
+        dec!(1000.00),
+        None,
+    )
+    .unwrap();
+    let acc2 = seed_account(
+        fx.family_id,
+        &fx.member,
+        "Card",
+        AccountKind::CreditCard,
+        "USD",
+        dec!(-50.00),
+        Some(dec!(2000.00)),
+    )
+    .unwrap();
+    let mut deleted_acc = seed_account(
+        fx.family_id,
+        &fx.owner,
+        "Closed",
+        AccountKind::Cash,
+        "USD",
+        dec!(10.00),
+        None,
+    )
+    .unwrap();
+    soft_delete_seed(&mut deleted_acc, &fx.owner).unwrap();
+    let other_fam_acc = seed_account(
+        fx.other_family_id,
+        &fx.owner,
+        "Other",
+        AccountKind::Cash,
+        "USD",
+        dec!(500.00),
+        None,
+    )
+    .unwrap();
+
+    let movements = vec![
+        // October movements
+        (
+            fx.family_id,
+            seed_movement(
+                Utc.with_ymd_and_hms(2026, 10, 10, 12, 0, 0).unwrap(),
+                Some(acc1.id()),
+                None,
+                dec!(200.00),
+                "USD",
+                None,
+            )
+            .unwrap(),
+        ),
+        (
+            fx.family_id,
+            seed_movement(
+                Utc.with_ymd_and_hms(2026, 10, 20, 12, 0, 0).unwrap(),
+                Some(acc2.id()),
+                None,
+                dec!(75.00),
+                "USD",
+                None,
+            )
+            .unwrap(),
+        ),
+        // November movement (must be excluded from October snapshot, included in November snapshot)
+        (
+            fx.family_id,
+            seed_movement(
+                Utc.with_ymd_and_hms(2026, 11, 2, 12, 0, 0).unwrap(),
+                None,
+                Some(acc1.id()),
+                dec!(350.00),
+                "USD",
+                None,
+            )
+            .unwrap(),
+        ),
+    ];
+
+    let account_repo = InMemoryAccountRepo::with_accounts(vec![
+        acc1.clone(),
+        acc2.clone(),
+        deleted_acc.clone(),
+        other_fam_acc.clone(),
+    ]);
+    let snapshot_repo = InMemorySnapshotRepo::default();
+    let delta_reader = InMemoryLedgerDeltaReader::with_movements(movements);
+    let spy = SpyPublisher::new();
+    let oct = YearMonth::from_ym(2026, 10).unwrap();
+    let nov = YearMonth::from_ym(2026, 11).unwrap();
+    let now_oct = Utc.with_ymd_and_hms(2026, 11, 1, 0, 5, 0).unwrap();
+    let now_nov = Utc.with_ymd_and_hms(2026, 12, 1, 0, 5, 0).unwrap();
+
+    // Compute family snapshots for October (skips deleted_acc and other_fam_acc).
+    let oct_snaps = compute_and_store_family_snapshots(
+        &account_repo,
+        &snapshot_repo,
+        &delta_reader,
+        &spy,
+        fx.family_id,
+        oct,
+        now_oct,
+    )
+    .await
+    .unwrap();
+    assert_eq!(oct_snaps.len(), 2);
+    let s1 = oct_snaps.iter().find(|s| s.account_id() == acc1.id()).unwrap();
+    let s2 = oct_snaps.iter().find(|s| s.account_id() == acc2.id()).unwrap();
+    assert_eq!(s1.closing_balance().amount(), dec!(800.00));
+    assert_eq!(s2.closing_balance().amount(), dec!(-125.00));
+    assert_eq!(snapshot_repo.all_snapshots().await.len(), 2);
+
+    let events = spy.events().await;
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|e| matches!(
+        e,
+        DomainEvent::AccountBalanceSnapshotted { family_id, year_month, .. }
+            if *family_id == fx.family_id && *year_month == oct
+    )));
+
+    // Idempotent re-run for acc1 October upserts in place (no duplicate row).
+    let recomputed = compute_and_store_account_snapshot(
+        &account_repo,
+        &snapshot_repo,
+        &delta_reader,
+        &spy,
+        fx.family_id,
+        acc1.id(),
+        oct,
+        now_oct,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recomputed.closing_balance().amount(), dec!(800.00));
+    assert_eq!(snapshot_repo.all_snapshots().await.len(), 2);
+
+    // Chained November snapshot uses October snapshot (800) + November inflow (350) = 1150.
+    let nov_snap = compute_and_store_account_snapshot(
+        &account_repo,
+        &snapshot_repo,
+        &delta_reader,
+        &spy,
+        fx.family_id,
+        acc1.id(),
+        nov,
+        now_nov,
+    )
+    .await
+    .unwrap();
+    assert_eq!(nov_snap.closing_balance().amount(), dec!(1150.00));
+    assert_eq!(snapshot_repo.all_snapshots().await.len(), 3);
+
+    // Missing or cross-tenant account returns AccountNotFound with 0 new events.
+    let events_before = spy.events().await.len();
+    let err = compute_and_store_account_snapshot(
+        &account_repo,
+        &snapshot_repo,
+        &delta_reader,
+        &spy,
+        fx.family_id,
+        other_fam_acc.id(),
+        oct,
+        now_oct,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, DomainError::AccountNotFound { .. }));
+    assert_eq!(spy.events().await.len(), events_before);
+
+    // Best-effort publish: EventBridge failure still persists and returns Ok.
+    let failing_pub = SpyPublisher::failing("eventbridge down");
+    let res = compute_and_store_account_snapshot(
+        &account_repo,
+        &snapshot_repo,
+        &delta_reader,
+        &failing_pub,
+        fx.family_id,
+        acc2.id(),
+        nov,
+        now_nov,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.closing_balance().amount(), dec!(-125.00));
+    assert_eq!(snapshot_repo.all_snapshots().await.len(), 4);
 }
 
 fn extract_ids(body: &Value) -> Vec<String> {

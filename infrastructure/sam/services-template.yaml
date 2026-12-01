@@ -150,6 +150,133 @@ Resources:
             Path: /families/{id}/members/{mid}
             Method: DELETE
 
+  # ─── Payment Accounts Microservice Lambda ───────────────────────────────────
+  FamilyLedgerAccountsServiceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "familyledger-accounts-service-${Environment}"
+      Description: "Payment Accounts bounded context API (accounts, derived balances, monthly snapshots)"
+      CodeUri: ../../target/lambda/accounts_service/
+      Handler: bootstrap
+      Role:
+        Fn::ImportValue: !Sub "${DataStackName}-ServiceRoleArn"
+      Environment:
+        Variables:
+          DSQL_ENDPOINT: !Sub "${DsqlClusterIdentifier}.dsql.${AWS::Region}.on.aws"
+          DSQL_USER: !Ref DsqlUser
+          EVENT_BUS_NAME:
+            Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
+      Events:
+        ListAccounts:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /accounts
+            Method: GET
+        CreateAccount:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /accounts
+            Method: POST
+        GetAccount:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /accounts/{id}
+            Method: GET
+        UpdateAccount:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /accounts/{id}
+            Method: PUT
+        DeleteAccount:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /accounts/{id}
+            Method: DELETE
+        ListAccountSnapshots:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /accounts/{id}/snapshots
+            Method: GET
+
+  # ─── Ledger & Transactions Microservice Lambda ──────────────────────────────
+  FamilyLedgerLedgerServiceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "familyledger-ledger-service-${Environment}"
+      Description: "Ledger & Transactions bounded context API (categories, immutable transactions, amendments)"
+      CodeUri: ../../target/lambda/ledger_service/
+      Handler: bootstrap
+      Role:
+        Fn::ImportValue: !Sub "${DataStackName}-ServiceRoleArn"
+      Environment:
+        Variables:
+          DSQL_ENDPOINT: !Sub "${DsqlClusterIdentifier}.dsql.${AWS::Region}.on.aws"
+          DSQL_USER: !Ref DsqlUser
+          EVENT_BUS_NAME:
+            Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
+      Events:
+        ListCategories:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /categories
+            Method: GET
+        CreateCategory:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /categories
+            Method: POST
+        UpdateCategory:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /categories/{id}
+            Method: PUT
+        DeleteCategory:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /categories/{id}
+            Method: DELETE
+        ListTransactions:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /transactions
+            Method: GET
+        CreateTransaction:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /transactions
+            Method: POST
+        # Forwarded so ledger_service emits RFC 9457 405 METHOD_NOT_ALLOWED (immutable ledger)
+        PutTransactionNotAllowed:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /transactions/{id}
+            Method: PUT
+        AmendTransaction:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /transactions/{id}/amend
+            Method: POST
+        DeleteTransaction:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /transactions/{id}
+            Method: DELETE
+
 Outputs:
   ApiGatewayUrl:
     Value: !Sub "https://${FamilyLedgerApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}"
@@ -159,3 +286,11 @@ Outputs:
     Value: !Ref FamilyLedgerFamilyServiceFunction
   FamilyServiceFunctionArn:
     Value: !GetAtt FamilyLedgerFamilyServiceFunction.Arn
+  AccountsServiceFunctionName:
+    Value: !Ref FamilyLedgerAccountsServiceFunction
+  AccountsServiceFunctionArn:
+    Value: !GetAtt FamilyLedgerAccountsServiceFunction.Arn
+  LedgerServiceFunctionName:
+    Value: !Ref FamilyLedgerLedgerServiceFunction
+  LedgerServiceFunctionArn:
+    Value: !GetAtt FamilyLedgerLedgerServiceFunction.Arn

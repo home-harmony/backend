@@ -9,14 +9,15 @@ use uuid::Uuid;
 pub use crate::entities::AmendedPair;
 
 use crate::entities::{
-    Category, Family, PaymentAccount, Transaction, TransactionIdempotencyPayload,
+    AccountBalanceSnapshot, Category, Family, PaymentAccount, Transaction,
+    TransactionIdempotencyPayload,
 };
 use crate::errors::DomainError;
 use crate::events::DomainEvent;
 use crate::value_objects::{
     AccountId, AccountKind, CategoryId, CategoryKind, CurrencyCode, FamilyId, FamilyName,
     InviteTokenId, MemberDisplayName, MemberId, Permission, PositiveMoney, Role, TransactionId,
-    TransactionKind, UserId,
+    TransactionKind, UserId, YearMonth,
 };
 
 /// Resolved active membership permissions for an authenticated caller in a family.
@@ -163,6 +164,42 @@ pub trait PaymentAccountRepository: Send + Sync {
     where
         T: Send,
         F: Fn(&mut PaymentAccount) -> Result<(T, Vec<DomainEvent>), DomainError> + Send + Sync;
+}
+
+/// Persistence port for immutable month-end [`AccountBalanceSnapshot`] projections.
+pub trait AccountSnapshotRepository: Send + Sync {
+    /// Returns the most recent snapshot for `account_id` in `family_id`, if any.
+    fn find_latest(
+        &self,
+        family_id: FamilyId,
+        account_id: AccountId,
+    ) -> impl Future<Output = Result<Option<AccountBalanceSnapshot>, DomainError>> + Send;
+
+    /// Returns the most recent snapshot strictly before `before_month`
+    /// (`year_month < before_month`), if any.
+    fn find_latest_before(
+        &self,
+        family_id: FamilyId,
+        account_id: AccountId,
+        before_month: YearMonth,
+    ) -> impl Future<Output = Result<Option<AccountBalanceSnapshot>, DomainError>> + Send;
+
+    /// Lists snapshots for `account_id` ordered by `year_month DESC`, optionally keyset-paginated
+    /// strictly before `before_month`, up to `fetch_limit` rows.
+    fn list_for_account(
+        &self,
+        family_id: FamilyId,
+        account_id: AccountId,
+        before_month: Option<YearMonth>,
+        fetch_limit: u32,
+    ) -> impl Future<Output = Result<Vec<AccountBalanceSnapshot>, DomainError>> + Send;
+
+    /// Persists a month-end [`AccountBalanceSnapshot`] idempotently (upserting on
+    /// `(account_id, year_month)`).
+    fn upsert(
+        &self,
+        snapshot: &AccountBalanceSnapshot,
+    ) -> impl Future<Output = Result<(), DomainError>> + Send;
 }
 
 /// Outbound port for publishing committed [`DomainEvent`]s to EventBridge (ADR-0017).
