@@ -30,14 +30,15 @@ use uuid::Uuid;
 
 use domain::{
     entities::{
-        Category, CategoryParams, CreateCategoryParams, Transaction, TransactionIdempotencyPayload,
+        AmendedPair, Category, CategoryParams, CreateCategoryParams, Transaction,
+        TransactionIdempotencyPayload, derive_reversal_idempotency_key,
     },
     errors::DomainError,
     events::DomainEvent,
     ports::{
-        AccountAccess, CategoryRepository, ExchangeRateReader, FamilyCurrencyReader, MemberAccess,
-        MembershipReader, RecordOutcome, RecordTransactionContext, TransactionListFilter,
-        TransactionRepository, Updated,
+        AccountAccess, AmendOutcome, CategoryRepository, ExchangeRateReader, FamilyCurrencyReader,
+        MemberAccess, MembershipReader, RecordOutcome, RecordTransactionContext,
+        TransactionListFilter, TransactionRepository, Updated,
     },
     value_objects::{
         AccountId, AccountKind, CategoryIcon, CategoryId, CategoryKind, CategoryName, CurrencyCode,
@@ -274,6 +275,15 @@ impl InMemoryTransactionRepo {
         self.transactions.lock().await.len()
     }
 
+    pub async fn stored_transaction(&self, transaction_id: TransactionId) -> Option<Transaction> {
+        self.transactions
+            .lock()
+            .await
+            .iter()
+            .find(|t| t.id() == transaction_id)
+            .cloned()
+    }
+
     fn check_fail_all(&self) -> Result<(), DomainError> {
         if let Some(message) = &self.fail_all {
             return Err(DomainError::Internal {
@@ -430,6 +440,115 @@ impl TransactionRepository for InMemoryTransactionRepo {
         self.check_fail_write()?;
         self.transactions.lock().await.push(tx.clone());
         Ok((RecordOutcome::Created(tx), events))
+    }
+
+    async fn amend<F>(
+        &self,
+        family_id: FamilyId,
+        target_id: TransactionId,
+        idempotency_key: Uuid,
+        expected: &TransactionIdempotencyPayload,
+        source_account_id: Option<AccountId>,
+        destination_account_id: Option<AccountId>,
+        category_id: Option<CategoryId>,
+        build: F,
+    ) -> Result<(AmendOutcome, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(
+                &Transaction,
+                bool,
+                &RecordTransactionContext,
+            ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError>
+            + Send
+            + Sync,
+    {
+        self.check_fail_all()?;
+        let (original, is_already_amended) = {
+            let guard = self.transactions.lock().await;
+            if let Some(existing) = guard
+                .iter()
+                .find(|t| t.family_id() == family_id && t.idempotency_key() == idempotency_key)
+                .cloned()
+            {
+                existing.verify_amendment_replay(target_id, expected)?;
+                let rev_key = derive_reversal_idempotency_key(family_id, idempotency_key);
+                let reversal = guard
+                    .iter()
+                    .find(|t| {
+                        t.family_id() == family_id
+                            && t.idempotency_key() == rev_key
+                            && t.amendment_of_id() == Some(target_id)
+                            && t.kind() == TransactionKind::Reversal
+                    })
+                    .cloned()
+                    .ok_or_else(|| DomainError::Internal {
+                        message: "Missing companion reversal row in InMemoryTransactionRepo"
+                            .to_owned(),
+                    })?;
+                return Ok((
+                    AmendOutcome::Replayed(AmendedPair {
+                        reversal,
+                        corrected: existing,
+                    }),
+                    Vec::new(),
+                ));
+            }
+            let original = guard
+                .iter()
+                .find(|t| t.family_id() == family_id && t.id() == target_id)
+                .cloned()
+                .ok_or(DomainError::TransactionNotFound {
+                    transaction_id: target_id,
+                })?;
+            let is_already_amended = guard.iter().any(|t| {
+                t.family_id() == family_id
+                    && t.amendment_of_id() == Some(target_id)
+                    && !t.is_deleted()
+            });
+            (original, is_already_amended)
+        };
+
+        let source_account = self.load_account(family_id, source_account_id).await?;
+        let destination_account = self.load_account(family_id, destination_account_id).await?;
+        let category = self.load_category(family_id, category_id).await?;
+        let ctx = RecordTransactionContext {
+            source_account,
+            destination_account,
+            category,
+        };
+        let (pair, events) = build(&original, is_already_amended, &ctx)?;
+        self.check_fail_write()?;
+        let mut guard = self.transactions.lock().await;
+        guard.push(pair.reversal.clone());
+        guard.push(pair.corrected.clone());
+        Ok((AmendOutcome::Created(pair), events))
+    }
+
+    async fn soft_delete<F>(
+        &self,
+        family_id: FamilyId,
+        target_id: TransactionId,
+        op: F,
+    ) -> Result<Vec<DomainEvent>, DomainError>
+    where
+        F: Fn(&mut Transaction, bool) -> Result<Vec<DomainEvent>, DomainError> + Send + Sync,
+    {
+        self.check_fail_all()?;
+        let mut guard = self.transactions.lock().await;
+        let idx = guard
+            .iter()
+            .position(|t| t.family_id() == family_id && t.id() == target_id)
+            .ok_or(DomainError::TransactionNotFound {
+                transaction_id: target_id,
+            })?;
+        let is_already_amended = guard.iter().any(|t| {
+            t.family_id() == family_id && t.amendment_of_id() == Some(target_id) && !t.is_deleted()
+        });
+        let mut working = guard[idx].clone();
+        let events = op(&mut working, is_already_amended)?;
+        self.check_fail_write()?;
+        guard[idx] = working;
+        Ok(events)
     }
 }
 

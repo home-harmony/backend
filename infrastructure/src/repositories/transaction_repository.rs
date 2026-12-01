@@ -9,11 +9,14 @@ use sqlx::{
 use uuid::Uuid;
 
 use domain::{
-    entities::{Category, Transaction, TransactionIdempotencyPayload, TransactionParams},
+    entities::{
+        AmendedPair, Category, Transaction, TransactionIdempotencyPayload, TransactionParams,
+        derive_reversal_idempotency_key,
+    },
     errors::DomainError,
     events::DomainEvent,
     ports::{
-        AccountAccess, AccountAccessReader, RecordOutcome, RecordTransactionContext,
+        AccountAccess, AccountAccessReader, AmendOutcome, RecordOutcome, RecordTransactionContext,
         TransactionListFilter, TransactionRepository,
     },
     value_objects::{
@@ -43,6 +46,15 @@ const SELECT_TX_BY_ID_SQL: &str = "\
     FROM ledger_transactions \
     WHERE family_id = $1 AND id = $2";
 
+const SELECT_TX_BY_ID_FOR_UPDATE_SQL: &str = "\
+    SELECT id, family_id, recorded_by, kind, amount_value, amount_currency, \
+           source_account_id, destination_account_id, destination_amount_value, \
+           destination_amount_currency, category_id, amendment_of_id, tags, \
+           description, occurred_at, created_at, idempotency_key, deleted_at \
+    FROM ledger_transactions \
+    WHERE family_id = $1 AND id = $2 \
+    FOR UPDATE";
+
 const SELECT_TX_BY_IDEMPOTENCY_SQL: &str = "\
     SELECT id, family_id, recorded_by, kind, amount_value, amount_currency, \
            source_account_id, destination_account_id, destination_amount_value, \
@@ -51,6 +63,12 @@ const SELECT_TX_BY_IDEMPOTENCY_SQL: &str = "\
     FROM ledger_transactions \
     WHERE family_id = $1 AND idempotency_key = $2";
 
+const EXISTS_ACTIVE_AMENDMENT_SQL: &str = "\
+    SELECT EXISTS(\
+        SELECT 1 FROM ledger_transactions \
+        WHERE family_id = $1 AND amendment_of_id = $2 AND deleted_at IS NULL\
+    )";
+
 const INSERT_TX_SQL: &str = "\
     INSERT INTO ledger_transactions \
         (id, family_id, recorded_by, kind, amount_value, amount_currency, \
@@ -58,6 +76,11 @@ const INSERT_TX_SQL: &str = "\
          destination_amount_currency, category_id, amendment_of_id, tags, \
          description, occurred_at, created_at, idempotency_key, deleted_at) \
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)";
+
+const SOFT_DELETE_TX_SQL: &str = "\
+    UPDATE ledger_transactions \
+    SET deleted_at = $3 \
+    WHERE family_id = $1 AND id = $2";
 
 /// Aurora DSQL read-only implementation of [`AccountAccessReader`].
 #[derive(Debug, Clone)]
@@ -103,13 +126,24 @@ struct TransactionRow {
     deleted_at: Option<DateTime<Utc>>,
 }
 
-struct RecordAttemptParams<'a> {
+struct ContextRefs {
     family_id: FamilyId,
-    idempotency_key: Uuid,
-    expected: &'a TransactionIdempotencyPayload,
     source_account_id: Option<AccountId>,
     destination_account_id: Option<AccountId>,
     category_id: Option<CategoryId>,
+}
+
+struct RecordAttemptParams<'a> {
+    refs: ContextRefs,
+    idempotency_key: Uuid,
+    expected: &'a TransactionIdempotencyPayload,
+}
+
+struct AmendAttemptParams<'a> {
+    refs: ContextRefs,
+    target_id: TransactionId,
+    idempotency_key: Uuid,
+    expected: &'a TransactionIdempotencyPayload,
 }
 
 enum TxFailure {
@@ -254,18 +288,75 @@ impl TransactionRepository for DsqlTransactionRepository {
             + Sync,
     {
         let params = RecordAttemptParams {
-            family_id,
+            refs: ContextRefs {
+                family_id,
+                source_account_id,
+                destination_account_id,
+                category_id,
+            },
             idempotency_key,
             expected,
-            source_account_id,
-            destination_account_id,
-            category_id,
         };
         retry_on_occ(&self.occ_config, || {
             attempt_record(&self.pool, &params, &build)
         })
         .await
         .map_err(|err| internal_err("Failed to record Transaction aggregate", err))?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn amend<F>(
+        &self,
+        family_id: FamilyId,
+        target_id: TransactionId,
+        idempotency_key: Uuid,
+        expected: &TransactionIdempotencyPayload,
+        source_account_id: Option<AccountId>,
+        destination_account_id: Option<AccountId>,
+        category_id: Option<CategoryId>,
+        build: F,
+    ) -> Result<(AmendOutcome, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(
+                &Transaction,
+                bool,
+                &RecordTransactionContext,
+            ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError>
+            + Send
+            + Sync,
+    {
+        let params = AmendAttemptParams {
+            refs: ContextRefs {
+                family_id,
+                source_account_id,
+                destination_account_id,
+                category_id,
+            },
+            target_id,
+            idempotency_key,
+            expected,
+        };
+        retry_on_occ(&self.occ_config, || {
+            attempt_amend(&self.pool, &params, &build)
+        })
+        .await
+        .map_err(|err| internal_err("Failed to amend Transaction aggregate", err))?
+    }
+
+    async fn soft_delete<F>(
+        &self,
+        family_id: FamilyId,
+        target_id: TransactionId,
+        op: F,
+    ) -> Result<Vec<DomainEvent>, DomainError>
+    where
+        F: Fn(&mut Transaction, bool) -> Result<Vec<DomainEvent>, DomainError> + Send + Sync,
+    {
+        retry_on_occ(&self.occ_config, || {
+            attempt_soft_delete(&self.pool, family_id, target_id, &op)
+        })
+        .await
+        .map_err(|err| internal_err("Failed to soft-delete Transaction aggregate", err))?
     }
 }
 
@@ -367,14 +458,14 @@ where
     F: Fn(&RecordTransactionContext) -> Result<(Transaction, Vec<DomainEvent>), DomainError>,
 {
     if let Some(row) =
-        fetch_tx_by_idempotency_key(conn, params.family_id, params.idempotency_key).await?
+        fetch_tx_by_idempotency_key(conn, params.refs.family_id, params.idempotency_key).await?
     {
         let existing = reconstitute_transaction(row)?;
         existing.verify_idempotent_replay(params.expected)?;
         return Ok((RecordOutcome::Replayed(existing), Vec::new()));
     }
 
-    let ctx = load_and_lock_context(conn, params).await?;
+    let ctx = load_and_lock_context(conn, &params.refs).await?;
     let (transaction, events) = build(&ctx)?;
     insert_transaction_row(conn, &transaction).await?;
     Ok((RecordOutcome::Created(transaction), events))
@@ -420,7 +511,7 @@ async fn resolve_idempotent_race(
 ) -> Result<Result<(RecordOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN READ ONLY").await?;
     let row =
-        fetch_tx_by_idempotency_key(&mut tx, params.family_id, params.idempotency_key).await?;
+        fetch_tx_by_idempotency_key(&mut tx, params.refs.family_id, params.idempotency_key).await?;
     tx.commit().await?;
 
     let Some(row) = row else {
@@ -436,23 +527,251 @@ async fn resolve_idempotent_race(
     }
 }
 
+async fn attempt_amend<F>(
+    pool: &PgPool,
+    params: &AmendAttemptParams<'_>,
+    build: &F,
+) -> Result<Result<(AmendOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error>
+where
+    F: Fn(
+        &Transaction,
+        bool,
+        &RecordTransactionContext,
+    ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError>,
+{
+    let mut tx = pool.begin().await?;
+    let result = run_amend(&mut tx, params, build).await;
+    finish_amend_tx(pool, tx, params, result).await
+}
+
+async fn run_amend<F>(
+    conn: &mut PgConnection,
+    params: &AmendAttemptParams<'_>,
+    build: &F,
+) -> Result<(AmendOutcome, Vec<DomainEvent>), TxFailure>
+where
+    F: Fn(
+        &Transaction,
+        bool,
+        &RecordTransactionContext,
+    ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError>,
+{
+    if let Some(pair) = try_replay_amendment(conn, params).await? {
+        return Ok((AmendOutcome::Replayed(pair), Vec::new()));
+    }
+
+    let original = lock_target_transaction(conn, params.refs.family_id, params.target_id).await?;
+    let is_already_amended =
+        has_active_amendment(conn, params.refs.family_id, params.target_id).await?;
+    let race_replay = if is_already_amended {
+        try_replay_amendment(conn, params).await?
+    } else {
+        None
+    };
+    if let Some(pair) = race_replay {
+        return Ok((AmendOutcome::Replayed(pair), Vec::new()));
+    }
+
+    let ctx = load_and_lock_context(conn, &params.refs).await?;
+    let (pair, events) = build(&original, is_already_amended, &ctx)?;
+    insert_transaction_row(conn, &pair.reversal).await?;
+    insert_transaction_row(conn, &pair.corrected).await?;
+    Ok((AmendOutcome::Created(pair), events))
+}
+
+async fn finish_amend_tx(
+    pool: &PgPool,
+    tx: SqlxTransaction<'_, Postgres>,
+    params: &AmendAttemptParams<'_>,
+    result: Result<(AmendOutcome, Vec<DomainEvent>), TxFailure>,
+) -> Result<Result<(AmendOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error> {
+    match result {
+        Ok(value) => commit_amend_tx(pool, tx, params, value).await,
+        Err(TxFailure::Domain(err)) => {
+            tx.rollback().await?;
+            Ok(Err(err))
+        }
+        Err(TxFailure::UniqueViolation(orig_err)) => {
+            let _ = tx.rollback().await;
+            resolve_amend_idempotent_race(pool, params, orig_err).await
+        }
+        Err(TxFailure::Db(err)) => Err(err),
+    }
+}
+
+async fn commit_amend_tx(
+    pool: &PgPool,
+    tx: SqlxTransaction<'_, Postgres>,
+    params: &AmendAttemptParams<'_>,
+    value: (AmendOutcome, Vec<DomainEvent>),
+) -> Result<Result<(AmendOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error> {
+    match tx.commit().await {
+        Ok(()) => Ok(Ok(value)),
+        Err(err) if is_unique_violation(&err) => {
+            resolve_amend_idempotent_race(pool, params, err).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn resolve_amend_idempotent_race(
+    pool: &PgPool,
+    params: &AmendAttemptParams<'_>,
+    original_err: sqlx::Error,
+) -> Result<Result<(AmendOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN READ ONLY").await?;
+    let pair = match try_replay_amendment(&mut tx, params).await {
+        Ok(pair) => pair,
+        Err(TxFailure::Domain(err)) => {
+            tx.commit().await?;
+            return Ok(Err(err));
+        }
+        Err(TxFailure::Db(err) | TxFailure::UniqueViolation(err)) => return Err(err),
+    };
+    tx.commit().await?;
+
+    match pair {
+        Some(pair) => Ok(Ok((AmendOutcome::Replayed(pair), Vec::new()))),
+        None => Err(original_err),
+    }
+}
+
+async fn try_replay_amendment(
+    conn: &mut PgConnection,
+    params: &AmendAttemptParams<'_>,
+) -> Result<Option<AmendedPair>, TxFailure> {
+    let Some(corrected_row) =
+        fetch_tx_by_idempotency_key(conn, params.refs.family_id, params.idempotency_key).await?
+    else {
+        return Ok(None);
+    };
+    let corrected = reconstitute_transaction(corrected_row)?;
+    corrected.verify_amendment_replay(params.target_id, params.expected)?;
+
+    let reversal_key =
+        derive_reversal_idempotency_key(params.refs.family_id, params.idempotency_key);
+    let reversal_row = fetch_tx_by_idempotency_key(conn, params.refs.family_id, reversal_key)
+        .await?
+        .ok_or_else(|| DomainError::Internal {
+            message: format!(
+                "Missing companion reversal row for amendment idempotency_key {}",
+                params.idempotency_key
+            ),
+        })?;
+    let reversal = reconstitute_transaction(reversal_row)?;
+    Ok(Some(AmendedPair {
+        reversal,
+        corrected,
+    }))
+}
+
+async fn attempt_soft_delete<F>(
+    pool: &PgPool,
+    family_id: FamilyId,
+    target_id: TransactionId,
+    op: &F,
+) -> Result<Result<Vec<DomainEvent>, DomainError>, sqlx::Error>
+where
+    F: Fn(&mut Transaction, bool) -> Result<Vec<DomainEvent>, DomainError>,
+{
+    let mut tx = pool.begin().await?;
+    let result = run_soft_delete(&mut tx, family_id, target_id, op).await;
+    finish_soft_delete_tx(tx, result).await
+}
+
+async fn run_soft_delete<F>(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    target_id: TransactionId,
+    op: &F,
+) -> Result<Vec<DomainEvent>, TxFailure>
+where
+    F: Fn(&mut Transaction, bool) -> Result<Vec<DomainEvent>, DomainError>,
+{
+    let mut tx_entity = lock_target_transaction(conn, family_id, target_id).await?;
+    let is_already_amended = has_active_amendment(conn, family_id, target_id).await?;
+    let events = op(&mut tx_entity, is_already_amended)?;
+    update_transaction_deleted_at(conn, family_id, target_id, tx_entity.deleted_at()).await?;
+    Ok(events)
+}
+
+async fn finish_soft_delete_tx(
+    tx: SqlxTransaction<'_, Postgres>,
+    result: Result<Vec<DomainEvent>, TxFailure>,
+) -> Result<Result<Vec<DomainEvent>, DomainError>, sqlx::Error> {
+    match result {
+        Ok(events) => {
+            tx.commit().await?;
+            Ok(Ok(events))
+        }
+        Err(TxFailure::Domain(err)) => {
+            tx.rollback().await?;
+            Ok(Err(err))
+        }
+        Err(TxFailure::Db(err) | TxFailure::UniqueViolation(err)) => Err(err),
+    }
+}
+
 async fn load_and_lock_context(
     conn: &mut PgConnection,
-    params: &RecordAttemptParams<'_>,
+    refs: &ContextRefs,
 ) -> Result<RecordTransactionContext, TxFailure> {
     let (source_account, destination_account) = lock_accounts_in_order(
         conn,
-        params.family_id,
-        params.source_account_id,
-        params.destination_account_id,
+        refs.family_id,
+        refs.source_account_id,
+        refs.destination_account_id,
     )
     .await?;
-    let category = lock_optional_category(conn, params.family_id, params.category_id).await?;
+    let category = lock_optional_category(conn, refs.family_id, refs.category_id).await?;
     Ok(RecordTransactionContext {
         source_account,
         destination_account,
         category,
     })
+}
+
+async fn lock_target_transaction(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    target_id: TransactionId,
+) -> Result<Transaction, TxFailure> {
+    let row = sqlx::query_as::<_, TransactionRow>(SELECT_TX_BY_ID_FOR_UPDATE_SQL)
+        .bind(family_id.into_inner())
+        .bind(target_id.into_inner())
+        .fetch_optional(conn)
+        .await?
+        .ok_or(DomainError::TransactionNotFound {
+            transaction_id: target_id,
+        })?;
+    Ok(reconstitute_transaction(row)?)
+}
+
+async fn has_active_amendment(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    target_id: TransactionId,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>(EXISTS_ACTIVE_AMENDMENT_SQL)
+        .bind(family_id.into_inner())
+        .bind(target_id.into_inner())
+        .fetch_one(conn)
+        .await
+}
+
+async fn update_transaction_deleted_at(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    target_id: TransactionId,
+    deleted_at: Option<DateTime<Utc>>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(SOFT_DELETE_TX_SQL)
+        .bind(family_id.into_inner())
+        .bind(target_id.into_inner())
+        .bind(deleted_at)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 async fn lock_accounts_in_order(

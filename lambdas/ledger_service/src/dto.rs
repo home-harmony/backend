@@ -103,6 +103,16 @@ pub struct CreateTransactionRequest {
     pub idempotency_key: Uuid,
 }
 
+/// Request body for `POST /transactions/{id}/amend` (same payload fields as `POST /transactions`).
+pub type AmendTransactionRequest = CreateTransactionRequest;
+
+/// Response body for `POST /transactions/{id}/amend` (`201 Created` or `200 OK` replay).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AmendTransactionResponse {
+    pub reversal: TransactionResponse,
+    pub corrected: TransactionResponse,
+}
+
 /// Response body for transaction endpoints (`GET/POST /transactions`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TransactionResponse {

@@ -1,5 +1,5 @@
 //! Blind spec-backed conformance tests for `backend/specs/domain/ledger-immutability.md`
-//! (`LD-01`..`LD-12`, `LD-18`).
+//! (`LD-01`..`LD-18`).
 
 use std::collections::BTreeMap;
 
@@ -8,9 +8,10 @@ use rust_decimal::Decimal;
 use uuid::Uuid;
 
 use domain::entities::{
-    Category, CategoryParams, CreateCategoryParams, RecordCashWithdrawalParams,
-    RecordExpenseParams, RecordIncomeParams, RecordTransferParams, Transaction,
-    TransactionIdempotencyPayload, UpdateCategoryParams, derive_reversal_idempotency_key,
+    AmendTransactionParams, AmendedPair, Category, CategoryParams, CreateCategoryParams,
+    RecordCashWithdrawalParams, RecordExpenseParams, RecordIncomeParams, RecordTransferParams,
+    Transaction, TransactionIdempotencyPayload, UpdateCategoryParams,
+    derive_reversal_idempotency_key,
 };
 use domain::errors::DomainError;
 use domain::events::DomainEvent;
@@ -18,13 +19,18 @@ use domain::ports::AccountAccess;
 use domain::value_objects::{
     AccountId, AccountKind, CategoryIcon, CategoryId, CategoryKind, CategoryName, CurrencyCode,
     FamilyId, HexColor, MemberId, Permission, PositiveMoney, Role, SignedMoney, Tag,
-    TransactionDescription, TransactionKind,
+    TransactionDescription, TransactionId, TransactionKind,
 };
 
 struct CallerSpec {
     role: Role,
     permissions: &'static [Permission],
 }
+
+const MEMBER_CALLER: CallerSpec = CallerSpec {
+    role: Role::Member,
+    permissions: &[],
+};
 
 const ALL_CATEGORY_CALLERS: &[CallerSpec] = &[
     CallerSpec {
@@ -269,6 +275,49 @@ fn ld_12_record_transactions_enforce_own_vs_any_account_ownership_matrix() {
     }
     for caller in RECORD_ANY_CALLERS {
         assert_ld_12_record_any_allowed_on_other_member_accounts(caller).unwrap();
+    }
+}
+
+#[test]
+fn ld_13_amend_creates_reversal_and_corrected_pair_and_rejects_deleted_refs() {
+    assert_ld_13_amend_expense_and_replay_check().unwrap();
+    assert_ld_13_amend_income_reverses_destination_to_source().unwrap();
+    assert_ld_13_amend_default_clock().unwrap();
+    assert_ld_13_amend_rejects_deleted_account_and_category().unwrap();
+}
+
+#[test]
+fn ld_14_amend_cross_currency_transfer_swaps_accounts_and_amounts_on_reversal() {
+    assert_ld_14_cross_currency_amend(false).unwrap();
+    assert_ld_14_cross_currency_amend(true).unwrap();
+}
+
+#[test]
+fn ld_15_amend_rejects_reversal_already_amended_and_deleted_transactions() {
+    assert_ld_15_rejects_reversal_target().unwrap();
+    assert_ld_15_rejects_already_amended_target().unwrap();
+    assert_ld_15_rejects_soft_deleted_target().unwrap();
+}
+
+#[test]
+fn ld_16_soft_delete_marks_active_row_and_rejects_reversal_amended_or_deleted() {
+    assert_ld_16_soft_delete_active_variants().unwrap();
+    assert_ld_16_soft_delete_default_clock().unwrap();
+    assert_ld_16_soft_delete_rejects_invalid_states().unwrap();
+}
+
+#[test]
+fn ld_17_amend_and_soft_delete_enforce_recorder_ownership_and_rbac_matrix() {
+    for caller in RECORD_OWN_ONLY_CALLERS {
+        assert_ld_17_other_member_rejected(caller).unwrap();
+        assert_ld_17_own_recorder_succeeds(caller).unwrap();
+    }
+    for caller in NO_RECORD_PERMISSION_CALLERS {
+        assert_ld_17_other_member_rejected(caller).unwrap();
+        assert_ld_17_no_permission_own_recorder_rejected(caller).unwrap();
+    }
+    for caller in RECORD_ANY_CALLERS {
+        assert_ld_17_record_any_succeeds_for_other_member(caller).unwrap();
     }
 }
 
@@ -1742,5 +1791,789 @@ fn assert_recorded_event(tx: &Transaction, events: &[DomainEvent], rule: &str) {
             occurred_at: tx.occurred_at(),
         }],
         "{rule}: expected exact [DomainEvent::TransactionRecorded]"
+    );
+}
+
+fn assert_ld_13_amend_expense_and_replay_check() -> Result<(), DomainError> {
+    let (member_id, src, cat, original) = fixture_expense(5_000)?;
+    let amend_now = base_time() + Duration::hours(1);
+    let key = Uuid::new_v4();
+    let params = amend_expense_params(
+        &original,
+        false,
+        member_id,
+        &MEMBER_CALLER,
+        &src,
+        Some(&cat),
+        positive_usd(6_500)?,
+        key,
+    )?;
+
+    let (pair, events) = Transaction::amend_at(params, amend_now)?;
+    assert!(
+        original.deleted_at().is_none() && !original.is_deleted(),
+        "LD-13: original remains active"
+    );
+    assert_ld_13_expense_reversal(&original, &pair, member_id, src.account_id, amend_now, key)?;
+    assert_ld_13_expense_corrected(
+        &original,
+        &pair.corrected,
+        member_id,
+        src.account_id,
+        cat.id(),
+        amend_now,
+        key,
+    )?;
+    assert_amend_events(&original, &pair, member_id, &events, "LD-13");
+    assert_amend_replay_checks(&original, &pair.corrected, key)
+}
+
+fn assert_ld_13_expense_reversal(
+    original: &Transaction,
+    pair: &AmendedPair,
+    caller_id: MemberId,
+    account_id: AccountId,
+    now: DateTime<Utc>,
+    key: Uuid,
+) -> Result<(), DomainError> {
+    let expected_rev_key = derive_reversal_idempotency_key(original.family_id(), key);
+    let rev = &pair.reversal;
+    assert_eq!(rev.id().as_uuid().get_version_num(), 7, "LD-13");
+    assert_eq!(pair.corrected.id().as_uuid().get_version_num(), 7, "LD-13");
+    assert!(rev.id() < pair.corrected.id(), "LD-13: ordering");
+    assert_eq!(rev.kind(), TransactionKind::Reversal, "LD-13");
+    assert_eq!(rev.source_account_id(), None, "LD-13");
+    assert_eq!(rev.destination_account_id(), Some(account_id), "LD-13");
+    assert_eq!(rev.amount(), &positive_usd(5_000)?, "LD-13");
+    assert_eq!(rev.destination_amount(), None, "LD-13");
+    assert_eq!(rev.category_id(), None, "LD-13");
+    assert_eq!(rev.amendment_of_id(), Some(original.id()), "LD-13");
+    assert_eq!(rev.idempotency_key(), expected_rev_key, "LD-13");
+    assert_ne!(rev.idempotency_key(), key, "LD-13");
+    assert_eq!(rev.created_at(), now, "LD-13");
+    assert_eq!(rev.recorded_by(), caller_id, "LD-13");
+    assert!(rev.deleted_at().is_none(), "LD-13");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_ld_13_expense_corrected(
+    original: &Transaction,
+    corrected: &Transaction,
+    caller_id: MemberId,
+    account_id: AccountId,
+    category_id: CategoryId,
+    now: DateTime<Utc>,
+    key: Uuid,
+) -> Result<(), DomainError> {
+    assert_eq!(corrected.kind(), TransactionKind::Expense, "LD-13");
+    assert_eq!(corrected.source_account_id(), Some(account_id), "LD-13");
+    assert_eq!(corrected.destination_account_id(), None, "LD-13");
+    assert_eq!(corrected.amount(), &positive_usd(6_500)?, "LD-13");
+    assert_eq!(corrected.destination_amount(), None, "LD-13");
+    assert_eq!(corrected.category_id(), Some(category_id), "LD-13");
+    assert_eq!(corrected.amendment_of_id(), Some(original.id()), "LD-13");
+    assert_eq!(corrected.idempotency_key(), key, "LD-13");
+    assert_eq!(corrected.created_at(), now, "LD-13");
+    assert_eq!(corrected.recorded_by(), caller_id, "LD-13");
+    assert!(corrected.deleted_at().is_none(), "LD-13");
+    Ok(())
+}
+
+fn assert_amend_replay_checks(
+    original: &Transaction,
+    corrected: &Transaction,
+    key: Uuid,
+) -> Result<(), DomainError> {
+    let baseline = payload_from_transaction(corrected);
+    assert_eq!(
+        corrected.verify_amendment_replay(original.id(), &baseline),
+        Ok(()),
+        "LD-13: exact amendment replay"
+    );
+
+    let conflict = Err(DomainError::IdempotencyConflict {
+        idempotency_key: key,
+    });
+    assert_eq!(
+        corrected.verify_amendment_replay(TransactionId::now_v7(), &baseline),
+        conflict,
+        "LD-13: different target original id must conflict"
+    );
+
+    let mut changed = baseline;
+    changed.amount = positive_usd(7_000)?;
+    assert_eq!(
+        corrected.verify_amendment_replay(original.id(), &changed),
+        conflict,
+        "LD-13: modified corrected amount must conflict"
+    );
+    Ok(())
+}
+
+fn assert_ld_13_amend_income_reverses_destination_to_source() -> Result<(), DomainError> {
+    let member_id = MemberId::new_v4();
+    let dest = account_access(member_id, AccountKind::BankAccount, false)?;
+    let cat = system_category(CategoryKind::Income, "Salary")?;
+    let (original, _) = record_income_for(member_id, &MEMBER_CALLER, &dest, Some(&cat))?;
+    let now = base_time() + Duration::minutes(15);
+    let (pair, events) = Transaction::amend_at(
+        AmendTransactionParams {
+            original: &original,
+            is_already_amended: false,
+            caller_member_id: member_id,
+            caller_role: Role::Member,
+            caller_permissions: &[],
+            corrected_kind: TransactionKind::Income,
+            source_account: None,
+            destination_account: Some(&dest),
+            category: Some(&cat),
+            amount: positive_usd(7_500)?,
+            destination_amount: None,
+            tags: vec![],
+            description: None,
+            occurred_at: base_time(),
+            idempotency_key: Uuid::new_v4(),
+        },
+        now,
+    )?;
+    assert_ld_13_income_reversal(&original, &pair, member_id, dest.account_id, &events);
+    Ok(())
+}
+
+fn assert_ld_13_income_reversal(
+    original: &Transaction,
+    pair: &AmendedPair,
+    member_id: MemberId,
+    dest_id: AccountId,
+    events: &[DomainEvent],
+) {
+    let rev = &pair.reversal;
+    assert!(original.deleted_at().is_none(), "LD-13: income original");
+    assert_eq!(rev.kind(), TransactionKind::Reversal, "LD-13");
+    assert_eq!(rev.source_account_id(), Some(dest_id), "LD-13");
+    assert_eq!(rev.destination_account_id(), None, "LD-13");
+    assert_eq!(rev.amount(), original.amount(), "LD-13");
+    assert_eq!(rev.category_id(), None, "LD-13");
+    assert_eq!(rev.amendment_of_id(), Some(original.id()), "LD-13");
+    assert!(rev.id() < pair.corrected.id(), "LD-13");
+    assert_amend_events(original, pair, member_id, events, "LD-13");
+}
+
+fn assert_ld_13_amend_default_clock() -> Result<(), DomainError> {
+    let (member_id, src, cat, original) = fixture_expense(5_000)?;
+    let key = Uuid::new_v4();
+    let params = amend_expense_params(
+        &original,
+        false,
+        member_id,
+        &MEMBER_CALLER,
+        &src,
+        Some(&cat),
+        positive_usd(6_000)?,
+        key,
+    )?;
+
+    let (pair, events) = Transaction::amend(params)?;
+    assert_eq!(pair.reversal.id().as_uuid().get_version_num(), 7, "LD-13");
+    assert_eq!(pair.corrected.id().as_uuid().get_version_num(), 7, "LD-13");
+    assert!(pair.reversal.id() < pair.corrected.id(), "LD-13");
+    assert_amend_events(&original, &pair, member_id, &events, "LD-13");
+    Ok(())
+}
+
+fn assert_ld_13_amend_rejects_deleted_account_and_category() -> Result<(), DomainError> {
+    let (member_id, active_src, active_cat, original) = fixture_expense(5_000)?;
+    let deleted_src = account_access(member_id, AccountKind::DebitCard, true)?;
+    let deleted_cat = custom_category(
+        original.family_id(),
+        CategoryKind::Expense,
+        "Archived",
+        Some(base_time()),
+    )?;
+    let ts = base_time() + Duration::minutes(5);
+    let bad_acct = DomainError::AccountDeleted {
+        account_id: deleted_src.account_id,
+    };
+    let bad_cat = DomainError::CategoryDeleted {
+        category_id: deleted_cat.id(),
+    };
+    for (acct, cat, expected, label) in [
+        (&deleted_src, &active_cat, bad_acct, "deleted account"),
+        (&active_src, &deleted_cat, bad_cat, "deleted category"),
+    ] {
+        let p = amend_expense_params(
+            &original,
+            false,
+            member_id,
+            &MEMBER_CALLER,
+            acct,
+            Some(cat),
+            positive_usd(6_500)?,
+            Uuid::new_v4(),
+        )?;
+        assert_eq!(
+            Transaction::amend_at(p, ts),
+            Err(expected),
+            "LD-13: {label}"
+        );
+    }
+    Ok(())
+}
+
+fn assert_ld_14_cross_currency_amend(as_withdrawal: bool) -> Result<(), DomainError> {
+    let member_id = MemberId::new_v4();
+    let src = account_with_currency(member_id, AccountKind::BankAccount, "MDL")?;
+    let dst = account_with_currency(member_id, AccountKind::Cash, "EUR")?;
+    let (original, kind) = record_cross_currency_fixture(member_id, &src, &dst, as_withdrawal)?;
+    let key = Uuid::new_v4();
+    let now = base_time() + Duration::hours(2);
+
+    let (pair, events) = Transaction::amend_at(
+        AmendTransactionParams {
+            original: &original,
+            is_already_amended: false,
+            caller_member_id: member_id,
+            caller_role: Role::Member,
+            caller_permissions: &[],
+            corrected_kind: kind,
+            source_account: Some(&src),
+            destination_account: Some(&dst),
+            category: None,
+            amount: positive_money(198_000, "MDL")?,
+            destination_amount: Some(positive_money(10_000, "EUR")?),
+            tags: vec![],
+            description: None,
+            occurred_at: base_time(),
+            idempotency_key: key,
+        },
+        now,
+    )?;
+
+    assert_ld_14_pair(&original, &pair, kind, &src, &dst, key)?;
+    assert_amend_events(&original, &pair, member_id, &events, "LD-14");
+    Ok(())
+}
+
+fn assert_ld_14_pair(
+    original: &Transaction,
+    pair: &AmendedPair,
+    kind: TransactionKind,
+    src: &AccountAccess,
+    dst: &AccountAccess,
+    key: Uuid,
+) -> Result<(), DomainError> {
+    assert_ld_14_reversal(original, pair, src, dst, key)?;
+    assert_ld_14_corrected(original, &pair.corrected, kind, src, dst, key)
+}
+
+fn assert_ld_14_reversal(
+    original: &Transaction,
+    pair: &AmendedPair,
+    src: &AccountAccess,
+    dst: &AccountAccess,
+    key: Uuid,
+) -> Result<(), DomainError> {
+    let rev = &pair.reversal;
+    assert!(original.deleted_at().is_none(), "LD-14");
+    assert!(rev.id() < pair.corrected.id(), "LD-14");
+    assert_eq!(rev.id().as_uuid().get_version_num(), 7, "LD-14");
+    assert_eq!(pair.corrected.id().as_uuid().get_version_num(), 7, "LD-14");
+    assert_eq!(rev.kind(), TransactionKind::Reversal, "LD-14");
+    assert_eq!(rev.source_account_id(), Some(dst.account_id), "LD-14");
+    assert_eq!(rev.destination_account_id(), Some(src.account_id), "LD-14");
+    assert_eq!(rev.amount(), &positive_money(10_000, "EUR")?, "LD-14");
+    assert_eq!(
+        rev.destination_amount(),
+        Some(&positive_money(195_000, "MDL")?),
+        "LD-14"
+    );
+    assert_eq!(rev.category_id(), None, "LD-14");
+    assert_eq!(rev.amendment_of_id(), Some(original.id()), "LD-14");
+    assert_eq!(
+        rev.idempotency_key(),
+        derive_reversal_idempotency_key(original.family_id(), key),
+        "LD-14"
+    );
+    Ok(())
+}
+
+fn assert_ld_14_corrected(
+    original: &Transaction,
+    corrected: &Transaction,
+    kind: TransactionKind,
+    src: &AccountAccess,
+    dst: &AccountAccess,
+    key: Uuid,
+) -> Result<(), DomainError> {
+    assert_eq!(corrected.kind(), kind, "LD-14");
+    assert_eq!(corrected.source_account_id(), Some(src.account_id), "LD-14");
+    assert_eq!(
+        corrected.destination_account_id(),
+        Some(dst.account_id),
+        "LD-14"
+    );
+    assert_eq!(
+        corrected.amount(),
+        &positive_money(198_000, "MDL")?,
+        "LD-14"
+    );
+    assert_eq!(
+        corrected.destination_amount(),
+        Some(&positive_money(10_000, "EUR")?),
+        "LD-14"
+    );
+    assert_eq!(corrected.amendment_of_id(), Some(original.id()), "LD-14");
+    assert_eq!(corrected.idempotency_key(), key, "LD-14");
+    Ok(())
+}
+
+fn assert_ld_15_rejects_reversal_target() -> Result<(), DomainError> {
+    let (member_id, src, cat, original) = fixture_expense(5_000)?;
+    let (pair, _) = Transaction::amend_at(
+        amend_expense_params(
+            &original,
+            false,
+            member_id,
+            &MEMBER_CALLER,
+            &src,
+            Some(&cat),
+            positive_usd(6_500)?,
+            Uuid::new_v4(),
+        )?,
+        base_time() + Duration::minutes(10),
+    )?;
+
+    for is_already_amended in [false, true] {
+        let p = amend_expense_params(
+            &pair.reversal,
+            is_already_amended,
+            member_id,
+            &MEMBER_CALLER,
+            &src,
+            Some(&cat),
+            positive_usd(7_000)?,
+            Uuid::new_v4(),
+        )?;
+        let res = Transaction::amend_at(p, base_time() + Duration::minutes(20));
+        assert_eq!(
+            res,
+            Err(DomainError::CannotAmendReversal),
+            "LD-15: cannot amend Reversal (is_already_amended={is_already_amended})"
+        );
+    }
+    Ok(())
+}
+
+fn assert_ld_15_rejects_already_amended_target() -> Result<(), DomainError> {
+    let (member_id, src, cat, original) = fixture_expense(5_000)?;
+    let p = amend_expense_params(
+        &original,
+        true,
+        member_id,
+        &MEMBER_CALLER,
+        &src,
+        Some(&cat),
+        positive_usd(6_500)?,
+        Uuid::new_v4(),
+    )?;
+    let res = Transaction::amend_at(p, base_time() + Duration::minutes(10));
+    assert_eq!(
+        res,
+        Err(DomainError::TransactionAlreadyAmended {
+            transaction_id: original.id()
+        }),
+        "LD-15: already-amended target must fail"
+    );
+    Ok(())
+}
+
+fn assert_ld_15_rejects_soft_deleted_target() -> Result<(), DomainError> {
+    let (member_id, src, cat, mut original) = fixture_expense(5_000)?;
+    original.soft_delete_at(member_id, Role::Member, &[], false, base_time())?;
+    let p = amend_expense_params(
+        &original,
+        false,
+        member_id,
+        &MEMBER_CALLER,
+        &src,
+        Some(&cat),
+        positive_usd(6_500)?,
+        Uuid::new_v4(),
+    )?;
+    let res = Transaction::amend_at(p, base_time() + Duration::minutes(10));
+    assert_eq!(
+        res,
+        Err(DomainError::TransactionDeleted {
+            transaction_id: original.id()
+        }),
+        "LD-15: soft-deleted target must fail"
+    );
+    Ok(())
+}
+
+fn assert_ld_16_soft_delete_active_variants() -> Result<(), DomainError> {
+    let member_id = MemberId::new_v4();
+    let bank = account_access(member_id, AccountKind::BankAccount, false)?;
+    let cash = account_access(member_id, AccountKind::Cash, false)?;
+    let inc_cat = system_category(CategoryKind::Income, "Salary")?;
+    let exp_cat = system_category(CategoryKind::Expense, "Food")?;
+    let delete_ts = base_time() + Duration::hours(3);
+
+    let txs = [
+        record_income_for(member_id, &MEMBER_CALLER, &bank, Some(&inc_cat))?.0,
+        record_expense_for(member_id, &MEMBER_CALLER, &bank, Some(&exp_cat))?.0,
+        record_transfer_for(member_id, &MEMBER_CALLER, &bank, &cash)?.0,
+        record_cash_withdrawal_for(member_id, &MEMBER_CALLER, &bank, &cash)?.0,
+    ];
+
+    for mut tx in txs {
+        let events = tx.soft_delete_at(member_id, Role::Member, &[], false, delete_ts)?;
+        assert_eq!(tx.deleted_at(), Some(delete_ts), "LD-16");
+        assert!(tx.is_deleted(), "LD-16");
+        assert_deleted_event(&tx, member_id, delete_ts, &events, "LD-16");
+    }
+    Ok(())
+}
+
+fn assert_ld_16_soft_delete_default_clock() -> Result<(), DomainError> {
+    let (member_id, _, _, mut tx) = fixture_expense(5_000)?;
+    let events = tx.soft_delete(member_id, Role::Owner, &[], false)?;
+    assert!(tx.is_deleted(), "LD-16: default clock");
+    let deleted_ts = tx.deleted_at().ok_or(DomainError::TransactionDeleted {
+        transaction_id: tx.id(),
+    })?;
+    assert_deleted_event(&tx, member_id, deleted_ts, &events, "LD-16");
+    Ok(())
+}
+
+fn assert_ld_16_soft_delete_rejects_invalid_states() -> Result<(), DomainError> {
+    let (member_id, src, cat, mut original) = fixture_expense(5_000)?;
+    let (mut pair, _) = Transaction::amend_at(
+        amend_expense_params(
+            &original,
+            false,
+            member_id,
+            &MEMBER_CALLER,
+            &src,
+            Some(&cat),
+            positive_usd(6_500)?,
+            Uuid::new_v4(),
+        )?,
+        base_time() + Duration::minutes(5),
+    )?;
+    let ts = base_time() + Duration::minutes(10);
+
+    let rev_res = pair
+        .reversal
+        .soft_delete_at(member_id, Role::Owner, &[], false, ts);
+    assert_eq!(rev_res, Err(DomainError::CannotAmendReversal), "LD-16");
+    assert!(pair.reversal.deleted_at().is_none(), "LD-16");
+
+    let amended_res = original.soft_delete_at(member_id, Role::Owner, &[], true, ts);
+    assert_eq!(
+        amended_res,
+        Err(DomainError::TransactionAlreadyAmended {
+            transaction_id: original.id()
+        }),
+        "LD-16: already amended"
+    );
+    assert!(original.deleted_at().is_none(), "LD-16");
+    assert_ld_16_rejects_second_delete(&mut original, member_id, ts)
+}
+
+fn assert_ld_16_rejects_second_delete(
+    tx: &mut Transaction,
+    member_id: MemberId,
+    first_ts: DateTime<Utc>,
+) -> Result<(), DomainError> {
+    tx.soft_delete_at(member_id, Role::Owner, &[], false, first_ts)?;
+    let second = tx.soft_delete_at(
+        member_id,
+        Role::Owner,
+        &[],
+        false,
+        first_ts + Duration::minutes(5),
+    );
+    assert_eq!(
+        second,
+        Err(DomainError::TransactionDeleted {
+            transaction_id: tx.id()
+        }),
+        "LD-16: already deleted"
+    );
+    assert_eq!(tx.deleted_at(), Some(first_ts), "LD-16: keep original ts");
+    Ok(())
+}
+
+fn assert_ld_17_other_member_rejected(caller: &CallerSpec) -> Result<(), DomainError> {
+    let (_m1, m1_acct, cat, mut original) = fixture_expense(5_000)?;
+    let m2 = MemberId::new_v4();
+    let m2_acct = account_access(m2, AccountKind::DebitCard, false)?;
+    let expected = Err(DomainError::InsufficientRole { role: caller.role });
+    let now = base_time() + Duration::minutes(5);
+
+    for acct in [&m2_acct, &m1_acct] {
+        let p = amend_expense_params(
+            &original,
+            false,
+            m2,
+            caller,
+            acct,
+            Some(&cat),
+            positive_usd(6_500)?,
+            Uuid::new_v4(),
+        )?;
+        assert_eq!(
+            Transaction::amend_at(p, now).map(|_| ()),
+            expected,
+            "LD-17: M2 amend rejected for {:?}",
+            caller.role
+        );
+    }
+
+    let del_res = original
+        .soft_delete_at(m2, caller.role, caller.permissions, false, now)
+        .map(|_| ());
+    assert_eq!(del_res, expected, "LD-17: M2 soft_delete rejected");
+    assert!(original.deleted_at().is_none(), "LD-17: no mutation");
+    Ok(())
+}
+
+fn assert_ld_17_own_recorder_succeeds(caller: &CallerSpec) -> Result<(), DomainError> {
+    let (m1, m1_acct, cat, mut original) = fixture_expense(5_000)?;
+    let m2_acct = account_access(MemberId::new_v4(), AccountKind::DebitCard, false)?;
+    let now = base_time() + Duration::minutes(5);
+    let ok_p = amend_expense_params(
+        &original,
+        false,
+        m1,
+        caller,
+        &m1_acct,
+        Some(&cat),
+        positive_usd(6_500)?,
+        Uuid::new_v4(),
+    )?;
+    let (pair, events) = Transaction::amend_at(ok_p, now)?;
+    assert_eq!(pair.reversal.recorded_by(), m1, "LD-17");
+    assert_amend_events(&original, &pair, m1, &events, "LD-17");
+
+    let bad_p = amend_expense_params(
+        &original,
+        false,
+        m1,
+        caller,
+        &m2_acct,
+        Some(&cat),
+        positive_usd(6_500)?,
+        Uuid::new_v4(),
+    )?;
+    assert_eq!(
+        Transaction::amend_at(bad_p, now).map(|_| ()),
+        Err(DomainError::InsufficientRole { role: caller.role }),
+        "LD-17: own recorder cannot amend onto M2's account"
+    );
+    let del_events = original.soft_delete_at(m1, caller.role, caller.permissions, false, now)?;
+    assert_eq!(original.deleted_at(), Some(now), "LD-17: own soft_delete");
+    assert_deleted_event(&original, m1, now, &del_events, "LD-17");
+    Ok(())
+}
+
+fn assert_ld_17_no_permission_own_recorder_rejected(
+    caller: &CallerSpec,
+) -> Result<(), DomainError> {
+    let (m1, m1_acct, cat, mut original) = fixture_expense(5_000)?;
+    let expected = Err(DomainError::InsufficientRole { role: caller.role });
+    let now = base_time() + Duration::minutes(5);
+
+    let p = amend_expense_params(
+        &original,
+        false,
+        m1,
+        caller,
+        &m1_acct,
+        Some(&cat),
+        positive_usd(6_500)?,
+        Uuid::new_v4(),
+    )?;
+    assert_eq!(
+        Transaction::amend_at(p, now).map(|_| ()),
+        expected,
+        "LD-17: no-perm own amend rejected"
+    );
+
+    let del_res = original
+        .soft_delete_at(m1, caller.role, caller.permissions, false, now)
+        .map(|_| ());
+    assert_eq!(del_res, expected, "LD-17: no-perm own soft_delete rejected");
+    assert!(original.deleted_at().is_none(), "LD-17");
+    Ok(())
+}
+
+fn assert_ld_17_record_any_succeeds_for_other_member(
+    caller: &CallerSpec,
+) -> Result<(), DomainError> {
+    let (_m1, m1_acct, cat, mut original) = fixture_expense(5_000)?;
+    let m2 = MemberId::new_v4();
+    let now = base_time() + Duration::minutes(5);
+
+    let p = amend_expense_params(
+        &original,
+        false,
+        m2,
+        caller,
+        &m1_acct,
+        Some(&cat),
+        positive_usd(6_500)?,
+        Uuid::new_v4(),
+    )?;
+    let (pair, events) = Transaction::amend_at(p, now)?;
+    assert_eq!(pair.reversal.recorded_by(), m2, "LD-17");
+    assert_eq!(pair.corrected.recorded_by(), m2, "LD-17");
+    assert_amend_events(&original, &pair, m2, &events, "LD-17");
+
+    let del_events = original.soft_delete_at(m2, caller.role, caller.permissions, false, now)?;
+    assert_eq!(
+        original.deleted_at(),
+        Some(now),
+        "LD-17: record-any soft_delete"
+    );
+    assert_deleted_event(&original, m2, now, &del_events, "LD-17");
+    Ok(())
+}
+
+fn fixture_expense(
+    cents: i64,
+) -> Result<(MemberId, AccountAccess, Category, Transaction), DomainError> {
+    let family_id = FamilyId::new_v4();
+    let member_id = MemberId::new_v4();
+    let src = account_access(member_id, AccountKind::DebitCard, false)?;
+    let cat = system_category(CategoryKind::Expense, "Groceries")?;
+    let (tx, _) = Transaction::record_expense_at(
+        RecordExpenseParams {
+            family_id,
+            caller_member_id: member_id,
+            caller_role: Role::Member,
+            caller_permissions: &[],
+            source_account: &src,
+            category: Some(&cat),
+            amount: positive_usd(cents)?,
+            tags: sample_tags()?,
+            description: sample_description()?,
+            occurred_at: base_time(),
+            idempotency_key: Uuid::new_v4(),
+        },
+        base_time(),
+    )?;
+    Ok((member_id, src, cat, tx))
+}
+
+fn record_cross_currency_fixture(
+    member_id: MemberId,
+    src: &AccountAccess,
+    dst: &AccountAccess,
+    as_withdrawal: bool,
+) -> Result<(Transaction, TransactionKind), DomainError> {
+    let params = transfer_params_with_amounts(
+        member_id,
+        src,
+        dst,
+        positive_money(195_000, "MDL")?,
+        Some(positive_money(10_000, "EUR")?),
+    );
+    if as_withdrawal {
+        let (tx, _) = Transaction::record_cash_withdrawal_at(params, base_time())?;
+        return Ok((tx, TransactionKind::CashWithdrawal));
+    }
+    let (tx, _) = Transaction::record_transfer_at(params, base_time())?;
+    Ok((tx, TransactionKind::Transfer))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn amend_expense_params<'a>(
+    original: &'a Transaction,
+    is_already_amended: bool,
+    caller_member_id: MemberId,
+    caller: &'a CallerSpec,
+    source_account: &'a AccountAccess,
+    category: Option<&'a Category>,
+    amount: PositiveMoney,
+    idempotency_key: Uuid,
+) -> Result<AmendTransactionParams<'a>, DomainError> {
+    Ok(AmendTransactionParams {
+        original,
+        is_already_amended,
+        caller_member_id,
+        caller_role: caller.role,
+        caller_permissions: caller.permissions,
+        corrected_kind: TransactionKind::Expense,
+        source_account: Some(source_account),
+        destination_account: None,
+        category,
+        amount,
+        destination_amount: None,
+        tags: sample_tags()?,
+        description: sample_description()?,
+        occurred_at: base_time(),
+        idempotency_key,
+    })
+}
+
+fn assert_amend_events(
+    original: &Transaction,
+    pair: &AmendedPair,
+    caller_id: MemberId,
+    events: &[DomainEvent],
+    rule: &str,
+) {
+    assert_eq!(events.len(), 2, "{rule}: expected 2 events on amend");
+    assert!(
+        matches!(
+            &events[0],
+            DomainEvent::TransactionReversed {
+                family_id,
+                reversal_transaction_id,
+                corrected_transaction_id,
+                amendment_of_id,
+                source_account_id,
+                destination_account_id,
+                amount,
+                destination_amount,
+                reversed_by,
+                ..
+            } if *family_id == original.family_id()
+                && *reversal_transaction_id == pair.reversal.id()
+                && *corrected_transaction_id == pair.corrected.id()
+                && *amendment_of_id == original.id()
+                && *source_account_id == pair.reversal.source_account_id()
+                && *destination_account_id == pair.reversal.destination_account_id()
+                && amount == pair.reversal.amount()
+                && destination_amount.as_ref() == pair.reversal.destination_amount()
+                && *reversed_by == caller_id
+        ),
+        "{rule}: unexpected first event {:?}",
+        events[0]
+    );
+    assert_recorded_event(&pair.corrected, &events[1..2], rule);
+}
+
+fn assert_deleted_event(
+    tx: &Transaction,
+    caller_id: MemberId,
+    now: DateTime<Utc>,
+    events: &[DomainEvent],
+    rule: &str,
+) {
+    assert_eq!(
+        events,
+        &[DomainEvent::TransactionDeleted {
+            family_id: tx.family_id(),
+            transaction_id: tx.id(),
+            source_account_id: tx.source_account_id(),
+            destination_account_id: tx.destination_account_id(),
+            deleted_by: caller_id,
+            occurred_at: now,
+        }],
+        "{rule}: expected exact [DomainEvent::TransactionDeleted]"
     );
 }

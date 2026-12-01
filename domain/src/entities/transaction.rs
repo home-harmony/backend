@@ -13,6 +13,9 @@
 //!   same-currency / cross-currency `destination_amount` matching (`LD-08`, `LD-09`).
 //! - `CashWithdrawal` requires a non-`Cash` source account and a `Cash` destination account (`LD-07`).
 //! - Cross-currency movements expose pure `implied_rate` and `fx_spread` calculations (`LD-10`).
+//! - Amendments leave the original active (`deleted_at == None`) and produce an atomic
+//!   `(Reversal, Corrected)` pair with deterministic `Reversal.id < Corrected.id` (`LD-13`–`LD-15`, `LD-17`).
+//! - Soft-deletion sets `deleted_at` on active un-amended non-reversal rows (`LD-16`, `LD-17`).
 //! - Idempotent replay verifies exact normalized payload equality (`LD-18`).
 
 use std::collections::BTreeMap;
@@ -113,6 +116,35 @@ pub struct RecordTransferParams<'a> {
 /// Type alias clarifying intent when calling [`Transaction::record_cash_withdrawal`].
 pub type RecordCashWithdrawalParams<'a> = RecordTransferParams<'a>;
 
+/// Parameters for amending an existing active [`Transaction`] via an atomic
+/// `Reversal` + `Corrected` pair (`LD-13`–`LD-15`, `LD-17`).
+#[derive(Debug, Clone)]
+pub struct AmendTransactionParams<'a> {
+    pub original: &'a Transaction,
+    pub is_already_amended: bool,
+    pub caller_member_id: MemberId,
+    pub caller_role: Role,
+    pub caller_permissions: &'a [Permission],
+    pub corrected_kind: TransactionKind,
+    pub source_account: Option<&'a AccountAccess>,
+    pub destination_account: Option<&'a AccountAccess>,
+    pub category: Option<&'a Category>,
+    pub amount: PositiveMoney,
+    pub destination_amount: Option<PositiveMoney>,
+    pub tags: Vec<Tag>,
+    pub description: Option<TransactionDescription>,
+    pub occurred_at: DateTime<Utc>,
+    pub idempotency_key: Uuid,
+}
+
+/// Atomic amendment pair produced by [`Transaction::amend`] / [`Transaction::amend_at`]:
+/// a `Reversal` negating the original movement plus the `Corrected` replacement (`LD-13`, `LD-14`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmendedPair {
+    pub reversal: Transaction,
+    pub corrected: Transaction,
+}
+
 /// Normalized request payload fields compared during idempotent replay verification (`LD-18`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionIdempotencyPayload {
@@ -161,11 +193,18 @@ struct RecordedSpec {
     source_account_id: Option<AccountId>,
     destination_account_id: Option<AccountId>,
     category_id: Option<CategoryId>,
+    amendment_of_id: Option<TransactionId>,
     tags: Vec<Tag>,
     description: Option<TransactionDescription>,
     occurred_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
     idempotency_key: Uuid,
+}
+
+struct ValidatedCorrected {
+    source_account_id: Option<AccountId>,
+    destination_account_id: Option<AccountId>,
+    category_id: Option<CategoryId>,
 }
 
 impl Transaction {
@@ -223,6 +262,7 @@ impl Transaction {
             source_account_id: None,
             destination_account_id: Some(params.destination_account.account_id),
             category_id: Some(category_id),
+            amendment_of_id: None,
             tags: params.tags,
             description: params.description,
             occurred_at: params.occurred_at,
@@ -262,6 +302,7 @@ impl Transaction {
             source_account_id: Some(params.source_account.account_id),
             destination_account_id: None,
             category_id: Some(category_id),
+            amendment_of_id: None,
             tags: params.tags,
             description: params.description,
             occurred_at: params.occurred_at,
@@ -300,6 +341,100 @@ impl Transaction {
         record_two_account_movement(params, TransactionKind::CashWithdrawal, true, now)
     }
 
+    /// Amends an active, un-amended non-reversal transaction using `Utc::now()` as `created_at`
+    /// (`LD-13`–`LD-15`, `LD-17`).
+    pub fn amend(
+        params: AmendTransactionParams<'_>,
+    ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError> {
+        Self::amend_at(params, Utc::now())
+    }
+
+    /// Amends an active, un-amended non-reversal transaction at an explicit `now` timestamp,
+    /// leaving `original` untouched and returning an atomic `(Reversal, Corrected)` pair
+    /// (`LD-13`–`LD-15`, `LD-17`).
+    pub fn amend_at(
+        params: AmendTransactionParams<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError> {
+        guard_mutable_target(
+            params.original,
+            params.is_already_amended,
+            params.caller_member_id,
+            params.caller_role,
+            params.caller_permissions,
+        )?;
+        let validated = validate_corrected_payload(&params)?;
+        let (reversal_id, corrected_id) = mint_ordered_transaction_ids();
+        let occurred_at = normalize_timestamp(params.occurred_at);
+        let created_at = normalize_timestamp(now);
+        let original_id = params.original.id;
+        let reversal = build_reversal_transaction(
+            reversal_id,
+            params.original,
+            params.caller_member_id,
+            params.idempotency_key,
+            occurred_at,
+            created_at,
+        );
+        let (corrected, recorded_event) =
+            build_corrected_transaction(corrected_id, params, validated, occurred_at, created_at);
+        let reversed_event = build_reversed_event(&reversal, corrected.id, original_id);
+        Ok((
+            AmendedPair {
+                reversal,
+                corrected,
+            },
+            vec![reversed_event, recorded_event],
+        ))
+    }
+
+    /// Soft-deletes this active, un-amended non-reversal transaction using `Utc::now()`
+    /// (`LD-16`, `LD-17`).
+    pub fn soft_delete(
+        &mut self,
+        caller_member_id: MemberId,
+        caller_role: Role,
+        caller_permissions: &[Permission],
+        is_already_amended: bool,
+    ) -> Result<Vec<DomainEvent>, DomainError> {
+        self.soft_delete_at(
+            caller_member_id,
+            caller_role,
+            caller_permissions,
+            is_already_amended,
+            Utc::now(),
+        )
+    }
+
+    /// Soft-deletes this active, un-amended non-reversal transaction at an explicit `now`
+    /// timestamp (`LD-16`, `LD-17`).
+    pub fn soft_delete_at(
+        &mut self,
+        caller_member_id: MemberId,
+        caller_role: Role,
+        caller_permissions: &[Permission],
+        is_already_amended: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<DomainEvent>, DomainError> {
+        guard_mutable_target(
+            self,
+            is_already_amended,
+            caller_member_id,
+            caller_role,
+            caller_permissions,
+        )?;
+        let deleted_at = normalize_timestamp(now);
+        self.deleted_at = Some(deleted_at);
+        Ok(vec![DomainEvent::TransactionDeleted {
+            family_id: self.family_id,
+            transaction_id: self.id,
+            source_account_id: self.source_account_id,
+            destination_account_id: self.destination_account_id,
+            deleted_by: caller_member_id,
+            occurred_at: deleted_at,
+        }])
+    }
+
     /// Verifies that an incoming request with the same `(family_id, idempotency_key)` is an
     /// exact replay of this active, non-amendment transaction (`LD-18`).
     pub fn verify_idempotent_replay(
@@ -308,6 +443,24 @@ impl Transaction {
     ) -> Result<(), DomainError> {
         let is_original_active = self.amendment_of_id.is_none() && self.deleted_at.is_none();
         if is_original_active && self.matches_idempotency_payload(candidate) {
+            return Ok(());
+        }
+        Err(DomainError::IdempotencyConflict {
+            idempotency_key: self.idempotency_key,
+        })
+    }
+
+    /// Verifies that an incoming amendment request with the same `(family_id, idempotency_key)`
+    /// is an exact replay of this active `Corrected` amendment for `target_original_id` (`LD-18`).
+    pub fn verify_amendment_replay(
+        &self,
+        target_original_id: TransactionId,
+        candidate: &TransactionIdempotencyPayload,
+    ) -> Result<(), DomainError> {
+        let is_matching_amendment = self.amendment_of_id == Some(target_original_id)
+            && self.deleted_at.is_none()
+            && self.kind != TransactionKind::Reversal;
+        if is_matching_amendment && self.matches_idempotency_payload(candidate) {
             return Ok(());
         }
         Err(DomainError::IdempotencyConflict {
@@ -462,7 +615,14 @@ fn record_two_account_movement(
     require_cash_withdrawal: bool,
     now: DateTime<Utc>,
 ) -> Result<(Transaction, Vec<DomainEvent>), DomainError> {
-    validate_transfer_accounts(&params, require_cash_withdrawal)?;
+    validate_two_accounts(
+        params.caller_member_id,
+        params.caller_role,
+        params.caller_permissions,
+        params.source_account,
+        params.destination_account,
+        require_cash_withdrawal,
+    )?;
     let category_id = validate_optional_transfer_category(params.category)?;
     validate_transfer_amounts(
         &params.source_account.currency,
@@ -480,6 +640,7 @@ fn record_two_account_movement(
         source_account_id: Some(params.source_account.account_id),
         destination_account_id: Some(params.destination_account.account_id),
         category_id,
+        amendment_of_id: None,
         tags: params.tags,
         description: params.description,
         occurred_at: params.occurred_at,
@@ -488,30 +649,184 @@ fn record_two_account_movement(
     }))
 }
 
-fn validate_transfer_accounts(
-    params: &RecordTransferParams<'_>,
+fn guard_mutable_target(
+    target: &Transaction,
+    is_already_amended: bool,
+    caller_member_id: MemberId,
+    caller_role: Role,
+    caller_permissions: &[Permission],
+) -> Result<(), DomainError> {
+    if target.kind == TransactionKind::Reversal {
+        return Err(DomainError::CannotAmendReversal);
+    }
+    if target.is_deleted() {
+        return Err(DomainError::TransactionDeleted {
+            transaction_id: target.id,
+        });
+    }
+    if is_already_amended {
+        return Err(DomainError::TransactionAlreadyAmended {
+            transaction_id: target.id,
+        });
+    }
+    authorize_transaction_mutation(target, caller_member_id, caller_role, caller_permissions)
+}
+
+fn authorize_transaction_mutation(
+    target: &Transaction,
+    caller_member_id: MemberId,
+    caller_role: Role,
+    caller_permissions: &[Permission],
+) -> Result<(), DomainError> {
+    caller_role.assert_can_perform(caller_permissions, DomainAction::RecordTransactions)?;
+    if caller_role.has_permission(caller_permissions, Permission::RecordAnyTransaction) {
+        return Ok(());
+    }
+    if target.recorded_by == caller_member_id {
+        return Ok(());
+    }
+    Err(DomainError::InsufficientRole { role: caller_role })
+}
+
+fn validate_corrected_payload(
+    params: &AmendTransactionParams<'_>,
+) -> Result<ValidatedCorrected, DomainError> {
+    match params.corrected_kind {
+        TransactionKind::Income => validate_corrected_income(params),
+        TransactionKind::Expense => validate_corrected_expense(params),
+        TransactionKind::Transfer => validate_corrected_transfer(params, false),
+        TransactionKind::CashWithdrawal => validate_corrected_transfer(params, true),
+        TransactionKind::Reversal | TransactionKind::LoanPayment => {
+            Err(DomainError::InvariantViolation {
+                message: format!(
+                    "Cannot amend transaction into kind '{}'",
+                    params.corrected_kind
+                ),
+            })
+        }
+    }
+}
+
+fn validate_corrected_income(
+    params: &AmendTransactionParams<'_>,
+) -> Result<ValidatedCorrected, DomainError> {
+    if params.source_account.is_some() || params.destination_amount.is_some() {
+        return Err(DomainError::InvariantViolation {
+            message: "Income transaction must not specify source_account or destination_amount"
+                .to_owned(),
+        });
+    }
+    let Some(destination_account) = params.destination_account else {
+        return Err(DomainError::InvariantViolation {
+            message: "Income transaction requires destination_account".to_owned(),
+        });
+    };
+    authorize_account_recording(
+        params.caller_member_id,
+        params.caller_role,
+        params.caller_permissions,
+        destination_account,
+    )?;
+    ensure_account_active(destination_account)?;
+    let category_id = validate_required_category(params.category, CategoryKind::Income)?;
+    validate_currency(&destination_account.currency, params.amount.currency())?;
+    Ok(ValidatedCorrected {
+        source_account_id: None,
+        destination_account_id: Some(destination_account.account_id),
+        category_id: Some(category_id),
+    })
+}
+
+fn validate_corrected_expense(
+    params: &AmendTransactionParams<'_>,
+) -> Result<ValidatedCorrected, DomainError> {
+    if params.destination_account.is_some() || params.destination_amount.is_some() {
+        return Err(DomainError::InvariantViolation {
+            message:
+                "Expense transaction must not specify destination_account or destination_amount"
+                    .to_owned(),
+        });
+    }
+    let Some(source_account) = params.source_account else {
+        return Err(DomainError::InvariantViolation {
+            message: "Expense transaction requires source_account".to_owned(),
+        });
+    };
+    authorize_account_recording(
+        params.caller_member_id,
+        params.caller_role,
+        params.caller_permissions,
+        source_account,
+    )?;
+    ensure_account_active(source_account)?;
+    let category_id = validate_required_category(params.category, CategoryKind::Expense)?;
+    validate_currency(&source_account.currency, params.amount.currency())?;
+    Ok(ValidatedCorrected {
+        source_account_id: Some(source_account.account_id),
+        destination_account_id: None,
+        category_id: Some(category_id),
+    })
+}
+
+fn validate_corrected_transfer(
+    params: &AmendTransactionParams<'_>,
+    require_cash_withdrawal: bool,
+) -> Result<ValidatedCorrected, DomainError> {
+    let (Some(source_account), Some(destination_account)) =
+        (params.source_account, params.destination_account)
+    else {
+        return Err(DomainError::InvariantViolation {
+            message: "Transfer transaction requires both source_account and destination_account"
+                .to_owned(),
+        });
+    };
+    validate_two_accounts(
+        params.caller_member_id,
+        params.caller_role,
+        params.caller_permissions,
+        source_account,
+        destination_account,
+        require_cash_withdrawal,
+    )?;
+    let category_id = validate_optional_transfer_category(params.category)?;
+    validate_transfer_amounts(
+        &source_account.currency,
+        &destination_account.currency,
+        &params.amount,
+        params.destination_amount.as_ref(),
+    )?;
+    Ok(ValidatedCorrected {
+        source_account_id: Some(source_account.account_id),
+        destination_account_id: Some(destination_account.account_id),
+        category_id,
+    })
+}
+
+fn validate_two_accounts(
+    caller_member_id: MemberId,
+    caller_role: Role,
+    caller_permissions: &[Permission],
+    source_account: &AccountAccess,
+    destination_account: &AccountAccess,
     require_cash_withdrawal: bool,
 ) -> Result<(), DomainError> {
     authorize_account_recording(
-        params.caller_member_id,
-        params.caller_role,
-        params.caller_permissions,
-        params.source_account,
+        caller_member_id,
+        caller_role,
+        caller_permissions,
+        source_account,
     )?;
     authorize_account_recording(
-        params.caller_member_id,
-        params.caller_role,
-        params.caller_permissions,
-        params.destination_account,
+        caller_member_id,
+        caller_role,
+        caller_permissions,
+        destination_account,
     )?;
-    ensure_account_active(params.source_account)?;
-    ensure_account_active(params.destination_account)?;
-    ensure_distinct_accounts(
-        params.source_account.account_id,
-        params.destination_account.account_id,
-    )?;
+    ensure_account_active(source_account)?;
+    ensure_account_active(destination_account)?;
+    ensure_distinct_accounts(source_account.account_id, destination_account.account_id)?;
     if require_cash_withdrawal {
-        ensure_cash_withdrawal_kinds(params.source_account.kind, params.destination_account.kind)?;
+        ensure_cash_withdrawal_kinds(source_account.kind, destination_account.kind)?;
     }
     Ok(())
 }
@@ -635,8 +950,109 @@ fn validate_currency(
     Ok(())
 }
 
+fn mint_ordered_transaction_ids() -> (TransactionId, TransactionId) {
+    loop {
+        let first = TransactionId::now_v7();
+        let second = TransactionId::now_v7();
+        if first < second {
+            return (first, second);
+        }
+        if second < first {
+            return (second, first);
+        }
+    }
+}
+
+fn build_reversal_transaction(
+    reversal_id: TransactionId,
+    original: &Transaction,
+    caller_member_id: MemberId,
+    client_idempotency_key: Uuid,
+    occurred_at: DateTime<Utc>,
+    created_at: DateTime<Utc>,
+) -> Transaction {
+    let (amount, destination_amount) = invert_original_amounts(original);
+    Transaction {
+        id: reversal_id,
+        family_id: original.family_id,
+        recorded_by: caller_member_id,
+        kind: TransactionKind::Reversal,
+        amount,
+        destination_amount,
+        source_account_id: original.destination_account_id,
+        destination_account_id: original.source_account_id,
+        category_id: None,
+        amendment_of_id: Some(original.id),
+        tags: Vec::new(),
+        description: None,
+        occurred_at,
+        created_at,
+        idempotency_key: derive_reversal_idempotency_key(
+            original.family_id,
+            client_idempotency_key,
+        ),
+        deleted_at: None,
+    }
+}
+
+fn invert_original_amounts(original: &Transaction) -> (PositiveMoney, Option<PositiveMoney>) {
+    match &original.destination_amount {
+        Some(dest_amount) => (dest_amount.clone(), Some(original.amount.clone())),
+        None => (original.amount.clone(), None),
+    }
+}
+
+fn build_corrected_transaction(
+    corrected_id: TransactionId,
+    params: AmendTransactionParams<'_>,
+    validated: ValidatedCorrected,
+    occurred_at: DateTime<Utc>,
+    created_at: DateTime<Utc>,
+) -> (Transaction, DomainEvent) {
+    let spec = RecordedSpec {
+        family_id: params.original.family_id,
+        recorded_by: params.caller_member_id,
+        kind: params.corrected_kind,
+        amount: params.amount,
+        destination_amount: params.destination_amount,
+        source_account_id: validated.source_account_id,
+        destination_account_id: validated.destination_account_id,
+        category_id: validated.category_id,
+        amendment_of_id: Some(params.original.id),
+        tags: params.tags,
+        description: params.description,
+        occurred_at,
+        created_at,
+        idempotency_key: params.idempotency_key,
+    };
+    build_transaction_with_id(corrected_id, spec)
+}
+
+fn build_reversed_event(
+    reversal: &Transaction,
+    corrected_transaction_id: TransactionId,
+    amendment_of_id: TransactionId,
+) -> DomainEvent {
+    DomainEvent::TransactionReversed {
+        family_id: reversal.family_id,
+        reversal_transaction_id: reversal.id,
+        corrected_transaction_id,
+        amendment_of_id,
+        source_account_id: reversal.source_account_id,
+        destination_account_id: reversal.destination_account_id,
+        amount: reversal.amount.clone(),
+        destination_amount: reversal.destination_amount.clone(),
+        reversed_by: reversal.recorded_by,
+        occurred_at: reversal.occurred_at,
+    }
+}
+
 fn build_recorded_transaction(spec: RecordedSpec) -> (Transaction, Vec<DomainEvent>) {
-    let id = TransactionId::now_v7();
+    let (transaction, event) = build_transaction_with_id(TransactionId::now_v7(), spec);
+    (transaction, vec![event])
+}
+
+fn build_transaction_with_id(id: TransactionId, spec: RecordedSpec) -> (Transaction, DomainEvent) {
     let occurred_at = normalize_timestamp(spec.occurred_at);
     let event = build_recorded_event(id, &spec, occurred_at);
     let transaction = Transaction {
@@ -649,7 +1065,7 @@ fn build_recorded_transaction(spec: RecordedSpec) -> (Transaction, Vec<DomainEve
         source_account_id: spec.source_account_id,
         destination_account_id: spec.destination_account_id,
         category_id: spec.category_id,
-        amendment_of_id: None,
+        amendment_of_id: spec.amendment_of_id,
         tags: spec.tags,
         description: spec.description,
         occurred_at,
@@ -657,7 +1073,7 @@ fn build_recorded_transaction(spec: RecordedSpec) -> (Transaction, Vec<DomainEve
         idempotency_key: spec.idempotency_key,
         deleted_at: None,
     };
-    (transaction, vec![event])
+    (transaction, event)
 }
 
 fn build_recorded_event(
@@ -675,7 +1091,7 @@ fn build_recorded_event(
         source_account_id: spec.source_account_id,
         destination_account_id: spec.destination_account_id,
         category_id: spec.category_id,
-        amendment_of_id: None,
+        amendment_of_id: spec.amendment_of_id,
         occurred_at,
     }
 }
@@ -777,6 +1193,7 @@ mod tests {
             source_account_id: None,
             destination_account_id: Some(AccountId::new_v4()),
             category_id: Some(CategoryId::new_v4()),
+            amendment_of_id: None,
             tags: Vec::new(),
             description: None,
             occurred_at: occurred_raw,
@@ -866,5 +1283,83 @@ mod tests {
 
         let negative_rate = BTreeMap::from([(currency("EUR"), dec!(-19.20))]);
         assert_eq!(cross.fx_spread(&mdl, &negative_rate), None);
+    }
+
+    #[test]
+    fn mint_ordered_transaction_ids_is_strictly_ascending_uuid_v7() {
+        for _ in 0..64 {
+            let (reversal_id, corrected_id) = mint_ordered_transaction_ids();
+            assert_eq!(reversal_id.as_uuid().get_version_num(), 7);
+            assert_eq!(corrected_id.as_uuid().get_version_num(), 7);
+            assert!(reversal_id < corrected_id);
+        }
+    }
+
+    #[test]
+    fn verify_amendment_replay_checks_target_deleted_kind_and_payload() {
+        let original_id = TransactionId::now_v7();
+        let other_original_id = TransactionId::now_v7();
+        let account_id = AccountId::new_v4();
+        let category_id = CategoryId::new_v4();
+        let key = Uuid::new_v4();
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap();
+        let amount = positive(dec!(65.00), "USD");
+
+        let payload = TransactionIdempotencyPayload {
+            kind: TransactionKind::Expense,
+            amount: amount.clone(),
+            destination_amount: None,
+            source_account_id: Some(account_id),
+            destination_account_id: None,
+            category_id: Some(category_id),
+            tags: Vec::new(),
+            description: None,
+            occurred_at: now + chrono::Duration::nanoseconds(789),
+        };
+
+        let corrected = Transaction::reconstitute(TransactionParams {
+            id: TransactionId::now_v7(),
+            family_id: FamilyId::new_v4(),
+            recorded_by: MemberId::new_v4(),
+            kind: TransactionKind::Expense,
+            amount,
+            destination_amount: None,
+            source_account_id: Some(account_id),
+            destination_account_id: None,
+            category_id: Some(category_id),
+            amendment_of_id: Some(original_id),
+            tags: Vec::new(),
+            description: None,
+            occurred_at: now,
+            created_at: now,
+            idempotency_key: key,
+            deleted_at: None,
+        });
+
+        assert!(corrected.verify_amendment_replay(original_id, &payload).is_ok());
+        assert_eq!(
+            corrected.verify_amendment_replay(other_original_id, &payload),
+            Err(DomainError::IdempotencyConflict {
+                idempotency_key: key
+            })
+        );
+
+        let mut modified = payload.clone();
+        modified.amount = positive(dec!(70.00), "USD");
+        assert_eq!(
+            corrected.verify_amendment_replay(original_id, &modified),
+            Err(DomainError::IdempotencyConflict {
+                idempotency_key: key
+            })
+        );
+
+        let mut deleted = corrected.clone();
+        deleted.deleted_at = Some(now);
+        assert_eq!(
+            deleted.verify_amendment_replay(original_id, &payload),
+            Err(DomainError::IdempotencyConflict {
+                idempotency_key: key
+            })
+        );
     }
 }

@@ -32,7 +32,8 @@ where
 {
     let router = add_category_collection_routes(Router::new(), &state);
     let router = add_category_item_routes(router, &state);
-    add_transaction_routes(router, &state)
+    let router = add_transaction_collection_routes(router, &state);
+    add_transaction_item_routes(router, &state)
         .layer(middleware::from_fn(lambda_identity_middleware))
         .layer(nosniff_layer())
         .layer(no_store_cache_layer())
@@ -100,7 +101,7 @@ where
         )
 }
 
-fn add_transaction_routes<C, T, M, E, P>(
+fn add_transaction_collection_routes<C, T, M, E, P>(
     router: Router<AppState<C, T, M, E, P>>,
     state: &AppState<C, T, M, E, P>,
 ) -> Router<AppState<C, T, M, E, P>>
@@ -126,6 +127,40 @@ where
                 state,
                 DomainAction::RecordTransactions,
                 post(handlers::post_transactions::<C, T, M, E, P>),
+            ),
+        )
+}
+
+fn add_transaction_item_routes<C, T, M, E, P>(
+    router: Router<AppState<C, T, M, E, P>>,
+    state: &AppState<C, T, M, E, P>,
+) -> Router<AppState<C, T, M, E, P>>
+where
+    C: Send + Sync + 'static,
+    T: TransactionRepository + Send + Sync + 'static,
+    M: MembershipReader + FamilyCurrencyReader + Send + Sync + 'static,
+    E: ExchangeRateReader + Send + Sync + 'static,
+    P: EventPublisher + Send + Sync + 'static,
+{
+    router
+        .route(
+            "/transactions/{id}",
+            put(handlers::put_transaction_not_allowed),
+        )
+        .route(
+            "/transactions/{id}",
+            with_family_auth(
+                state,
+                DomainAction::RecordTransactions,
+                delete(handlers::delete_transaction::<C, T, M, E, P>),
+            ),
+        )
+        .route(
+            "/transactions/{id}/amend",
+            with_family_auth(
+                state,
+                DomainAction::RecordTransactions,
+                post(handlers::post_amend_transaction::<C, T, M, E, P>),
             ),
         )
 }

@@ -17,11 +17,14 @@ use domain::{
     errors::DomainError,
     events::DomainEvent,
     ports::EventPublisher,
-    value_objects::CategoryId,
+    value_objects::{CategoryId, TransactionId},
 };
 
 pub use categories::{delete_category, get_categories, post_categories, put_category};
-pub use transactions::{get_transactions, post_transactions};
+pub use transactions::{
+    delete_transaction, get_transactions, post_amend_transaction, post_transactions,
+    put_transaction_not_allowed,
+};
 
 const MAX_DECIMAL_SCALE: u32 = 4;
 const MAX_NUMERIC_19_4_UNITS: u128 = 9_999_999_999_999_999_999;
@@ -40,6 +43,19 @@ fn parse_path_category_id(raw_id: &str) -> Result<CategoryId, Box<Response>> {
                 StatusCode::BAD_REQUEST,
                 "INVALID_CATEGORY_ID",
                 "Invalid category ID path parameter; expected UUID",
+            )
+            .into_response(),
+        )
+    })
+}
+
+fn parse_path_transaction_id(raw_id: &str) -> Result<TransactionId, Box<Response>> {
+    raw_id.parse::<TransactionId>().map_err(|_| {
+        Box::new(
+            ApiError::problem(
+                StatusCode::BAD_REQUEST,
+                "INVALID_TRANSACTION_ID",
+                "Invalid transaction ID path parameter; expected UUID",
             )
             .into_response(),
         )

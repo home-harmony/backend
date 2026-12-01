@@ -6,6 +6,8 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
+pub use crate::entities::AmendedPair;
+
 use crate::entities::{
     Category, Family, PaymentAccount, Transaction, TransactionIdempotencyPayload,
 };
@@ -292,6 +294,15 @@ pub enum RecordOutcome {
     Replayed(Transaction),
 }
 
+/// Outcome of an idempotent [`TransactionRepository::amend`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AmendOutcome {
+    /// A brand-new `Reversal` + `Corrected` pair was persisted (`201 Created`).
+    Created(AmendedPair),
+    /// An existing amendment pair matched `(family_id, idempotency_key)` and normalized payload (`200 OK`).
+    Replayed(AmendedPair),
+}
+
 /// Filter and keyset pagination parameters for [`TransactionRepository::list_keyset`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TransactionListFilter {
@@ -343,4 +354,48 @@ pub trait TransactionRepository: Send + Sync {
         F: Fn(&RecordTransactionContext) -> Result<(Transaction, Vec<DomainEvent>), DomainError>
             + Send
             + Sync;
+
+    /// Atomically verifies idempotency, locks the target transaction (`FOR UPDATE`) and
+    /// referenced accounts/category (`FOR KEY SHARE`), invokes `build`, and inserts both the
+    /// `Reversal` and `Corrected` rows inside an OCC-retried transaction.
+    ///
+    /// Returns [`DomainError::TransactionNotFound`] when `target_id` does not exist in `family_id`.
+    /// `build` may execute more than once on OCC retry, so it must be pure with respect to
+    /// external state. Returning `Err` rolls back without retry.
+    #[allow(clippy::too_many_arguments)]
+    fn amend<F>(
+        &self,
+        family_id: FamilyId,
+        target_id: TransactionId,
+        idempotency_key: Uuid,
+        expected: &TransactionIdempotencyPayload,
+        source_account_id: Option<AccountId>,
+        destination_account_id: Option<AccountId>,
+        category_id: Option<CategoryId>,
+        build: F,
+    ) -> impl Future<Output = Result<(AmendOutcome, Vec<DomainEvent>), DomainError>> + Send
+    where
+        F: Fn(
+                &Transaction,
+                bool,
+                &RecordTransactionContext,
+            ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError>
+            + Send
+            + Sync;
+
+    /// Atomically locks the target transaction (`FOR UPDATE`), checks whether it has already been
+    /// amended, invokes `op(&mut tx, is_already_amended)`, and persists `deleted_at` inside an
+    /// OCC-retried transaction.
+    ///
+    /// Returns [`DomainError::TransactionNotFound`] when `target_id` does not exist in `family_id`.
+    /// `op` may execute more than once on OCC retry, so it must be pure with respect to external
+    /// state. Returning `Err` rolls back without retry.
+    fn soft_delete<F>(
+        &self,
+        family_id: FamilyId,
+        target_id: TransactionId,
+        op: F,
+    ) -> impl Future<Output = Result<Vec<DomainEvent>, DomainError>> + Send
+    where
+        F: Fn(&mut Transaction, bool) -> Result<Vec<DomainEvent>, DomainError> + Send + Sync;
 }

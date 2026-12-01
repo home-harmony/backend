@@ -1,9 +1,10 @@
-//! Ledger Transactions HTTP handlers (`GET /transactions`, `POST /transactions`).
+//! Ledger Transactions HTTP handlers (`GET/POST /transactions`, `PUT/DELETE /transactions/{id}`,
+//! `POST /transactions/{id}/amend`).
 
 use std::str::FromStr;
 
 use axum::{
-    extract::{Query, State, rejection::QueryRejection},
+    extract::{Path, Query, State, rejection::QueryRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -13,18 +14,18 @@ use uuid::Uuid;
 use api::{
     auth::AuthClaims,
     errors::{ApiError, ApiJson, domain_error_response},
-    response::{created, ok},
+    response::{created, no_content, ok},
 };
 use domain::{
     entities::{
-        Category, RecordExpenseParams, RecordIncomeParams, RecordTransferParams, Transaction,
-        TransactionIdempotencyPayload,
+        AmendTransactionParams, AmendedPair, Category, RecordExpenseParams, RecordIncomeParams,
+        RecordTransferParams, Transaction, TransactionIdempotencyPayload,
     },
     errors::DomainError,
     events::DomainEvent,
     ports::{
-        AccountAccess, EventPublisher, ExchangeRateReader, FamilyCurrencyReader, RecordOutcome,
-        RecordTransactionContext, TransactionListFilter, TransactionRepository,
+        AccountAccess, AmendOutcome, EventPublisher, ExchangeRateReader, FamilyCurrencyReader,
+        RecordOutcome, RecordTransactionContext, TransactionListFilter, TransactionRepository,
     },
     value_objects::{
         AccountId, CategoryId, CurrencyCode, FamilyId, Permission, PositiveMoney, Tag,
@@ -35,11 +36,14 @@ use infrastructure::db::pagination::{Page, PageCursor, PageLimit};
 
 use super::{
     fx::{enrich_transaction, enrich_transactions},
-    parse_numeric_19_4, publish_best_effort,
+    parse_numeric_19_4, parse_path_transaction_id, publish_best_effort,
 };
 use crate::{
     app_state::AppState,
-    dto::{CreateTransactionRequest, ListTransactionsQuery, MoneyInput, TransactionResponse},
+    dto::{
+        AmendTransactionRequest, AmendTransactionResponse, CreateTransactionRequest,
+        ListTransactionsQuery, MoneyInput, TransactionResponse,
+    },
 };
 
 struct ParsedListQuery {
@@ -68,6 +72,11 @@ struct ParsedTransactionInput {
 enum RecordHttpResult {
     Created(TransactionResponse),
     Replayed(TransactionResponse),
+}
+
+enum AmendHttpResult {
+    Created(AmendTransactionResponse),
+    Replayed(AmendTransactionResponse),
 }
 
 impl ParsedTransactionInput {
@@ -125,6 +134,64 @@ where
     match record_transaction_workflow(&state, &claims, req).await {
         Ok(RecordHttpResult::Created(resp)) => created(resp).into_response(),
         Ok(RecordHttpResult::Replayed(resp)) => ok(resp).into_response(),
+        Err(err) => domain_error_response(err),
+    }
+}
+
+/// `PUT /transactions/{id}` — always rejected with `405 Method Not Allowed` (`ADR-0012`).
+pub async fn put_transaction_not_allowed() -> Response {
+    ApiError::problem(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "METHOD_NOT_ALLOWED",
+        "Transactions are immutable; use POST /transactions/{id}/amend instead",
+    )
+    .into_response()
+}
+
+/// `POST /transactions/{id}/amend` — atomically reverses `original` and records a corrected entry.
+pub async fn post_amend_transaction<C, T, M, E, P>(
+    State(state): State<AppState<C, T, M, E, P>>,
+    claims: AuthClaims,
+    Path(raw_id): Path<String>,
+    ApiJson(req): ApiJson<AmendTransactionRequest>,
+) -> Response
+where
+    C: Send + Sync + 'static,
+    T: TransactionRepository + Send + Sync + 'static,
+    M: FamilyCurrencyReader + Send + Sync + 'static,
+    E: ExchangeRateReader + Send + Sync + 'static,
+    P: EventPublisher + Send + Sync + 'static,
+{
+    let target_id = match parse_path_transaction_id(&raw_id) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    match amend_transaction_workflow(&state, &claims, target_id, req).await {
+        Ok(AmendHttpResult::Created(resp)) => created(resp).into_response(),
+        Ok(AmendHttpResult::Replayed(resp)) => ok(resp).into_response(),
+        Err(err) => domain_error_response(err),
+    }
+}
+
+/// `DELETE /transactions/{id}` — soft-deletes an active, un-amended non-reversal transaction.
+pub async fn delete_transaction<C, T, M, E, P>(
+    State(state): State<AppState<C, T, M, E, P>>,
+    claims: AuthClaims,
+    Path(raw_id): Path<String>,
+) -> Response
+where
+    C: Send + Sync + 'static,
+    T: TransactionRepository + Send + Sync + 'static,
+    M: Send + Sync + 'static,
+    E: Send + Sync + 'static,
+    P: EventPublisher + Send + Sync + 'static,
+{
+    let target_id = match parse_path_transaction_id(&raw_id) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    match delete_transaction_workflow(&state, &claims, target_id).await {
+        Ok(()) => no_content().into_response(),
         Err(err) => domain_error_response(err),
     }
 }
@@ -214,6 +281,116 @@ where
             Ok(RecordHttpResult::Replayed(resp))
         }
     }
+}
+
+async fn amend_transaction_workflow<C, T, M, E, P>(
+    state: &AppState<C, T, M, E, P>,
+    claims: &AuthClaims,
+    target_id: TransactionId,
+    req: AmendTransactionRequest,
+) -> Result<AmendHttpResult, DomainError>
+where
+    T: TransactionRepository,
+    M: FamilyCurrencyReader,
+    E: ExchangeRateReader,
+    P: EventPublisher,
+{
+    let input = parse_transaction_input(req)?;
+    let expected = input.to_idempotency_payload();
+    let (outcome, events) = state
+        .tx_repo
+        .amend(
+            claims.family_id,
+            target_id,
+            input.idempotency_key,
+            &expected,
+            input.source_account_id,
+            input.destination_account_id,
+            input.category_id,
+            |original, is_already_amended, ctx| {
+                build_amendment(claims, original, is_already_amended, &input, ctx)
+            },
+        )
+        .await?;
+    finalize_amend_outcome(state, claims.family_id, outcome, &events).await
+}
+
+async fn finalize_amend_outcome<C, T, M, E, P>(
+    state: &AppState<C, T, M, E, P>,
+    family_id: FamilyId,
+    outcome: AmendOutcome,
+    events: &[DomainEvent],
+) -> Result<AmendHttpResult, DomainError>
+where
+    M: FamilyCurrencyReader,
+    E: ExchangeRateReader,
+    P: EventPublisher,
+{
+    match outcome {
+        AmendOutcome::Created(pair) => {
+            publish_best_effort(&*state.publisher, events).await;
+            let resp = enrich_amended_pair(state, family_id, pair).await?;
+            Ok(AmendHttpResult::Created(resp))
+        }
+        AmendOutcome::Replayed(pair) => {
+            let resp = enrich_amended_pair(state, family_id, pair).await?;
+            Ok(AmendHttpResult::Replayed(resp))
+        }
+    }
+}
+
+async fn enrich_amended_pair<C, T, M, E, P>(
+    state: &AppState<C, T, M, E, P>,
+    family_id: FamilyId,
+    pair: AmendedPair,
+) -> Result<AmendTransactionResponse, DomainError>
+where
+    M: FamilyCurrencyReader,
+    E: ExchangeRateReader,
+{
+    let batch = [pair.reversal, pair.corrected];
+    let mut enriched = enrich_transactions(
+        &*state.membership_reader,
+        &*state.rate_reader,
+        family_id,
+        &batch,
+    )
+    .await?
+    .into_iter();
+    let reversal = enriched
+        .next()
+        .unwrap_or_else(|| TransactionResponse::from(&batch[0]));
+    let corrected = enriched
+        .next()
+        .unwrap_or_else(|| TransactionResponse::from(&batch[1]));
+    Ok(AmendTransactionResponse {
+        reversal,
+        corrected,
+    })
+}
+
+async fn delete_transaction_workflow<C, T, M, E, P>(
+    state: &AppState<C, T, M, E, P>,
+    claims: &AuthClaims,
+    target_id: TransactionId,
+) -> Result<(), DomainError>
+where
+    T: TransactionRepository,
+    P: EventPublisher,
+{
+    let events = state
+        .tx_repo
+        .soft_delete(claims.family_id, target_id, |tx, is_already_amended| {
+            tx.soft_delete(
+                claims.member_id,
+                claims.role,
+                &claims.permissions,
+                is_already_amended,
+            )
+        })
+        .await?;
+    publish_best_effort(&*state.publisher, &events).await;
+    Ok(())
 }
 
 fn parse_list_transactions_query(
@@ -377,7 +554,7 @@ fn validate_creatable_kind(kind: TransactionKind) -> Result<(), DomainError> {
         TransactionKind::Reversal | TransactionKind::LoanPayment
     ) {
         return Err(DomainError::InvariantViolation {
-            message: format!("Transaction kind '{kind}' cannot be created via POST /transactions"),
+            message: format!("Transaction kind '{kind}' cannot be recorded via this endpoint"),
         });
     }
     Ok(())
@@ -536,6 +713,37 @@ fn build_two_account(
     }
 }
 
+fn build_amendment(
+    claims: &AuthClaims,
+    original: &Transaction,
+    is_already_amended: bool,
+    input: &ParsedTransactionInput,
+    ctx: &RecordTransactionContext,
+) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError> {
+    let source_account =
+        resolve_optional_account(input.source_account_id, ctx.source_account.as_ref())?;
+    let destination_account =
+        resolve_optional_account(input.destination_account_id, ctx.destination_account.as_ref())?;
+    let category = resolve_loaded_category(input.category_id, ctx.category.as_ref())?;
+    Transaction::amend(AmendTransactionParams {
+        original,
+        is_already_amended,
+        caller_member_id: claims.member_id,
+        caller_role: claims.role,
+        caller_permissions: &claims.permissions,
+        corrected_kind: input.kind,
+        source_account,
+        destination_account,
+        category,
+        amount: input.amount.clone(),
+        destination_amount: input.destination_amount.clone(),
+        tags: input.tags.clone(),
+        description: input.description.clone(),
+        occurred_at: input.occurred_at,
+        idempotency_key: input.idempotency_key,
+    })
+}
+
 fn require_loaded_account(
     expected_id: Option<AccountId>,
     loaded: Option<&AccountAccess>,
@@ -544,6 +752,18 @@ fn require_loaded_account(
         message: "Missing required account identifier".to_owned(),
     })?;
     loaded.ok_or(DomainError::AccountNotFound { account_id })
+}
+
+fn resolve_optional_account(
+    expected_id: Option<AccountId>,
+    loaded: Option<&AccountAccess>,
+) -> Result<Option<&AccountAccess>, DomainError> {
+    let Some(account_id) = expected_id else {
+        return Ok(None);
+    };
+    loaded
+        .map(Some)
+        .ok_or(DomainError::AccountNotFound { account_id })
 }
 
 fn resolve_loaded_category(

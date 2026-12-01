@@ -17,6 +17,7 @@ pub use payment_account::{
     PaymentAccount, PaymentAccountParams, RegisterAccountParams, UpdateAccountParams,
 };
 pub use transaction::{
-    RecordCashWithdrawalParams, RecordExpenseParams, RecordIncomeParams, RecordTransferParams,
-    Transaction, TransactionIdempotencyPayload, TransactionParams, derive_reversal_idempotency_key,
+    AmendTransactionParams, AmendedPair, RecordCashWithdrawalParams, RecordExpenseParams,
+    RecordIncomeParams, RecordTransferParams, Transaction, TransactionIdempotencyPayload,
+    TransactionParams, derive_reversal_idempotency_key,
 };

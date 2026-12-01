@@ -16,15 +16,17 @@ use uuid::Uuid;
 
 use domain::{
     entities::{
-        Category, CategoryParams, CreateCategoryParams, Family, PaymentAccount,
-        RecordCashWithdrawalParams, RecordExpenseParams, RecordIncomeParams, RecordTransferParams,
-        RegisterAccountParams, Transaction, TransactionIdempotencyPayload, UpdateCategoryParams,
+        AmendTransactionParams, AmendedPair, Category, CategoryParams, CreateCategoryParams,
+        Family, PaymentAccount, RecordCashWithdrawalParams, RecordExpenseParams,
+        RecordIncomeParams, RecordTransferParams, RegisterAccountParams, Transaction,
+        TransactionIdempotencyPayload, UpdateCategoryParams,
     },
     errors::DomainError,
+    events::DomainEvent,
     ports::{
-        AccountAccessReader, CategoryRepository, ExchangeRateReader, FamilyCurrencyReader,
-        FamilyRepository, PaymentAccountRepository, RecordOutcome, TransactionListFilter,
-        TransactionRepository,
+        AccountAccessReader, AmendOutcome, CategoryRepository, ExchangeRateReader,
+        FamilyCurrencyReader, FamilyRepository, PaymentAccountRepository, RecordOutcome,
+        TransactionListFilter, TransactionRepository,
     },
     value_objects::{
         AccountId, AccountKind, AccountName, CategoryIcon, CategoryId, CategoryKind, CategoryName,
@@ -434,6 +436,127 @@ async fn exchange_rate_reader_and_family_currency_reader_return_latest_and_activ
         .execute(&repos.pool)
         .await?;
     assert_eq!(repos.families.find_home_currency(fam.family_id).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn amend_single_and_cross_currency_preserves_original_and_orders_audit_trail() -> Result<()> {
+    let (_container, repos) = start_repos().await?;
+    let fam = seed_family(&repos.families, "Amend Home").await?;
+    let t0 = Utc::now().trunc_subsecs(6);
+    let t1 = t0 + Duration::minutes(5);
+    let usd_acct = register_account(&repos.accounts, &fam, "USD Checking", AccountKind::DebitCard, "USD", t0).await?;
+    let eur_acct = register_account(&repos.accounts, &fam, "EUR Savings", AccountKind::BankAccount, "EUR", t0).await?;
+    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+
+    let orig_exp = record_expense(&repos.transactions, &fam, usd_acct.id(), groceries, Decimal::new(4000, 2), t0, Uuid::new_v4()).await?;
+    let exp_pair = amend_expense(&repos.transactions, &fam, orig_exp.id(), usd_acct.id(), groceries, Decimal::new(5500, 2), t1, Uuid::new_v4()).await?;
+    assert_single_currency_amendment(&repos.transactions, fam.family_id, &orig_exp, &exp_pair).await?;
+
+    let t2 = t1 + Duration::minutes(5);
+    let t3 = t2 + Duration::minutes(5);
+    let orig_fx = record_fx_transfer(&repos.transactions, &fam, usd_acct.id(), eur_acct.id(), Decimal::new(10000, 2), Decimal::new(9200, 2), t2, Uuid::new_v4()).await?;
+    let fx_pair = amend_fx_transfer(&repos.transactions, &fam, orig_fx.id(), usd_acct.id(), eur_acct.id(), Decimal::new(12000, 2), Decimal::new(11040, 2), t3, Uuid::new_v4()).await?;
+    assert_cross_currency_amendment(&repos.transactions, fam.family_id, usd_acct.id(), eur_acct.id(), &orig_fx, &fx_pair).await
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn amend_idempotency_replays_with_zero_events_and_rejects_mismatch() -> Result<()> {
+    let (_container, repos) = start_repos().await?;
+    let fam = seed_family(&repos.families, "Amend Idem Home").await?;
+    let t0 = Utc::now().trunc_subsecs(6);
+    let t1 = t0 + Duration::minutes(1);
+    let acct = register_account(&repos.accounts, &fam, "Checking", AccountKind::DebitCard, "USD", t0).await?;
+    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+
+    let orig_a = record_expense(&repos.transactions, &fam, acct.id(), groceries, Decimal::new(2500, 2), t0, Uuid::new_v4()).await?;
+    let orig_b = record_expense(&repos.transactions, &fam, acct.id(), groceries, Decimal::new(3000, 2), t0, Uuid::new_v4()).await?;
+    let key_a = Uuid::new_v4();
+
+    let (first_outcome, first_events) = amend_expense_raw(&repos.transactions, &fam, orig_a.id(), acct.id(), groceries, Decimal::new(2800, 2), t1, key_a).await?;
+    let AmendOutcome::Created(created_pair) = first_outcome else {
+        anyhow::bail!("first amend must return Created");
+    };
+    assert_eq!(first_events.len(), 2);
+
+    let (replay_outcome, replay_events) = amend_expense_raw(&repos.transactions, &fam, orig_a.id(), acct.id(), groceries, Decimal::new(2800, 2), t1 + Duration::nanoseconds(456), key_a).await?;
+    assert_eq!(replay_outcome, AmendOutcome::Replayed(created_pair));
+    assert!(replay_events.is_empty());
+
+    let modified_err = amend_expense_raw(&repos.transactions, &fam, orig_a.id(), acct.id(), groceries, Decimal::new(9999, 2), t1, key_a)
+        .await
+        .expect_err("modified amend payload must fail with IdempotencyConflict");
+    assert_eq!(modified_err, DomainError::IdempotencyConflict { idempotency_key: key_a });
+
+    let other_target_err = amend_expense_raw(&repos.transactions, &fam, orig_b.id(), acct.id(), groceries, Decimal::new(2800, 2), t1, key_a)
+        .await
+        .expect_err("reusing amend key on a different transaction must fail");
+    assert_eq!(other_target_err, DomainError::IdempotencyConflict { idempotency_key: key_a });
+
+    let race_key = Uuid::new_v4();
+    let (r1, r2) = tokio::join!(
+        amend_expense_raw(&repos.transactions, &fam, orig_b.id(), acct.id(), groceries, Decimal::new(3500, 2), t1, race_key),
+        amend_expense_raw(&repos.transactions, &fam, orig_b.id(), acct.id(), groceries, Decimal::new(3500, 2), t1, race_key),
+    );
+    assert_one_amend_created_and_one_replayed(r1?, r2?)
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn concurrent_double_amendment_with_distinct_keys_allows_exactly_one() -> Result<()> {
+    let (_container, repos) = start_repos().await?;
+    let fam = seed_family(&repos.families, "Double Amend Race").await?;
+    let t0 = Utc::now().trunc_subsecs(6);
+    let t1 = t0 + Duration::minutes(1);
+    let acct = register_account(&repos.accounts, &fam, "Checking", AccountKind::DebitCard, "USD", t0).await?;
+    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+
+    let orig = record_expense(&repos.transactions, &fam, acct.id(), groceries, Decimal::new(5000, 2), t0, Uuid::new_v4()).await?;
+    let (r1, r2) = tokio::join!(
+        amend_expense_raw(&repos.transactions, &fam, orig.id(), acct.id(), groceries, Decimal::new(6000, 2), t1, Uuid::new_v4()),
+        amend_expense_raw(&repos.transactions, &fam, orig.id(), acct.id(), groceries, Decimal::new(7000, 2), t1, Uuid::new_v4()),
+    );
+    let winner = assert_one_amend_created_and_one_already_amended(r1, r2, orig.id())?;
+
+    let audit_rows = repos
+        .transactions
+        .list_keyset(fam.family_id, &TransactionListFilter { fetch_limit: 20, include_audit: true, ..Default::default() })
+        .await?;
+    assert_eq!(ids(&audit_rows), vec![winner.corrected.id(), winner.reversal.id(), orig.id()]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn soft_delete_hides_transaction_and_rejects_double_delete_amended_and_reversal() -> Result<()> {
+    let (_container, repos) = start_repos().await?;
+    let fam = seed_family(&repos.families, "Soft Delete Home").await?;
+    let other_fam = seed_family(&repos.families, "Other Delete Tenant").await?;
+    let t0 = Utc::now().trunc_subsecs(6);
+    let t1 = t0 + Duration::minutes(2);
+    let acct = register_account(&repos.accounts, &fam, "Checking", AccountKind::DebitCard, "USD", t0).await?;
+    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+
+    let tx_del = record_expense(&repos.transactions, &fam, acct.id(), groceries, Decimal::new(1500, 2), t0, Uuid::new_v4()).await?;
+    let tx_amended = record_expense(&repos.transactions, &fam, acct.id(), groceries, Decimal::new(2000, 2), t0, Uuid::new_v4()).await?;
+    let pair = amend_expense(&repos.transactions, &fam, tx_amended.id(), acct.id(), groceries, Decimal::new(2200, 2), t1, Uuid::new_v4()).await?;
+
+    let events = soft_delete_tx(&repos.transactions, &fam, tx_del.id(), t1).await?;
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events[0], DomainEvent::TransactionDeleted { transaction_id, .. } if transaction_id == tx_del.id()));
+
+    let reloaded = repos.transactions.find_by_id(fam.family_id, tx_del.id()).await?.context("soft-deleted row should still load by id")?;
+    assert!(reloaded.is_deleted());
+    let visible = repos.transactions.list_keyset(fam.family_id, &TransactionListFilter { fetch_limit: 20, include_audit: true, ..Default::default() }).await?;
+    assert!(visible.iter().all(|tx| tx.id() != tx_del.id()));
+
+    assert_eq!(soft_delete_tx(&repos.transactions, &fam, tx_del.id(), t1).await, Err(DomainError::TransactionDeleted { transaction_id: tx_del.id() }));
+    assert_eq!(amend_expense_raw(&repos.transactions, &fam, tx_del.id(), acct.id(), groceries, Decimal::new(1800, 2), t1, Uuid::new_v4()).await, Err(DomainError::TransactionDeleted { transaction_id: tx_del.id() }));
+    assert_eq!(soft_delete_tx(&repos.transactions, &fam, tx_amended.id(), t1).await, Err(DomainError::TransactionAlreadyAmended { transaction_id: tx_amended.id() }));
+    assert_eq!(soft_delete_tx(&repos.transactions, &fam, pair.reversal.id(), t1).await, Err(DomainError::CannotAmendReversal));
+    assert_eq!(soft_delete_tx(&repos.transactions, &other_fam, tx_del.id(), t1).await, Err(DomainError::TransactionNotFound { transaction_id: tx_del.id() }));
     Ok(())
 }
 
@@ -1131,5 +1254,310 @@ async fn record_expense_as(
     match outcome {
         RecordOutcome::Created(tx) => Ok(tx),
         RecordOutcome::Replayed(_) => anyhow::bail!("expected Created outcome"),
+    }
+}
+
+
+#[allow(clippy::too_many_arguments)]
+async fn record_fx_transfer(
+    repo: &DsqlTransactionRepository,
+    fam: &FamilyFixture,
+    source_id: AccountId,
+    dest_id: AccountId,
+    usd_val: Decimal,
+    eur_val: Decimal,
+    now: DateTime<Utc>,
+    idempotency_key: Uuid,
+) -> Result<Transaction> {
+    let amount = PositiveMoney::new(usd_val, CurrencyCode::try_new("USD")?)?;
+    let dest_amount = PositiveMoney::new(eur_val, CurrencyCode::try_new("EUR")?)?;
+    let expected = TransactionIdempotencyPayload {
+        kind: TransactionKind::Transfer,
+        amount: amount.clone(),
+        destination_amount: Some(dest_amount.clone()),
+        source_account_id: Some(source_id),
+        destination_account_id: Some(dest_id),
+        category_id: None,
+        tags: vec![],
+        description: Some(TransactionDescription::try_new("USD to EUR wire")?),
+        occurred_at: now,
+    };
+    let desc = expected.description.clone();
+    let (owner, family_id) = (fam.owner_member_id, fam.family_id);
+    let (outcome, events) = repo
+        .record(family_id, idempotency_key, &expected, Some(source_id), Some(dest_id), None, move |ctx| {
+            let src = ctx.source_account.as_ref().ok_or(DomainError::AccountNotFound { account_id: source_id })?;
+            let dst = ctx.destination_account.as_ref().ok_or(DomainError::AccountNotFound { account_id: dest_id })?;
+            Transaction::record_transfer_at(
+                RecordTransferParams {
+                    family_id,
+                    caller_member_id: owner,
+                    caller_role: Role::Owner,
+                    caller_permissions: &[],
+                    source_account: src,
+                    destination_account: dst,
+                    category: ctx.category.as_ref(),
+                    amount: amount.clone(),
+                    destination_amount: Some(dest_amount.clone()),
+                    tags: vec![],
+                    description: desc.clone(),
+                    occurred_at: now,
+                    idempotency_key,
+                },
+                now,
+            )
+        })
+        .await?;
+    assert_eq!(events.len(), 1);
+    match outcome {
+        RecordOutcome::Created(tx) => Ok(tx),
+        RecordOutcome::Replayed(_) => anyhow::bail!("expected Created outcome"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn amend_expense(
+    repo: &DsqlTransactionRepository,
+    fam: &FamilyFixture,
+    target_id: TransactionId,
+    source_id: AccountId,
+    cat_id: CategoryId,
+    amount_val: Decimal,
+    now: DateTime<Utc>,
+    idempotency_key: Uuid,
+) -> Result<AmendedPair> {
+    let (outcome, events) =
+        amend_expense_raw(repo, fam, target_id, source_id, cat_id, amount_val, now, idempotency_key)
+            .await?;
+    assert_eq!(events.len(), 2);
+    match outcome {
+        AmendOutcome::Created(pair) => Ok(pair),
+        AmendOutcome::Replayed(_) => anyhow::bail!("expected Created amend outcome"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn amend_expense_raw(
+    repo: &DsqlTransactionRepository,
+    fam: &FamilyFixture,
+    target_id: TransactionId,
+    source_id: AccountId,
+    cat_id: CategoryId,
+    amount_val: Decimal,
+    now: DateTime<Utc>,
+    idempotency_key: Uuid,
+) -> Result<(AmendOutcome, Vec<DomainEvent>), DomainError> {
+    let amount = PositiveMoney::new(amount_val, CurrencyCode::try_new("USD")?)?;
+    let tags = vec![Tag::try_new("amended")?];
+    let desc = Some(TransactionDescription::try_new("Corrected groceries")?);
+    let expected = TransactionIdempotencyPayload {
+        kind: TransactionKind::Expense,
+        amount: amount.clone(),
+        destination_amount: None,
+        source_account_id: Some(source_id),
+        destination_account_id: None,
+        category_id: Some(cat_id),
+        tags: tags.clone(),
+        description: desc.clone(),
+        occurred_at: now,
+    };
+    let (owner, family_id) = (fam.owner_member_id, fam.family_id);
+    let created_at = now.trunc_subsecs(6);
+    repo.amend(
+        family_id,
+        target_id,
+        idempotency_key,
+        &expected,
+        Some(source_id),
+        None,
+        Some(cat_id),
+        move |original, is_already_amended, ctx| {
+            Transaction::amend_at(
+                AmendTransactionParams {
+                    original,
+                    is_already_amended,
+                    caller_member_id: owner,
+                    caller_role: Role::Owner,
+                    caller_permissions: &[],
+                    corrected_kind: TransactionKind::Expense,
+                    source_account: ctx.source_account.as_ref(),
+                    destination_account: ctx.destination_account.as_ref(),
+                    category: ctx.category.as_ref(),
+                    amount: amount.clone(),
+                    destination_amount: None,
+                    tags: tags.clone(),
+                    description: desc.clone(),
+                    occurred_at: now,
+                    idempotency_key,
+                },
+                created_at,
+            )
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn amend_fx_transfer(
+    repo: &DsqlTransactionRepository,
+    fam: &FamilyFixture,
+    target_id: TransactionId,
+    source_id: AccountId,
+    dest_id: AccountId,
+    usd_val: Decimal,
+    eur_val: Decimal,
+    now: DateTime<Utc>,
+    idempotency_key: Uuid,
+) -> Result<AmendedPair> {
+    let amount = PositiveMoney::new(usd_val, CurrencyCode::try_new("USD")?)?;
+    let dest_amount = PositiveMoney::new(eur_val, CurrencyCode::try_new("EUR")?)?;
+    let expected = TransactionIdempotencyPayload {
+        kind: TransactionKind::Transfer,
+        amount: amount.clone(),
+        destination_amount: Some(dest_amount.clone()),
+        source_account_id: Some(source_id),
+        destination_account_id: Some(dest_id),
+        category_id: None,
+        tags: vec![],
+        description: Some(TransactionDescription::try_new("Corrected wire")?),
+        occurred_at: now,
+    };
+    let desc = expected.description.clone();
+    let (owner, family_id) = (fam.owner_member_id, fam.family_id);
+    let (outcome, events) = repo
+        .amend(
+            family_id,
+            target_id,
+            idempotency_key,
+            &expected,
+            Some(source_id),
+            Some(dest_id),
+            None,
+            move |original, is_already_amended, ctx| {
+                Transaction::amend_at(
+                    AmendTransactionParams {
+                        original,
+                        is_already_amended,
+                        caller_member_id: owner,
+                        caller_role: Role::Owner,
+                        caller_permissions: &[],
+                        corrected_kind: TransactionKind::Transfer,
+                        source_account: ctx.source_account.as_ref(),
+                        destination_account: ctx.destination_account.as_ref(),
+                        category: ctx.category.as_ref(),
+                        amount: amount.clone(),
+                        destination_amount: Some(dest_amount.clone()),
+                        tags: vec![],
+                        description: desc.clone(),
+                        occurred_at: now,
+                        idempotency_key,
+                    },
+                    now,
+                )
+            },
+        )
+        .await?;
+    assert_eq!(events.len(), 2);
+    match outcome {
+        AmendOutcome::Created(pair) => Ok(pair),
+        AmendOutcome::Replayed(_) => anyhow::bail!("expected Created amend outcome"),
+    }
+}
+
+async fn soft_delete_tx(
+    repo: &DsqlTransactionRepository,
+    fam: &FamilyFixture,
+    target_id: TransactionId,
+    now: DateTime<Utc>,
+) -> Result<Vec<DomainEvent>, DomainError> {
+    let owner = fam.owner_member_id;
+    repo.soft_delete(fam.family_id, target_id, move |tx, is_already_amended| {
+        tx.soft_delete_at(owner, Role::Owner, &[], is_already_amended, now)
+    })
+    .await
+}
+
+async fn assert_single_currency_amendment(
+    repo: &DsqlTransactionRepository,
+    family_id: FamilyId,
+    original: &Transaction,
+    pair: &AmendedPair,
+) -> Result<()> {
+    assert!(pair.reversal.id() < pair.corrected.id());
+    assert_eq!(pair.reversal.amendment_of_id(), Some(original.id()));
+    assert_eq!(pair.corrected.amendment_of_id(), Some(original.id()));
+    assert_eq!(pair.reversal.kind(), TransactionKind::Reversal);
+    assert_eq!(pair.reversal.occurred_at(), pair.corrected.occurred_at());
+
+    let reloaded_orig = repo.find_by_id(family_id, original.id()).await?.context("original row must remain")?;
+    assert_eq!(reloaded_orig.deleted_at(), None);
+    assert_eq!(repo.find_by_id(family_id, pair.reversal.id()).await?.as_ref(), Some(&pair.reversal));
+    assert_eq!(repo.find_by_id(family_id, pair.corrected.id()).await?.as_ref(), Some(&pair.corrected));
+
+    let default_rows = repo.list_keyset(family_id, &TransactionListFilter { fetch_limit: 20, ..Default::default() }).await?;
+    assert_eq!(ids(&default_rows), vec![pair.corrected.id()]);
+
+    let audit_rows = repo.list_keyset(family_id, &TransactionListFilter { fetch_limit: 20, include_audit: true, ..Default::default() }).await?;
+    assert_eq!(ids(&audit_rows), vec![pair.corrected.id(), pair.reversal.id(), original.id()]);
+    Ok(())
+}
+
+async fn assert_cross_currency_amendment(
+    repo: &DsqlTransactionRepository,
+    family_id: FamilyId,
+    usd_acct_id: AccountId,
+    eur_acct_id: AccountId,
+    original: &Transaction,
+    pair: &AmendedPair,
+) -> Result<()> {
+    assert!(pair.reversal.id() < pair.corrected.id());
+    assert_eq!(pair.reversal.source_account_id(), Some(eur_acct_id));
+    assert_eq!(pair.reversal.destination_account_id(), Some(usd_acct_id));
+    assert_eq!(pair.reversal.amount().amount(), Decimal::new(9200, 2));
+    assert_eq!(pair.reversal.amount().currency().as_str(), "EUR");
+    assert_eq!(pair.reversal.destination_amount().map(PositiveMoney::amount), Some(Decimal::new(10000, 2)));
+    assert_eq!(pair.reversal.destination_amount().map(|m| m.currency().as_str()), Some("USD"));
+
+    let reloaded_orig = repo.find_by_id(family_id, original.id()).await?.context("original FX row must remain")?;
+    assert_eq!(reloaded_orig.deleted_at(), None);
+    assert_eq!(repo.find_by_id(family_id, pair.reversal.id()).await?.as_ref(), Some(&pair.reversal));
+    assert_eq!(repo.find_by_id(family_id, pair.corrected.id()).await?.as_ref(), Some(&pair.corrected));
+
+    let audit_rows = repo.list_keyset(family_id, &TransactionListFilter { fetch_limit: 20, include_audit: true, ..Default::default() }).await?;
+    let fx_slice = &ids(&audit_rows)[..3];
+    assert_eq!(fx_slice, &[pair.corrected.id(), pair.reversal.id(), original.id()]);
+    Ok(())
+}
+
+fn assert_one_amend_created_and_one_replayed(
+    r1: (AmendOutcome, Vec<DomainEvent>),
+    r2: (AmendOutcome, Vec<DomainEvent>),
+) -> Result<()> {
+    match (r1, r2) {
+        ((AmendOutcome::Created(a), e1), (AmendOutcome::Replayed(b), e2))
+        | ((AmendOutcome::Replayed(b), e2), (AmendOutcome::Created(a), e1)) => {
+            assert_eq!(a, b);
+            assert_eq!(e1.len(), 2);
+            assert!(e2.is_empty());
+            Ok(())
+        }
+        (a, b) => anyhow::bail!("expected 1 Created + 1 Replayed amend, got ({a:?}, {b:?})"),
+    }
+}
+
+fn assert_one_amend_created_and_one_already_amended(
+    r1: Result<(AmendOutcome, Vec<DomainEvent>), DomainError>,
+    r2: Result<(AmendOutcome, Vec<DomainEvent>), DomainError>,
+    target_id: TransactionId,
+) -> Result<AmendedPair> {
+    match (r1, r2) {
+        (Ok((AmendOutcome::Created(pair), ev)), Err(DomainError::TransactionAlreadyAmended { transaction_id }))
+        | (Err(DomainError::TransactionAlreadyAmended { transaction_id }), Ok((AmendOutcome::Created(pair), ev)))
+            if transaction_id == target_id =>
+        {
+            assert_eq!(ev.len(), 2);
+            Ok(pair)
+        }
+        (a, b) => anyhow::bail!("expected 1 Created + 1 TransactionAlreadyAmended, got ({a:?}, {b:?})"),
     }
 }
