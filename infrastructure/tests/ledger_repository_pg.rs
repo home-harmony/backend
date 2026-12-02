@@ -820,6 +820,7 @@ async fn record_income(
 ) -> Result<Transaction> {
     let amount = PositiveMoney::new(amount_val, CurrencyCode::try_new("USD")?)?;
     let expected = TransactionIdempotencyPayload {
+        recorded_by: fam.owner_member_id,
         kind: domain::value_objects::TransactionKind::Income,
         amount: amount.clone(),
         destination_amount: None,
@@ -892,6 +893,7 @@ async fn record_expense_raw(
     let tags = vec![Tag::try_new("groceries")?, Tag::try_new("weekly")?];
     let desc = Some(TransactionDescription::try_new("Trader Joes")?);
     let expected = TransactionIdempotencyPayload {
+        recorded_by: fam.owner_member_id,
         kind: domain::value_objects::TransactionKind::Expense,
         amount: amount.clone(),
         destination_amount: None,
@@ -948,6 +950,7 @@ async fn record_transfer(
 ) -> Result<Transaction> {
     let amount = PositiveMoney::new(amount_val, CurrencyCode::try_new("USD")?)?;
     let expected = TransactionIdempotencyPayload {
+        recorded_by: fam.owner_member_id,
         kind: domain::value_objects::TransactionKind::Transfer,
         amount: amount.clone(),
         destination_amount: None,
@@ -1004,6 +1007,7 @@ async fn record_cash_withdrawal(
 ) -> Result<Transaction> {
     let amount = PositiveMoney::new(amount_val, CurrencyCode::try_new("USD")?)?;
     let expected = TransactionIdempotencyPayload {
+        recorded_by: fam.owner_member_id,
         kind: domain::value_objects::TransactionKind::CashWithdrawal,
         amount: amount.clone(),
         destination_amount: None,
@@ -1220,6 +1224,7 @@ async fn record_expense_as(
 ) -> Result<Transaction> {
     let amount = PositiveMoney::new(amount_val, CurrencyCode::try_new("USD")?)?;
     let expected = TransactionIdempotencyPayload {
+        recorded_by: caller_member_id,
         kind: TransactionKind::Expense,
         amount: amount.clone(),
         destination_amount: None,
@@ -1272,6 +1277,7 @@ async fn record_fx_transfer(
     let amount = PositiveMoney::new(usd_val, CurrencyCode::try_new("USD")?)?;
     let dest_amount = PositiveMoney::new(eur_val, CurrencyCode::try_new("EUR")?)?;
     let expected = TransactionIdempotencyPayload {
+        recorded_by: fam.owner_member_id,
         kind: TransactionKind::Transfer,
         amount: amount.clone(),
         destination_amount: Some(dest_amount.clone()),
@@ -1351,6 +1357,7 @@ async fn amend_expense_raw(
     let tags = vec![Tag::try_new("amended")?];
     let desc = Some(TransactionDescription::try_new("Corrected groceries")?);
     let expected = TransactionIdempotencyPayload {
+        recorded_by: fam.owner_member_id,
         kind: TransactionKind::Expense,
         amount: amount.clone(),
         destination_amount: None,
@@ -1371,10 +1378,11 @@ async fn amend_expense_raw(
         Some(source_id),
         None,
         Some(cat_id),
-        move |original, is_already_amended, ctx| {
+        move |original, is_already_amended, original_accounts, ctx| {
             Transaction::amend_at(
                 AmendTransactionParams {
                     original,
+                    original_accounts,
                     is_already_amended,
                     caller_member_id: owner,
                     caller_role: Role::Owner,
@@ -1412,6 +1420,7 @@ async fn amend_fx_transfer(
     let amount = PositiveMoney::new(usd_val, CurrencyCode::try_new("USD")?)?;
     let dest_amount = PositiveMoney::new(eur_val, CurrencyCode::try_new("EUR")?)?;
     let expected = TransactionIdempotencyPayload {
+        recorded_by: fam.owner_member_id,
         kind: TransactionKind::Transfer,
         amount: amount.clone(),
         destination_amount: Some(dest_amount.clone()),
@@ -1433,10 +1442,11 @@ async fn amend_fx_transfer(
             Some(source_id),
             Some(dest_id),
             None,
-            move |original, is_already_amended, ctx| {
+            move |original, is_already_amended, original_accounts, ctx| {
                 Transaction::amend_at(
                     AmendTransactionParams {
                         original,
+                        original_accounts,
                         is_already_amended,
                         caller_member_id: owner,
                         caller_role: Role::Owner,
@@ -1471,9 +1481,20 @@ async fn soft_delete_tx(
     now: DateTime<Utc>,
 ) -> Result<Vec<DomainEvent>, DomainError> {
     let owner = fam.owner_member_id;
-    repo.soft_delete(fam.family_id, target_id, move |tx, is_already_amended| {
-        tx.soft_delete_at(owner, Role::Owner, &[], is_already_amended, now)
-    })
+    repo.soft_delete(
+        fam.family_id,
+        target_id,
+        move |tx, is_already_amended, original_accounts| {
+            tx.soft_delete_at(
+                owner,
+                Role::Owner,
+                &[],
+                is_already_amended,
+                original_accounts,
+                now,
+            )
+        },
+    )
     .await
 }
 
@@ -1487,7 +1508,8 @@ async fn assert_single_currency_amendment(
     assert_eq!(pair.reversal.amendment_of_id(), Some(original.id()));
     assert_eq!(pair.corrected.amendment_of_id(), Some(original.id()));
     assert_eq!(pair.reversal.kind(), TransactionKind::Reversal);
-    assert_eq!(pair.reversal.occurred_at(), pair.corrected.occurred_at());
+    assert_eq!(pair.reversal.occurred_at(), original.occurred_at());
+    assert_eq!(pair.reversal.category_id(), original.category_id());
 
     let reloaded_orig = repo.find_by_id(family_id, original.id()).await?.context("original row must remain")?;
     assert_eq!(reloaded_orig.deleted_at(), None);
@@ -1560,4 +1582,365 @@ fn assert_one_amend_created_and_one_already_amended(
         }
         (a, b) => anyhow::bail!("expected 1 Created + 1 TransactionAlreadyAmended, got ({a:?}, {b:?})"),
     }
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn t5_single_shot_soft_delete_rejects_repeat_and_preserves_deleted_at() -> Result<()> {
+    let (_container, repos) = start_repos().await?;
+    let fam = seed_family(&repos.families, "Single Shot Delete Home").await?;
+    let t0 = Utc::now().trunc_subsecs(6);
+    let acct =
+        register_account(&repos.accounts, &fam, "Checking", AccountKind::BankAccount, "USD", t0)
+            .await?;
+    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let tx = record_expense(
+        &repos.transactions,
+        &fam,
+        acct.id(),
+        groceries,
+        Decimal::new(3200, 2),
+        t0,
+        Uuid::new_v4(),
+    )
+    .await?;
+
+    let t1 = t0 + Duration::hours(1);
+    let first_events = soft_delete_tx(&repos.transactions, &fam, tx.id(), t1).await?;
+    assert_eq!(first_events.len(), 1);
+    let stored_deleted_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT deleted_at FROM ledger_transactions WHERE id = $1")
+            .bind(tx.id().into_inner())
+            .fetch_one(&repos.pool)
+            .await?;
+    assert_eq!(stored_deleted_at, Some(t1));
+
+    let t2 = t0 + Duration::hours(2);
+    let err = soft_delete_tx(&repos.transactions, &fam, tx.id(), t2)
+        .await
+        .unwrap_err();
+    assert_eq!(err, DomainError::TransactionDeleted { transaction_id: tx.id() });
+    let deleted_at_after: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT deleted_at FROM ledger_transactions WHERE id = $1")
+            .bind(tx.id().into_inner())
+            .fetch_one(&repos.pool)
+            .await?;
+    assert_eq!(deleted_at_after, Some(t1));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn t8_own_recorder_child_cannot_amend_or_delete_tx_touching_unowned_account() -> Result<()> {
+    let (_container, repos) = start_repos().await?;
+    let mm = seed_multi_member_family(&repos.families, "Own Account Guard Home").await?;
+    let t0 = Utc::now().trunc_subsecs(6);
+    let owner_card = register_account(
+        &repos.accounts,
+        &mm.family,
+        "Parent Card",
+        AccountKind::CreditCard,
+        "USD",
+        t0,
+    )
+    .await?;
+    let usd = CurrencyCode::try_new("USD")?;
+    let (child_cash, _) = PaymentAccount::register_at(
+        RegisterAccountParams {
+            family_id: mm.family.family_id,
+            caller_member_id: mm.family.owner_member_id,
+            caller_role: Role::Owner,
+            caller_permissions: vec![],
+            owner_member_id: mm.child_id,
+            name: AccountName::try_new("Kid Cash")?,
+            kind: AccountKind::Cash,
+            currency: usd.clone(),
+            opening_balance: SignedMoney::new(Decimal::ZERO, usd),
+            credit_limit: None,
+            last_four: None,
+            bank_name: None,
+            color: None,
+            included_in_budget: true,
+        },
+        t0,
+    )?;
+    repos.accounts.insert_new(&child_cash).await?;
+
+    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    // Insert a tx recorded by Child but touching Owner's card (simulates legacy/cross-owned row).
+    let child_on_parent_id = TransactionId::now_v7();
+    sqlx::query(
+        "INSERT INTO ledger_transactions \
+             (id, family_id, recorded_by, kind, amount_value, amount_currency, \
+              source_account_id, category_id, tags, occurred_at, created_at, idempotency_key) \
+         VALUES ($1, $2, $3, 'expense', $4, 'USD', $5, $6, '[]'::jsonb, $7, $7, $8)",
+    )
+    .bind(child_on_parent_id.into_inner())
+    .bind(mm.family.family_id.into_inner())
+    .bind(mm.child_id.into_inner())
+    .bind(Decimal::new(1500, 2))
+    .bind(owner_card.id().into_inner())
+    .bind(groceries.into_inner())
+    .bind(t0)
+    .bind(Uuid::new_v4())
+    .execute(&repos.pool)
+    .await?;
+
+    let amend_key = Uuid::new_v4();
+    let amend_amt = PositiveMoney::new(Decimal::new(1200, 2), CurrencyCode::try_new("USD")?)?;
+    let expected = TransactionIdempotencyPayload {
+        recorded_by: mm.child_id,
+        kind: TransactionKind::Expense,
+        amount: amend_amt.clone(),
+        destination_amount: None,
+        source_account_id: Some(child_cash.id()),
+        destination_account_id: None,
+        category_id: Some(groceries),
+        tags: vec![],
+        description: None,
+        occurred_at: t0,
+    };
+    let child_id = mm.child_id;
+    let err_amend = repos
+        .transactions
+        .amend(
+            mm.family.family_id,
+            child_on_parent_id,
+            amend_key,
+            &expected,
+            Some(child_cash.id()),
+            None,
+            Some(groceries),
+            move |original, is_already_amended, original_accounts, ctx| {
+                Transaction::amend_at(
+                    AmendTransactionParams {
+                        original,
+                        original_accounts,
+                        is_already_amended,
+                        caller_member_id: child_id,
+                        caller_role: Role::Child,
+                        caller_permissions: &[],
+                        corrected_kind: TransactionKind::Expense,
+                        source_account: ctx.source_account.as_ref(),
+                        destination_account: ctx.destination_account.as_ref(),
+                        category: ctx.category.as_ref(),
+                        amount: amend_amt.clone(),
+                        destination_amount: None,
+                        tags: vec![],
+                        description: None,
+                        occurred_at: t0,
+                        idempotency_key: amend_key,
+                    },
+                    t0 + Duration::minutes(5),
+                )
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_amend, DomainError::InsufficientRole { role: Role::Child });
+
+    let err_del = repos
+        .transactions
+        .soft_delete(
+            mm.family.family_id,
+            child_on_parent_id,
+            move |tx, is_already_amended, original_accounts| {
+                tx.soft_delete_at(
+                    child_id,
+                    Role::Child,
+                    &[],
+                    is_already_amended,
+                    original_accounts,
+                    t0 + Duration::minutes(10),
+                )
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_del, DomainError::InsufficientRole { role: Role::Child });
+
+    // Contrast: Child CAN amend own tx touching Child's own account.
+    let child_own_tx = record_expense_as(
+        &repos.transactions,
+        mm.family.family_id,
+        mm.child_id,
+        Role::Child,
+        child_cash.id(),
+        groceries,
+        Decimal::new(500, 2),
+        t0,
+        Uuid::new_v4(),
+    )
+    .await?;
+    let del_own = repos
+        .transactions
+        .soft_delete(
+            mm.family.family_id,
+            child_own_tx.id(),
+            move |tx, is_already_amended, original_accounts| {
+                tx.soft_delete_at(
+                    child_id,
+                    Role::Child,
+                    &[],
+                    is_already_amended,
+                    original_accounts,
+                    t0 + Duration::minutes(15),
+                )
+            },
+        )
+        .await?;
+    assert_eq!(del_own.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn t9_cross_member_idempotency_replay_returns_conflict_on_record_and_amend() -> Result<()> {
+    let (_container, repos) = start_repos().await?;
+    let mm = seed_multi_member_family(&repos.families, "Replay Caller Home").await?;
+    let t0 = Utc::now().trunc_subsecs(6);
+    let acct = register_account(
+        &repos.accounts,
+        &mm.family,
+        "Shared Card",
+        AccountKind::CreditCard,
+        "USD",
+        t0,
+    )
+    .await?;
+    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+
+    // 1. Owner records expense with rec_key.
+    let rec_key = Uuid::new_v4();
+    let owner_tx = record_expense_as(
+        &repos.transactions,
+        mm.family.family_id,
+        mm.family.owner_member_id,
+        Role::Owner,
+        acct.id(),
+        groceries,
+        Decimal::new(4000, 2),
+        t0,
+        rec_key,
+    )
+    .await?;
+
+    // 2. Member replays identical record payload + rec_key -> 409 IdempotencyConflict.
+    let member_rec_payload = TransactionIdempotencyPayload {
+        recorded_by: mm.member_id,
+        kind: TransactionKind::Expense,
+        amount: owner_tx.amount().clone(),
+        destination_amount: None,
+        source_account_id: Some(acct.id()),
+        destination_account_id: None,
+        category_id: Some(groceries),
+        tags: vec![],
+        description: None,
+        occurred_at: t0,
+    };
+    let member_id = mm.member_id;
+    let acct_id = acct.id();
+    let rec_amt = owner_tx.amount().clone();
+    let rec_err = repos
+        .transactions
+        .record(
+            mm.family.family_id,
+            rec_key,
+            &member_rec_payload,
+            Some(acct_id),
+            None,
+            Some(groceries),
+            move |ctx| {
+                let src = ctx.source_account.as_ref().ok_or(DomainError::AccountNotFound {
+                    account_id: acct_id,
+                })?;
+                Transaction::record_expense_at(
+                    RecordExpenseParams {
+                        family_id: mm.family.family_id,
+                        caller_member_id: member_id,
+                        caller_role: Role::Member,
+                        caller_permissions: &[],
+                        source_account: src,
+                        category: ctx.category.as_ref(),
+                        amount: rec_amt.clone(),
+                        tags: vec![],
+                        description: None,
+                        occurred_at: t0,
+                        idempotency_key: rec_key,
+                    },
+                    t0,
+                )
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rec_err, DomainError::IdempotencyConflict { idempotency_key: rec_key });
+
+    // 3. Owner amends owner_tx with amend_key; Member replays identical amend payload -> IdempotencyConflict.
+    let amend_key = Uuid::new_v4();
+    let (_amend_res, _ev) = amend_expense_raw(
+        &repos.transactions,
+        &mm.family,
+        owner_tx.id(),
+        acct.id(),
+        groceries,
+        Decimal::new(3500, 2),
+        t0 + Duration::hours(1),
+        amend_key,
+    )
+    .await?;
+
+    let amend_amt = PositiveMoney::new(Decimal::new(3500, 2), CurrencyCode::try_new("USD")?)?;
+    let tags = vec![Tag::try_new("amended")?];
+    let desc = Some(TransactionDescription::try_new("Corrected groceries")?);
+    let member_amend_payload = TransactionIdempotencyPayload {
+        recorded_by: mm.member_id,
+        kind: TransactionKind::Expense,
+        amount: amend_amt.clone(),
+        destination_amount: None,
+        source_account_id: Some(acct.id()),
+        destination_account_id: None,
+        category_id: Some(groceries),
+        tags: tags.clone(),
+        description: desc.clone(),
+        occurred_at: t0 + Duration::hours(1),
+    };
+    let amend_err = repos
+        .transactions
+        .amend(
+            mm.family.family_id,
+            owner_tx.id(),
+            amend_key,
+            &member_amend_payload,
+            Some(acct.id()),
+            None,
+            Some(groceries),
+            move |original, is_already_amended, original_accounts, ctx| {
+                Transaction::amend_at(
+                    AmendTransactionParams {
+                        original,
+                        original_accounts,
+                        is_already_amended,
+                        caller_member_id: member_id,
+                        caller_role: Role::Member,
+                        caller_permissions: &[],
+                        corrected_kind: TransactionKind::Expense,
+                        source_account: ctx.source_account.as_ref(),
+                        destination_account: ctx.destination_account.as_ref(),
+                        category: ctx.category.as_ref(),
+                        amount: amend_amt.clone(),
+                        destination_amount: None,
+                        tags: tags.clone(),
+                        description: desc.clone(),
+                        occurred_at: t0 + Duration::hours(1),
+                        idempotency_key: amend_key,
+                    },
+                    t0 + Duration::hours(1),
+                )
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(amend_err, DomainError::IdempotencyConflict { idempotency_key: amend_key });
+    Ok(())
 }
