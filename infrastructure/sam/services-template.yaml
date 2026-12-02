@@ -277,6 +277,183 @@ Resources:
             Path: /transactions/{id}
             Method: DELETE
 
+  # ─── Asynchronous Snapshot Rebuild Worker (SQS + DLQ + EventBridge) ─────────
+  SnapshotRebuildDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "familyledger-snapshot-rebuild-dlq-${Environment}"
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  SnapshotRebuildQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "familyledger-snapshot-rebuild-${Environment}"
+      VisibilityTimeout: 180
+      MessageRetentionPeriod: 345600
+      ReceiveMessageWaitTimeSeconds: 20
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt SnapshotRebuildDlq.Arn
+        maxReceiveCount: 5
+
+  SnapshotRebuildQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref SnapshotRebuildQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowEventBridgeSendMessage
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt SnapshotRebuildQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt LedgerEventsToSnapshotQueueRule.Arn
+
+  LedgerEventsToSnapshotQueueRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "familyledger-ledger-events-to-snapshots-${Environment}"
+      Description: "Routes ledger mutations to SnapshotRebuildQueue for async forward snapshot rebuilds"
+      EventBusName:
+        Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
+      State: ENABLED
+      EventPattern:
+        source:
+          - "familyledger.ledger_service"
+        detail-type:
+          - "TransactionRecorded"
+          - "TransactionReversed"
+          - "TransactionDeleted"
+      Targets:
+        - Id: SnapshotRebuildQueueTarget
+          Arn: !GetAtt SnapshotRebuildQueue.Arn
+
+  FamilyLedgerSnapshotWorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "familyledger-snapshot-worker-role-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: SnapshotWorkerAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dsql:DbConnect
+                Resource:
+                  - !Sub "arn:aws:dsql:${AWS::Region}:${AWS::AccountId}:cluster/${DsqlClusterIdentifier}"
+              - Effect: Allow
+                Action:
+                  - events:PutEvents
+                Resource:
+                  - Fn::ImportValue: !Sub "${DataStackName}-EventBusArn"
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:ChangeMessageVisibility
+                Resource:
+                  - !GetAtt SnapshotRebuildQueue.Arn
+
+  FamilyLedgerSnapshotWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "familyledger-snapshot-worker-${Environment}"
+      Description: "Asynchronously rebuilds watermarked AccountBalanceSnapshot rows from SQS events and EventBridge Scheduler"
+      CodeUri: ../../target/lambda/snapshot_worker/
+      Handler: bootstrap
+      Timeout: 60
+      Role: !GetAtt FamilyLedgerSnapshotWorkerRole.Arn
+      Environment:
+        Variables:
+          DSQL_ENDPOINT: !Sub "${DsqlClusterIdentifier}.dsql.${AWS::Region}.on.aws"
+          DSQL_USER: !Ref DsqlUser
+          EVENT_BUS_NAME:
+            Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
+      Events:
+        SnapshotRebuildSqsEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt SnapshotRebuildQueue.Arn
+            BatchSize: 50
+            MaximumBatchingWindowInSeconds: 5
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  SnapshotSchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "familyledger-snapshot-scheduler-role-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeSnapshotWorker
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource:
+                  - !GetAtt FamilyLedgerSnapshotWorkerFunction.Arn
+
+  SnapshotNightlySweepSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "familyledger-snapshot-nightly-sweep-${Environment}"
+      Description: "Repairs stale AccountBalanceSnapshot watermarks detected by SnapshotMaintenanceReader"
+      ScheduleExpression: "cron(0 2 * * ? *)"
+      ScheduleExpressionTimezone: "UTC"
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      State: ENABLED
+      Target:
+        Arn: !GetAtt FamilyLedgerSnapshotWorkerFunction.Arn
+        RoleArn: !GetAtt SnapshotSchedulerRole.Arn
+        Input: '{"trigger":"nightly_sweep"}'
+        RetryPolicy:
+          MaximumEventAgeInSeconds: 3600
+          MaximumRetryAttempts: 3
+
+  SnapshotMonthEndCloseSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "familyledger-snapshot-month-end-close-${Environment}"
+      Description: "Computes previous month AccountBalanceSnapshots after WATERMARK_LAG at 00:10 UTC on the 1st"
+      ScheduleExpression: "cron(10 0 1 * ? *)"
+      ScheduleExpressionTimezone: "UTC"
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      State: ENABLED
+      Target:
+        Arn: !GetAtt FamilyLedgerSnapshotWorkerFunction.Arn
+        RoleArn: !GetAtt SnapshotSchedulerRole.Arn
+        Input: '{"trigger":"month_end_close"}'
+        RetryPolicy:
+          MaximumEventAgeInSeconds: 3600
+          MaximumRetryAttempts: 3
+
 Outputs:
   ApiGatewayUrl:
     Value: !Sub "https://${FamilyLedgerApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}"
@@ -294,3 +471,11 @@ Outputs:
     Value: !Ref FamilyLedgerLedgerServiceFunction
   LedgerServiceFunctionArn:
     Value: !GetAtt FamilyLedgerLedgerServiceFunction.Arn
+  SnapshotWorkerFunctionName:
+    Value: !Ref FamilyLedgerSnapshotWorkerFunction
+  SnapshotWorkerFunctionArn:
+    Value: !GetAtt FamilyLedgerSnapshotWorkerFunction.Arn
+  SnapshotRebuildQueueUrl:
+    Value: !Ref SnapshotRebuildQueue
+  SnapshotRebuildDlqUrl:
+    Value: !Ref SnapshotRebuildDlq
