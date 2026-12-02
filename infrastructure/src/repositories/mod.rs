@@ -9,7 +9,7 @@ pub mod payment_account_repository;
 pub mod transaction_repository;
 
 pub use account_snapshot_repository::{
-    DsqlAccountLedgerDeltaReader, DsqlAccountSnapshotRepository,
+    DsqlAccountBalanceReader, DsqlAccountLedgerDeltaReader, DsqlAccountSnapshotRepository,
 };
 pub use category_repository::DsqlCategoryRepository;
 pub use exchange_rate_reader::DsqlExchangeRateReader;

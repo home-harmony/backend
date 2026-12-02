@@ -24,7 +24,7 @@ pub struct DsqlPaymentAccountRepository {
 }
 
 #[derive(sqlx::FromRow)]
-struct PaymentAccountRow {
+pub(super) struct PaymentAccountRow {
     id: Uuid,
     family_id: Uuid,
     owner_member_id: Uuid,
@@ -348,7 +348,7 @@ async fn finish_tx<T>(
     }
 }
 
-fn reconstitute_account(row: PaymentAccountRow) -> Result<PaymentAccount, DomainError> {
+pub(super) fn reconstitute_account(row: PaymentAccountRow) -> Result<PaymentAccount, DomainError> {
     let name = AccountName::try_new(row.name)
         .map_err(|err| internal_err("Invalid persisted account name", err))?;
     let kind = AccountKind::try_from(row.kind.as_str())

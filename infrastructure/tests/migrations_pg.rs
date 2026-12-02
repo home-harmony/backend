@@ -21,7 +21,7 @@ use infrastructure::db::{
     },
 };
 
-const EXPECTED_MIGRATION_COUNT: usize = 43;
+const EXPECTED_MIGRATION_COUNT: usize = 47;
 const EXPECTED_SYSTEM_CATEGORY_COUNT: u64 = 16;
 
 const EXPECTED_TABLES: [&str; 18] = [
@@ -45,7 +45,7 @@ const EXPECTED_TABLES: [&str; 18] = [
     "exchange_rates",
 ];
 
-const EXPECTED_INDEXES: [&str; 20] = [
+const EXPECTED_INDEXES: [&str; 24] = [
     "idx_members_family",
     "idx_accounts_family",
     "idx_balance_snapshots_account",
@@ -66,6 +66,10 @@ const EXPECTED_INDEXES: [&str; 20] = [
     "idx_invite_tokens_family",
     "idx_categories_family",
     "idx_tx_amendment_of",
+    "idx_tx_account_src_created",
+    "idx_tx_account_dst_created",
+    "idx_tx_account_src_deleted",
+    "idx_tx_account_dst_deleted",
 ];
 
 #[tokio::test]
@@ -120,7 +124,8 @@ async fn assert_migration_runs_and_catalog(pool: &PgPool) -> Result<()> {
         EXPECTED_INDEXES.into_iter().map(str::to_owned).collect();
     assert_eq!(indexes, expected_indexes);
 
-    assert_payment_accounts_opening_balance(pool).await
+    assert_payment_accounts_opening_balance(pool).await?;
+    assert_snapshots_as_of_column(pool).await
 }
 
 async fn fetch_tables(pool: &PgPool) -> Result<BTreeSet<String>> {
@@ -158,6 +163,24 @@ async fn assert_payment_accounts_opening_balance(pool: &PgPool) -> Result<()> {
         row,
         Some(("numeric".to_owned(), "NO".to_owned(), 19, 4)),
         "payment_accounts.opening_balance must exist as NUMERIC(19,4) NOT NULL"
+    );
+    Ok(())
+}
+
+async fn assert_snapshots_as_of_column(pool: &PgPool) -> Result<()> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT data_type::text, is_nullable::text \
+         FROM information_schema.columns \
+         WHERE table_schema = 'public' \
+           AND table_name = 'account_balance_snapshots' \
+           AND column_name = 'as_of'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    assert_eq!(
+        row,
+        Some(("timestamp with time zone".to_owned(), "NO".to_owned())),
+        "account_balance_snapshots.as_of must exist as TIMESTAMPTZ NOT NULL"
     );
     Ok(())
 }

@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS account_balance_snapshots (
   year_month      CHAR(7)       NOT NULL,  -- 'YYYY-MM', e.g. '2026-03'
   closing_balance NUMERIC(19,4) NOT NULL,
   currency        CHAR(3)       NOT NULL,
+  as_of           TIMESTAMPTZ   NOT NULL,
   computed_at     TIMESTAMPTZ   NOT NULL DEFAULT now(),
   UNIQUE (account_id, year_month),
   FOREIGN KEY (family_id, account_id) REFERENCES payment_accounts(family_id, id)

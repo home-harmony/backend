@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 
 use infrastructure::db::migrations::{dsql_migrator, postgres_migrator, validate_dsql_invariants};
 
-const EXPECTED_MIGRATION_COUNT: usize = 43;
+const EXPECTED_MIGRATION_COUNT: usize = 47;
 
 const EXPECTED_TABLES: [&str; 18] = [
     "family_families",
@@ -31,7 +31,7 @@ const EXPECTED_TABLES: [&str; 18] = [
     "exchange_rates",
 ];
 
-const EXPECTED_INDEXES: [(usize, &str); 20] = [
+const EXPECTED_INDEXES: [(usize, &str); 24] = [
     (18, "idx_members_family"),
     (19, "idx_accounts_family"),
     (20, "idx_balance_snapshots_account"),
@@ -52,6 +52,10 @@ const EXPECTED_INDEXES: [(usize, &str); 20] = [
     (35, "idx_invite_tokens_family"),
     (41, "idx_categories_family"),
     (42, "idx_tx_amendment_of"),
+    (43, "idx_tx_account_src_created"),
+    (44, "idx_tx_account_dst_created"),
+    (45, "idx_tx_account_src_deleted"),
+    (46, "idx_tx_account_dst_deleted"),
 ];
 
 const BANNED_SQL_TOKENS: [&str; 7] = [
@@ -75,6 +79,7 @@ fn embedded_dsql_migrator_has_ordered_non_transactional_migrations() -> Result<(
     expected.push(20261124000001);
     expected.push(20261124000002);
     expected.extend(20261127000001..=20261127000007);
+    expected.extend(20261202000001..=20261202000004);
     assert_eq!(versions, expected);
     Ok(())
 }
@@ -146,6 +151,12 @@ fn table_migrations_match_schema_catalog_and_invite_check() {
             "FOREIGN KEY (family_id, budget_id) REFERENCES budget_monthly_budgets(family_id, id)"
         ),
         "budget_envelopes must enforce same-tenant composite FK to budget_monthly_budgets"
+    );
+
+    let snapshot_sql = migrations[4].sql.as_str();
+    assert!(
+        snapshot_sql.contains("as_of           TIMESTAMPTZ   NOT NULL"),
+        "account_balance_snapshots must define non-null as_of watermark column"
     );
 }
 

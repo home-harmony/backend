@@ -1,5 +1,7 @@
 //! Aurora DSQL persistence adapters for [`AccountAccessReader`] and [`TransactionRepository`].
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use aurora_dsql_sqlx_connector::{OCCRetryConfig, retry_on_occ};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -80,7 +82,7 @@ const INSERT_TX_SQL: &str = "\
 const SOFT_DELETE_TX_SQL: &str = "\
     UPDATE ledger_transactions \
     SET deleted_at = $3 \
-    WHERE family_id = $1 AND id = $2";
+    WHERE family_id = $1 AND id = $2 AND deleted_at IS NULL";
 
 /// Aurora DSQL read-only implementation of [`AccountAccessReader`].
 #[derive(Debug, Clone)]
@@ -320,6 +322,7 @@ impl TransactionRepository for DsqlTransactionRepository {
         F: Fn(
                 &Transaction,
                 bool,
+                &[AccountAccess],
                 &RecordTransactionContext,
             ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError>
             + Send
@@ -350,7 +353,9 @@ impl TransactionRepository for DsqlTransactionRepository {
         op: F,
     ) -> Result<Vec<DomainEvent>, DomainError>
     where
-        F: Fn(&mut Transaction, bool) -> Result<Vec<DomainEvent>, DomainError> + Send + Sync,
+        F: Fn(&mut Transaction, bool, &[AccountAccess]) -> Result<Vec<DomainEvent>, DomainError>
+            + Send
+            + Sync,
     {
         retry_on_occ(&self.occ_config, || {
             attempt_soft_delete(&self.pool, family_id, target_id, &op)
@@ -465,7 +470,7 @@ where
         return Ok((RecordOutcome::Replayed(existing), Vec::new()));
     }
 
-    let ctx = load_and_lock_context(conn, &params.refs).await?;
+    let ctx = load_and_lock_context(conn, &params.refs, &[]).await?;
     let (transaction, events) = build(&ctx)?;
     insert_transaction_row(conn, &transaction).await?;
     Ok((RecordOutcome::Created(transaction), events))
@@ -536,6 +541,7 @@ where
     F: Fn(
         &Transaction,
         bool,
+        &[AccountAccess],
         &RecordTransactionContext,
     ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError>,
 {
@@ -553,6 +559,7 @@ where
     F: Fn(
         &Transaction,
         bool,
+        &[AccountAccess],
         &RecordTransactionContext,
     ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError>,
 {
@@ -572,8 +579,12 @@ where
         return Ok((AmendOutcome::Replayed(pair), Vec::new()));
     }
 
-    let ctx = load_and_lock_context(conn, &params.refs).await?;
-    let (pair, events) = build(&original, is_already_amended, &ctx)?;
+    let orig_ids = [
+        original.source_account_id(),
+        original.destination_account_id(),
+    ];
+    let (original_accounts, ctx) = load_amend_context(conn, &params.refs, &orig_ids).await?;
+    let (pair, events) = build(&original, is_already_amended, &original_accounts, &ctx)?;
     insert_transaction_row(conn, &pair.reversal).await?;
     insert_transaction_row(conn, &pair.corrected).await?;
     Ok((AmendOutcome::Created(pair), events))
@@ -672,7 +683,7 @@ async fn attempt_soft_delete<F>(
     op: &F,
 ) -> Result<Result<Vec<DomainEvent>, DomainError>, sqlx::Error>
 where
-    F: Fn(&mut Transaction, bool) -> Result<Vec<DomainEvent>, DomainError>,
+    F: Fn(&mut Transaction, bool, &[AccountAccess]) -> Result<Vec<DomainEvent>, DomainError>,
 {
     let mut tx = pool.begin().await?;
     let result = run_soft_delete(&mut tx, family_id, target_id, op).await;
@@ -686,11 +697,21 @@ async fn run_soft_delete<F>(
     op: &F,
 ) -> Result<Vec<DomainEvent>, TxFailure>
 where
-    F: Fn(&mut Transaction, bool) -> Result<Vec<DomainEvent>, DomainError>,
+    F: Fn(&mut Transaction, bool, &[AccountAccess]) -> Result<Vec<DomainEvent>, DomainError>,
 {
     let mut tx_entity = lock_target_transaction(conn, family_id, target_id).await?;
     let is_already_amended = has_active_amendment(conn, family_id, target_id).await?;
-    let events = op(&mut tx_entity, is_already_amended)?;
+    let locked = lock_all_accounts_sorted(
+        conn,
+        family_id,
+        &[
+            tx_entity.source_account_id(),
+            tx_entity.destination_account_id(),
+        ],
+    )
+    .await?;
+    let original_accounts: Vec<AccountAccess> = locked.into_values().collect();
+    let events = op(&mut tx_entity, is_already_amended, &original_accounts)?;
     update_transaction_deleted_at(conn, family_id, target_id, tx_entity.deleted_at()).await?;
     Ok(events)
 }
@@ -715,20 +736,72 @@ async fn finish_soft_delete_tx(
 async fn load_and_lock_context(
     conn: &mut PgConnection,
     refs: &ContextRefs,
+    extra_account_ids: &[Option<AccountId>],
 ) -> Result<RecordTransactionContext, TxFailure> {
-    let (source_account, destination_account) = lock_accounts_in_order(
-        conn,
-        refs.family_id,
-        refs.source_account_id,
-        refs.destination_account_id,
-    )
-    .await?;
+    let (_, ctx) = load_amend_context(conn, refs, extra_account_ids).await?;
+    Ok(ctx)
+}
+
+async fn load_amend_context(
+    conn: &mut PgConnection,
+    refs: &ContextRefs,
+    original_account_ids: &[Option<AccountId>],
+) -> Result<(Vec<AccountAccess>, RecordTransactionContext), TxFailure> {
+    let mut all_ids = Vec::with_capacity(2 + original_account_ids.len());
+    all_ids.push(refs.source_account_id);
+    all_ids.push(refs.destination_account_id);
+    all_ids.extend_from_slice(original_account_ids);
+
+    let locked = lock_all_accounts_sorted(conn, refs.family_id, &all_ids).await?;
+    let original_accounts = original_account_ids
+        .iter()
+        .flatten()
+        .filter_map(|id| locked.get(id).cloned())
+        .collect();
     let category = lock_optional_category(conn, refs.family_id, refs.category_id).await?;
-    Ok(RecordTransactionContext {
-        source_account,
-        destination_account,
+    let ctx = RecordTransactionContext {
+        source_account: refs.source_account_id.and_then(|id| locked.get(&id).cloned()),
+        destination_account: refs
+            .destination_account_id
+            .and_then(|id| locked.get(&id).cloned()),
         category,
-    })
+    };
+    Ok((original_accounts, ctx))
+}
+
+async fn update_transaction_deleted_at(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    target_id: TransactionId,
+    deleted_at: Option<DateTime<Utc>>,
+) -> Result<(), TxFailure> {
+    let result = sqlx::query(SOFT_DELETE_TX_SQL)
+        .bind(family_id.into_inner())
+        .bind(target_id.into_inner())
+        .bind(deleted_at)
+        .execute(conn)
+        .await?;
+    if result.rows_affected() != 1 {
+        return Err(TxFailure::Domain(DomainError::TransactionDeleted {
+            transaction_id: target_id,
+        }));
+    }
+    Ok(())
+}
+
+async fn lock_all_accounts_sorted(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    ids: &[Option<AccountId>],
+) -> Result<BTreeMap<AccountId, AccountAccess>, TxFailure> {
+    let sorted_ids: BTreeSet<Uuid> = ids.iter().flatten().map(|id| id.into_inner()).collect();
+    let mut locked = BTreeMap::new();
+    for raw_id in sorted_ids {
+        let account_id = AccountId::from_uuid(raw_id);
+        let access = lock_account(conn, family_id, account_id).await?;
+        locked.insert(account_id, access);
+    }
+    Ok(locked)
 }
 
 async fn lock_target_transaction(
@@ -757,57 +830,6 @@ async fn has_active_amendment(
         .bind(target_id.into_inner())
         .fetch_one(conn)
         .await
-}
-
-async fn update_transaction_deleted_at(
-    conn: &mut PgConnection,
-    family_id: FamilyId,
-    target_id: TransactionId,
-    deleted_at: Option<DateTime<Utc>>,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(SOFT_DELETE_TX_SQL)
-        .bind(family_id.into_inner())
-        .bind(target_id.into_inner())
-        .bind(deleted_at)
-        .execute(conn)
-        .await?;
-    Ok(())
-}
-
-async fn lock_accounts_in_order(
-    conn: &mut PgConnection,
-    family_id: FamilyId,
-    source_id: Option<AccountId>,
-    dest_id: Option<AccountId>,
-) -> Result<(Option<AccountAccess>, Option<AccountAccess>), TxFailure> {
-    match (source_id, dest_id) {
-        (None, None) => Ok((None, None)),
-        (Some(src_id), None) => Ok((Some(lock_account(conn, family_id, src_id).await?), None)),
-        (None, Some(dst_id)) => Ok((None, Some(lock_account(conn, family_id, dst_id).await?))),
-        (Some(src_id), Some(dst_id)) if src_id == dst_id => {
-            let account = lock_account(conn, family_id, src_id).await?;
-            Ok((Some(account.clone()), Some(account)))
-        }
-        (Some(src_id), Some(dst_id)) => {
-            lock_distinct_accounts(conn, family_id, src_id, dst_id).await
-        }
-    }
-}
-
-async fn lock_distinct_accounts(
-    conn: &mut PgConnection,
-    family_id: FamilyId,
-    source_id: AccountId,
-    dest_id: AccountId,
-) -> Result<(Option<AccountAccess>, Option<AccountAccess>), TxFailure> {
-    if source_id.into_inner() < dest_id.into_inner() {
-        let src = lock_account(conn, family_id, source_id).await?;
-        let dst = lock_account(conn, family_id, dest_id).await?;
-        return Ok((Some(src), Some(dst)));
-    }
-    let dst = lock_account(conn, family_id, dest_id).await?;
-    let src = lock_account(conn, family_id, source_id).await?;
-    Ok((Some(src), Some(dst)))
 }
 
 async fn lock_account(

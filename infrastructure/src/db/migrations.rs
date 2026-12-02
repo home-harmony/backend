@@ -340,7 +340,7 @@ mod tests {
     fn dsql_migrator_disables_advisory_locking_and_validates_invariants() {
         let migrator = dsql_migrator();
         assert!(!migrator.locking);
-        assert_eq!(migrator.iter().len(), 43);
+        assert_eq!(migrator.iter().len(), 47);
         assert!(validate_dsql_invariants(&migrator).is_ok());
     }
 
