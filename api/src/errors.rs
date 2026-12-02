@@ -126,7 +126,35 @@ fn domain_error_status_and_code(err: &DomainError) -> (StatusCode, &'static str)
         E::TransactionAlreadyAmended { .. } => (S::CONFLICT, "TRANSACTION_ALREADY_AMENDED"),
         E::IdempotencyConflict { .. } => (S::CONFLICT, "IDEMPOTENCY_CONFLICT"),
         E::Internal { .. } => (S::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"),
-        _ => validation_error_code(err),
+        E::CurrencyMismatch { .. }
+        | E::NegativeAmount { .. }
+        | E::NonPositiveAmount { .. }
+        | E::ArithmeticOverflow { .. }
+        | E::InvalidCurrencyCode { .. }
+        | E::InvalidYearMonth { .. }
+        | E::InvalidHexColor { .. }
+        | E::InvalidFamilyName { .. }
+        | E::InvalidDisplayName { .. }
+        | E::InvalidEmail { .. }
+        | E::InvalidRelationship { .. }
+        | E::InvalidInviteTtl { .. }
+        | E::InvalidAccountName { .. }
+        | E::InvalidBankName { .. }
+        | E::InvalidLastFour { .. }
+        | E::CreditLimitNotAllowed { .. }
+        | E::InvalidCategoryName { .. }
+        | E::InvalidCategoryIcon { .. }
+        | E::InvalidTag { .. }
+        | E::TooManyTags { .. }
+        | E::InvalidDescription { .. }
+        | E::CategoryKindMismatch { .. }
+        | E::CannotAmendReversal
+        | E::SameAccountTransfer { .. }
+        | E::InvalidCashWithdrawalAccounts
+        | E::CrossCurrencyDestinationRequired
+        | E::SameCurrencyDestinationForbidden
+        | E::InvalidPaymentSplit { .. }
+        | E::InvariantViolation { .. } => validation_error_code(err),
     }
 }
 
@@ -161,7 +189,28 @@ fn validation_error_code(err: &DomainError) -> (StatusCode, &'static str) {
         E::CrossCurrencyDestinationRequired => "CROSS_CURRENCY_DESTINATION_REQUIRED",
         E::SameCurrencyDestinationForbidden => "SAME_CURRENCY_DESTINATION_FORBIDDEN",
         E::InvalidPaymentSplit { .. } => "INVALID_PAYMENT_SPLIT",
-        _ => "INVARIANT_VIOLATION",
+        E::InvariantViolation { .. } => "INVARIANT_VIOLATION",
+        E::InsufficientRole { .. }
+        | E::UserNotInFamily { .. }
+        | E::FamilyNotFound { .. }
+        | E::MemberNotFound { .. }
+        | E::InviteTokenNotFound
+        | E::AccountNotFound { .. }
+        | E::CategoryNotFound { .. }
+        | E::TransactionNotFound { .. }
+        | E::FamilyDeleted
+        | E::TokenExpired
+        | E::AccountDeleted { .. }
+        | E::CategoryDeleted { .. }
+        | E::TransactionDeleted { .. }
+        | E::TokenAlreadyUsed
+        | E::MemberAlreadyExists { .. }
+        | E::DuplicateOwner
+        | E::CannotRemoveOwner
+        | E::CannotModifySystemCategory { .. }
+        | E::TransactionAlreadyAmended { .. }
+        | E::IdempotencyConflict { .. }
+        | E::Internal { .. } => "INTERNAL_ERROR",
     };
     (StatusCode::UNPROCESSABLE_ENTITY, code)
 }
@@ -188,6 +237,227 @@ mod tests {
     struct TestPayload {
         #[allow(dead_code)]
         name: String,
+    }
+
+    #[tokio::test]
+    async fn every_domain_error_variant_maps_explicitly_without_accidental_invariant_violation() {
+        let mut all_variants = non_validation_error_cases();
+        for (err, code) in validation_error_cases() {
+            all_variants.push((err, StatusCode::UNPROCESSABLE_ENTITY, code));
+        }
+        all_variants.push((
+            DomainError::InvariantViolation {
+                message: "explicit".to_owned(),
+            },
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "INVARIANT_VIOLATION",
+        ));
+        all_variants.push((
+            DomainError::Internal {
+                message: "internal".to_owned(),
+            },
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+        ));
+
+        let mut seen = std::collections::BTreeSet::new();
+        for (err, expected_status, expected_code) in &all_variants {
+            seen.insert(assert_exhaustive_variant(err));
+            let is_invariant = matches!(err, DomainError::InvariantViolation { .. });
+            let (status, content_type, json) =
+                read_problem(domain_error_response(clone_domain_error(err))).await;
+            assert_eq!(status, *expected_status);
+            assert_eq!(content_type.as_deref(), Some("application/problem+json"));
+            assert_eq!(json["code"], *expected_code);
+            if !is_invariant {
+                assert_ne!(json["code"], "INVARIANT_VIOLATION");
+            }
+        }
+        assert_eq!(seen.len(), 50, "test must cover every DomainError variant");
+    }
+
+    fn assert_exhaustive_variant(err: &DomainError) -> usize {
+        use DomainError as E;
+        match err {
+            E::CurrencyMismatch { .. } => 0,
+            E::NegativeAmount { .. } => 1,
+            E::NonPositiveAmount { .. } => 2,
+            E::ArithmeticOverflow { .. } => 3,
+            E::InvalidCurrencyCode { .. } => 4,
+            E::InvalidYearMonth { .. } => 5,
+            E::InvalidHexColor { .. } => 6,
+            E::InvalidFamilyName { .. } => 7,
+            E::InvalidDisplayName { .. } => 8,
+            E::InvalidEmail { .. } => 9,
+            E::InvalidRelationship { .. } => 10,
+            E::InvalidInviteTtl { .. } => 11,
+            E::FamilyNotFound { .. } => 12,
+            E::FamilyDeleted => 13,
+            E::DuplicateOwner => 14,
+            E::MemberAlreadyExists { .. } => 15,
+            E::MemberNotFound { .. } => 16,
+            E::UserNotInFamily { .. } => 17,
+            E::CannotRemoveOwner => 18,
+            E::InviteTokenNotFound => 19,
+            E::TokenExpired => 20,
+            E::TokenAlreadyUsed => 21,
+            E::InvalidAccountName { .. } => 22,
+            E::InvalidBankName { .. } => 23,
+            E::InvalidLastFour { .. } => 24,
+            E::AccountNotFound { .. } => 25,
+            E::AccountDeleted { .. } => 26,
+            E::CreditLimitNotAllowed { .. } => 27,
+            E::InvalidCategoryName { .. } => 28,
+            E::InvalidCategoryIcon { .. } => 29,
+            E::InvalidTag { .. } => 30,
+            E::TooManyTags { .. } => 31,
+            E::InvalidDescription { .. } => 32,
+            E::CategoryNotFound { .. } => 33,
+            E::CategoryDeleted { .. } => 34,
+            E::CannotModifySystemCategory { .. } => 35,
+            E::CategoryKindMismatch { .. } => 36,
+            E::TransactionNotFound { .. } => 37,
+            E::TransactionDeleted { .. } => 38,
+            E::TransactionAlreadyAmended { .. } => 39,
+            E::CannotAmendReversal => 40,
+            E::SameAccountTransfer { .. } => 41,
+            E::InvalidCashWithdrawalAccounts => 42,
+            E::CrossCurrencyDestinationRequired => 43,
+            E::SameCurrencyDestinationForbidden => 44,
+            E::IdempotencyConflict { .. } => 45,
+            E::InvalidPaymentSplit { .. } => 46,
+            E::InsufficientRole { .. } => 47,
+            E::InvariantViolation { .. } => 48,
+            E::Internal { .. } => 49,
+        }
+    }
+
+    fn clone_domain_error(err: &DomainError) -> DomainError {
+        use DomainError as E;
+        match err {
+            E::CurrencyMismatch { expected, actual } => E::CurrencyMismatch {
+                expected: expected.clone(),
+                actual: actual.clone(),
+            },
+            E::NegativeAmount { amount } => E::NegativeAmount { amount: *amount },
+            E::NonPositiveAmount { amount } => E::NonPositiveAmount { amount: *amount },
+            E::ArithmeticOverflow { operation } => E::ArithmeticOverflow { operation },
+            E::InvalidCurrencyCode { reason } => E::InvalidCurrencyCode {
+                reason: reason.clone(),
+            },
+            E::InvalidYearMonth { reason } => E::InvalidYearMonth {
+                reason: reason.clone(),
+            },
+            E::InvalidHexColor { reason } => E::InvalidHexColor {
+                reason: reason.clone(),
+            },
+            E::InvalidFamilyName { reason } => E::InvalidFamilyName {
+                reason: reason.clone(),
+            },
+            E::InvalidDisplayName { reason } => E::InvalidDisplayName {
+                reason: reason.clone(),
+            },
+            E::InvalidEmail { reason } => E::InvalidEmail {
+                reason: reason.clone(),
+            },
+            E::InvalidRelationship { reason } => E::InvalidRelationship {
+                reason: reason.clone(),
+            },
+            E::InvalidInviteTtl { reason } => E::InvalidInviteTtl {
+                reason: reason.clone(),
+            },
+            E::FamilyNotFound { family_id } => E::FamilyNotFound {
+                family_id: *family_id,
+            },
+            E::FamilyDeleted => E::FamilyDeleted,
+            E::DuplicateOwner => E::DuplicateOwner,
+            E::MemberAlreadyExists { user_id } => E::MemberAlreadyExists { user_id: *user_id },
+            E::MemberNotFound { member_id } => E::MemberNotFound {
+                member_id: *member_id,
+            },
+            E::UserNotInFamily { user_id } => E::UserNotInFamily { user_id: *user_id },
+            E::CannotRemoveOwner => E::CannotRemoveOwner,
+            E::InviteTokenNotFound => E::InviteTokenNotFound,
+            E::TokenExpired => E::TokenExpired,
+            E::TokenAlreadyUsed => E::TokenAlreadyUsed,
+            E::InvalidAccountName { reason } => E::InvalidAccountName {
+                reason: reason.clone(),
+            },
+            E::InvalidBankName { reason } => E::InvalidBankName {
+                reason: reason.clone(),
+            },
+            E::InvalidLastFour { reason } => E::InvalidLastFour {
+                reason: reason.clone(),
+            },
+            E::AccountNotFound { account_id } => E::AccountNotFound {
+                account_id: *account_id,
+            },
+            E::AccountDeleted { account_id } => E::AccountDeleted {
+                account_id: *account_id,
+            },
+            E::CreditLimitNotAllowed { kind } => E::CreditLimitNotAllowed { kind: *kind },
+            E::InvalidCategoryName { reason } => E::InvalidCategoryName {
+                reason: reason.clone(),
+            },
+            E::InvalidCategoryIcon { reason } => E::InvalidCategoryIcon {
+                reason: reason.clone(),
+            },
+            E::InvalidTag { reason } => E::InvalidTag {
+                reason: reason.clone(),
+            },
+            E::TooManyTags { max } => E::TooManyTags { max: *max },
+            E::InvalidDescription { reason } => E::InvalidDescription {
+                reason: reason.clone(),
+            },
+            E::CategoryNotFound { category_id } => E::CategoryNotFound {
+                category_id: *category_id,
+            },
+            E::CategoryDeleted { category_id } => E::CategoryDeleted {
+                category_id: *category_id,
+            },
+            E::CannotModifySystemCategory { category_id } => E::CannotModifySystemCategory {
+                category_id: *category_id,
+            },
+            E::CategoryKindMismatch { expected, actual } => E::CategoryKindMismatch {
+                expected: expected.clone(),
+                actual: actual.clone(),
+            },
+            E::TransactionNotFound { transaction_id } => E::TransactionNotFound {
+                transaction_id: *transaction_id,
+            },
+            E::TransactionDeleted { transaction_id } => E::TransactionDeleted {
+                transaction_id: *transaction_id,
+            },
+            E::TransactionAlreadyAmended { transaction_id } => E::TransactionAlreadyAmended {
+                transaction_id: *transaction_id,
+            },
+            E::CannotAmendReversal => E::CannotAmendReversal,
+            E::SameAccountTransfer { account_id } => E::SameAccountTransfer {
+                account_id: *account_id,
+            },
+            E::InvalidCashWithdrawalAccounts => E::InvalidCashWithdrawalAccounts,
+            E::CrossCurrencyDestinationRequired => E::CrossCurrencyDestinationRequired,
+            E::SameCurrencyDestinationForbidden => E::SameCurrencyDestinationForbidden,
+            E::IdempotencyConflict { idempotency_key } => E::IdempotencyConflict {
+                idempotency_key: *idempotency_key,
+            },
+            E::InvalidPaymentSplit {
+                principal,
+                interest,
+                total,
+            } => E::InvalidPaymentSplit {
+                principal: *principal,
+                interest: *interest,
+                total: *total,
+            },
+            E::InsufficientRole { role } => E::InsufficientRole { role: *role },
+            E::InvariantViolation { message } => E::InvariantViolation {
+                message: message.clone(),
+            },
+            E::Internal { message } => E::Internal {
+                message: message.clone(),
+            },
+        }
     }
 
     #[tokio::test]
@@ -383,9 +653,19 @@ mod tests {
             ),
             (E::ArithmeticOverflow { operation: "money addition" }, "ARITHMETIC_OVERFLOW"),
             (E::InvalidCurrencyCode { reason: r("3 chars") }, "INVALID_CURRENCY_CODE"),
+            (E::InvalidFamilyName { reason: r("empty") }, "INVALID_FAMILY_NAME"),
+            (E::InvalidDisplayName { reason: r("empty") }, "INVALID_DISPLAY_NAME"),
             (E::InvalidEmail { reason: r("bad") }, "INVALID_EMAIL"),
             (E::InvalidRelationship { reason: r("empty") }, "INVALID_RELATIONSHIP"),
             (E::InvalidInviteTtl { reason: r("<= 0") }, "INVALID_INVITE_TTL"),
+            (
+                E::InvalidPaymentSplit {
+                    principal: Money::from_str_parts("1", "USD").unwrap().amount(),
+                    interest: Money::from_str_parts("1", "USD").unwrap().amount(),
+                    total: Money::from_str_parts("10", "USD").unwrap().amount(),
+                },
+                "INVALID_PAYMENT_SPLIT",
+            ),
         ]
     }
 
