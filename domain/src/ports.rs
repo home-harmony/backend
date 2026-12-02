@@ -166,7 +166,16 @@ pub trait PaymentAccountRepository: Send + Sync {
         F: Fn(&mut PaymentAccount) -> Result<(T, Vec<DomainEvent>), DomainError> + Send + Sync;
 }
 
-/// Persistence port for immutable month-end [`AccountBalanceSnapshot`] projections.
+/// Controls which months [`AccountSnapshotRepository::rebuild_forward`] targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebuildScope {
+    /// Rebuild existing snapshots `>= from_month` only (no-op if none exist).
+    ExistingOnly,
+    /// Rebuild existing snapshots `>= from_month` and also create/update `from_month` itself.
+    CloseMonth,
+}
+
+/// Persistence port for watermarked month-end [`AccountBalanceSnapshot`] projections.
 pub trait AccountSnapshotRepository: Send + Sync {
     /// Returns the most recent snapshot for `account_id` in `family_id`, if any.
     fn find_latest(
@@ -195,11 +204,34 @@ pub trait AccountSnapshotRepository: Send + Sync {
     ) -> impl Future<Output = Result<Vec<AccountBalanceSnapshot>, DomainError>> + Send;
 
     /// Persists a month-end [`AccountBalanceSnapshot`] idempotently (upserting on
-    /// `(account_id, year_month)`).
+    /// `(account_id, year_month)`), returning the persisted row with its stored `id`.
     fn upsert(
         &self,
         snapshot: &AccountBalanceSnapshot,
-    ) -> impl Future<Output = Result<(), DomainError>> + Send;
+    ) -> impl Future<Output = Result<AccountBalanceSnapshot, DomainError>> + Send;
+
+    /// Rebuilds snapshots forward in one OCC-retried transaction from the full ledger visible at
+    /// `as_of = now - WATERMARK_LAG`, returning the persisted snapshots in chronological order.
+    fn rebuild_forward<F>(
+        &self,
+        family_id: FamilyId,
+        account_id: AccountId,
+        from_month: YearMonth,
+        scope: RebuildScope,
+        now: DateTime<Utc>,
+        build: F,
+    ) -> impl Future<Output = Result<Vec<AccountBalanceSnapshot>, DomainError>> + Send
+    where
+        F: Fn(
+                &PaymentAccount,
+                YearMonth,
+                YearMonth,
+                &[LedgerMovement],
+                DateTime<Utc>,
+                DateTime<Utc>,
+            ) -> Result<(Vec<AccountBalanceSnapshot>, Vec<DomainEvent>), DomainError>
+            + Send
+            + Sync;
 }
 
 /// Outbound port for publishing committed [`DomainEvent`]s to EventBridge (ADR-0017).
@@ -221,14 +253,38 @@ pub struct AccountAccess {
     pub is_deleted: bool,
 }
 
-/// Read-only active ledger movement projection consumed by `accounts_service` to derive balances.
+/// Read-only ledger movement projection consumed by balance derivation and snapshot computation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerMovement {
     pub occurred_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub deleted_at: Option<DateTime<Utc>>,
     pub source_account_id: Option<AccountId>,
     pub destination_account_id: Option<AccountId>,
     pub amount: PositiveMoney,
     pub destination_amount: Option<PositiveMoney>,
+}
+
+/// Consistent single-transaction read of an account's latest snapshot and adjustment movements.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BalanceInputs {
+    pub latest_snapshot: Option<AccountBalanceSnapshot>,
+    pub movements: Vec<LedgerMovement>,
+}
+
+/// Account whose latest snapshot has unabsorbed rows under watermark terms (b) or (c).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleSnapshotAccount {
+    pub family_id: FamilyId,
+    pub account_id: AccountId,
+    pub earliest_affected_occurred_at: DateTime<Utc>,
+}
+
+/// Active account target returned for scheduled month-end snapshot close.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveAccountTarget {
+    pub family_id: FamilyId,
+    pub account_id: AccountId,
 }
 
 /// Read-only port verifying account existence, ownership, kind, currency, and soft-delete state.
@@ -241,7 +297,30 @@ pub trait AccountAccessReader: Send + Sync {
     ) -> impl Future<Output = Result<Option<AccountAccess>, DomainError>> + Send;
 }
 
-/// Read-only port listing active (`deleted_at IS NULL`) ledger movements affecting an account.
+/// Read-only port fetching the latest snapshot and movements in one consistent `BEGIN READ ONLY` tx.
+pub trait AccountBalanceReader: Send + Sync {
+    /// Reads the latest snapshot and all movements needed by the watermark balance formula (`R10`).
+    fn read_balance_inputs(
+        &self,
+        family_id: FamilyId,
+        account_id: AccountId,
+    ) -> impl Future<Output = Result<BalanceInputs, DomainError>> + Send;
+}
+
+/// Read-only port supporting `snapshot_worker` nightly sweep and month-end close schedules.
+pub trait SnapshotMaintenanceReader: Send + Sync {
+    /// Finds accounts whose latest snapshot has non-empty watermark terms (b) or (c).
+    fn find_stale_snapshot_accounts(
+        &self,
+    ) -> impl Future<Output = Result<Vec<StaleSnapshotAccount>, DomainError>> + Send;
+
+    /// Lists every active account in every active family for scheduled month-end close.
+    fn list_active_accounts_for_close(
+        &self,
+    ) -> impl Future<Output = Result<Vec<ActiveAccountTarget>, DomainError>> + Send;
+}
+
+/// Read-only port listing ledger movements affecting an account.
 pub trait AccountLedgerDeltaReader: Send + Sync {
     /// Returns active movements referencing `account_id` where
     /// `occurred_at > after_exclusive` (if `Some`) and `occurred_at <= through_inclusive` (if `Some`).
@@ -251,6 +330,16 @@ pub trait AccountLedgerDeltaReader: Send + Sync {
         account_id: AccountId,
         after_exclusive: Option<DateTime<Utc>>,
         through_inclusive: Option<DateTime<Utc>>,
+    ) -> impl Future<Output = Result<Vec<LedgerMovement>, DomainError>> + Send;
+
+    /// Returns movements referencing `account_id` with `occurred_at <= through_inclusive` that are
+    /// visible at watermark `as_of` (`created_at <= as_of AND (deleted_at IS NULL OR deleted_at > as_of)`).
+    fn list_movements_visible_at(
+        &self,
+        family_id: FamilyId,
+        account_id: AccountId,
+        through_inclusive: DateTime<Utc>,
+        as_of: DateTime<Utc>,
     ) -> impl Future<Output = Result<Vec<LedgerMovement>, DomainError>> + Send;
 }
 
@@ -392,9 +481,9 @@ pub trait TransactionRepository: Send + Sync {
             + Send
             + Sync;
 
-    /// Atomically verifies idempotency, locks the target transaction (`FOR UPDATE`) and
-    /// referenced accounts/category (`FOR KEY SHARE`), invokes `build`, and inserts both the
-    /// `Reversal` and `Corrected` rows inside an OCC-retried transaction.
+    /// Atomically verifies idempotency, locks the target transaction (`FOR UPDATE`), original
+    /// accounts, and corrected accounts/category (`FOR KEY SHARE`), invokes `build`, and inserts
+    /// both the `Reversal` and `Corrected` rows inside an OCC-retried transaction.
     ///
     /// Returns [`DomainError::TransactionNotFound`] when `target_id` does not exist in `family_id`.
     /// `build` may execute more than once on OCC retry, so it must be pure with respect to
@@ -415,13 +504,15 @@ pub trait TransactionRepository: Send + Sync {
         F: Fn(
                 &Transaction,
                 bool,
+                &[AccountAccess],
                 &RecordTransactionContext,
             ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError>
             + Send
             + Sync;
 
-    /// Atomically locks the target transaction (`FOR UPDATE`), checks whether it has already been
-    /// amended, invokes `op(&mut tx, is_already_amended)`, and persists `deleted_at` inside an
+    /// Atomically locks the target transaction (`FOR UPDATE`) and its touched accounts
+    /// (`FOR KEY SHARE`), checks whether it has already been amended, invokes
+    /// `op(&mut tx, is_already_amended, &original_accounts)`, and persists `deleted_at` inside an
     /// OCC-retried transaction.
     ///
     /// Returns [`DomainError::TransactionNotFound`] when `target_id` does not exist in `family_id`.
@@ -434,5 +525,7 @@ pub trait TransactionRepository: Send + Sync {
         op: F,
     ) -> impl Future<Output = Result<Vec<DomainEvent>, DomainError>> + Send
     where
-        F: Fn(&mut Transaction, bool) -> Result<Vec<DomainEvent>, DomainError> + Send + Sync;
+        F: Fn(&mut Transaction, bool, &[AccountAccess]) -> Result<Vec<DomainEvent>, DomainError>
+            + Send
+            + Sync;
 }

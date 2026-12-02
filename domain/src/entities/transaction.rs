@@ -14,9 +14,12 @@
 //! - `CashWithdrawal` requires a non-`Cash` source account and a `Cash` destination account (`LD-07`).
 //! - Cross-currency movements expose pure `implied_rate` and `fx_spread` calculations (`LD-10`).
 //! - Amendments leave the original active (`deleted_at == None`) and produce an atomic
-//!   `(Reversal, Corrected)` pair with deterministic `Reversal.id < Corrected.id` (`LD-13`–`LD-15`, `LD-17`).
+//!   `(Reversal, Corrected)` pair with deterministic `Reversal.id < Corrected.id`; the `Reversal`
+//!   inherits `original.occurred_at` and `original.category_id` (`LD-13`–`LD-15`, `LD-17`, `LD-19`).
 //! - Soft-deletion sets `deleted_at` on active un-amended non-reversal rows (`LD-16`, `LD-17`).
-//! - Idempotent replay verifies exact normalized payload equality (`LD-18`).
+//! - Callers without `RecordAnyTransaction` may amend or delete only transactions they recorded
+//!   whose touched original accounts are all owned by the caller (`LD-21`).
+//! - Idempotent replay verifies caller `recorded_by` and normalized payload equality (`LD-18`, `LD-22`).
 
 use std::collections::BTreeMap;
 
@@ -117,11 +120,12 @@ pub struct RecordTransferParams<'a> {
 pub type RecordCashWithdrawalParams<'a> = RecordTransferParams<'a>;
 
 /// Parameters for amending an existing active [`Transaction`] via an atomic
-/// `Reversal` + `Corrected` pair (`LD-13`–`LD-15`, `LD-17`).
+/// `Reversal` + `Corrected` pair (`LD-13`–`LD-15`, `LD-17`, `LD-19`, `LD-21`).
 #[derive(Debug, Clone)]
 pub struct AmendTransactionParams<'a> {
     pub original: &'a Transaction,
     pub is_already_amended: bool,
+    pub original_accounts: &'a [AccountAccess],
     pub caller_member_id: MemberId,
     pub caller_role: Role,
     pub caller_permissions: &'a [Permission],
@@ -145,9 +149,10 @@ pub struct AmendedPair {
     pub corrected: Transaction,
 }
 
-/// Normalized request payload fields compared during idempotent replay verification (`LD-18`).
+/// Normalized request payload and caller identity compared during idempotent replay (`LD-18`, `LD-22`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionIdempotencyPayload {
+    pub recorded_by: MemberId,
     pub kind: TransactionKind,
     pub amount: PositiveMoney,
     pub destination_amount: Option<PositiveMoney>,
@@ -227,7 +232,7 @@ impl Transaction {
             occurred_at: normalize_timestamp(params.occurred_at),
             created_at: normalize_timestamp(params.created_at),
             idempotency_key: params.idempotency_key,
-            deleted_at: params.deleted_at,
+            deleted_at: params.deleted_at.map(normalize_timestamp),
         }
     }
 
@@ -342,7 +347,7 @@ impl Transaction {
     }
 
     /// Amends an active, un-amended non-reversal transaction using `Utc::now()` as `created_at`
-    /// (`LD-13`–`LD-15`, `LD-17`).
+    /// (`LD-13`–`LD-15`, `LD-17`, `LD-19`, `LD-21`).
     pub fn amend(
         params: AmendTransactionParams<'_>,
     ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError> {
@@ -350,8 +355,9 @@ impl Transaction {
     }
 
     /// Amends an active, un-amended non-reversal transaction at an explicit `now` timestamp,
-    /// leaving `original` untouched and returning an atomic `(Reversal, Corrected)` pair
-    /// (`LD-13`–`LD-15`, `LD-17`).
+    /// leaving `original` untouched and returning an atomic `(Reversal, Corrected)` pair.
+    /// The `Reversal` inherits `original.occurred_at` and `original.category_id`, while
+    /// `Corrected` uses the client's `occurred_at` (`LD-13`–`LD-15`, `LD-17`, `LD-19`, `LD-21`).
     pub fn amend_at(
         params: AmendTransactionParams<'_>,
         now: DateTime<Utc>,
@@ -359,26 +365,34 @@ impl Transaction {
         guard_mutable_target(
             params.original,
             params.is_already_amended,
+            params.original_accounts,
             params.caller_member_id,
             params.caller_role,
             params.caller_permissions,
         )?;
         let validated = validate_corrected_payload(&params)?;
         let (reversal_id, corrected_id) = mint_ordered_transaction_ids();
-        let occurred_at = normalize_timestamp(params.occurred_at);
+        let reversal_occurred_at = normalize_timestamp(params.original.occurred_at);
+        let corrected_occurred_at = normalize_timestamp(params.occurred_at);
         let created_at = normalize_timestamp(now);
-        let original_id = params.original.id;
+        let original = params.original;
         let reversal = build_reversal_transaction(
             reversal_id,
-            params.original,
+            original,
             params.caller_member_id,
             params.idempotency_key,
-            occurred_at,
+            reversal_occurred_at,
             created_at,
         );
-        let (corrected, recorded_event) =
-            build_corrected_transaction(corrected_id, params, validated, occurred_at, created_at);
-        let reversed_event = build_reversed_event(&reversal, corrected.id, original_id);
+        let (corrected, recorded_event) = build_corrected_transaction(
+            corrected_id,
+            params,
+            validated,
+            corrected_occurred_at,
+            created_at,
+        );
+        let reversed_event =
+            build_reversed_event(original, &reversal, corrected.id, corrected_occurred_at);
         Ok((
             AmendedPair {
                 reversal,
@@ -389,36 +403,40 @@ impl Transaction {
     }
 
     /// Soft-deletes this active, un-amended non-reversal transaction using `Utc::now()`
-    /// (`LD-16`, `LD-17`).
+    /// (`LD-16`, `LD-17`, `LD-21`, `LD-23`).
     pub fn soft_delete(
         &mut self,
         caller_member_id: MemberId,
         caller_role: Role,
         caller_permissions: &[Permission],
         is_already_amended: bool,
+        original_accounts: &[AccountAccess],
     ) -> Result<Vec<DomainEvent>, DomainError> {
         self.soft_delete_at(
             caller_member_id,
             caller_role,
             caller_permissions,
             is_already_amended,
+            original_accounts,
             Utc::now(),
         )
     }
 
     /// Soft-deletes this active, un-amended non-reversal transaction at an explicit `now`
-    /// timestamp (`LD-16`, `LD-17`).
+    /// timestamp (`LD-16`, `LD-17`, `LD-21`, `LD-23`).
     pub fn soft_delete_at(
         &mut self,
         caller_member_id: MemberId,
         caller_role: Role,
         caller_permissions: &[Permission],
         is_already_amended: bool,
+        original_accounts: &[AccountAccess],
         now: DateTime<Utc>,
     ) -> Result<Vec<DomainEvent>, DomainError> {
         guard_mutable_target(
             self,
             is_already_amended,
+            original_accounts,
             caller_member_id,
             caller_role,
             caller_permissions,
@@ -428,8 +446,13 @@ impl Transaction {
         Ok(vec![DomainEvent::TransactionDeleted {
             family_id: self.family_id,
             transaction_id: self.id,
+            kind: self.kind,
+            amount: self.amount.clone(),
+            destination_amount: self.destination_amount.clone(),
+            category_id: self.category_id,
             source_account_id: self.source_account_id,
             destination_account_id: self.destination_account_id,
+            original_occurred_at: self.occurred_at,
             deleted_by: caller_member_id,
             occurred_at: deleted_at,
         }])
@@ -580,7 +603,8 @@ impl Transaction {
     }
 
     fn matches_idempotency_payload(&self, candidate: &TransactionIdempotencyPayload) -> bool {
-        self.kind == candidate.kind
+        self.recorded_by == candidate.recorded_by
+            && self.kind == candidate.kind
             && self.amount == candidate.amount
             && self.destination_amount == candidate.destination_amount
             && self.source_account_id == candidate.source_account_id
@@ -652,6 +676,7 @@ fn record_two_account_movement(
 fn guard_mutable_target(
     target: &Transaction,
     is_already_amended: bool,
+    target_accounts: &[AccountAccess],
     caller_member_id: MemberId,
     caller_role: Role,
     caller_permissions: &[Permission],
@@ -669,11 +694,18 @@ fn guard_mutable_target(
             transaction_id: target.id,
         });
     }
-    authorize_transaction_mutation(target, caller_member_id, caller_role, caller_permissions)
+    authorize_transaction_mutation(
+        target,
+        target_accounts,
+        caller_member_id,
+        caller_role,
+        caller_permissions,
+    )
 }
 
 fn authorize_transaction_mutation(
     target: &Transaction,
+    target_accounts: &[AccountAccess],
     caller_member_id: MemberId,
     caller_role: Role,
     caller_permissions: &[Permission],
@@ -682,10 +714,21 @@ fn authorize_transaction_mutation(
     if caller_role.has_permission(caller_permissions, Permission::RecordAnyTransaction) {
         return Ok(());
     }
-    if target.recorded_by == caller_member_id {
-        return Ok(());
+    if target.recorded_by != caller_member_id {
+        return Err(DomainError::InsufficientRole { role: caller_role });
     }
-    Err(DomainError::InsufficientRole { role: caller_role })
+    for account_id in [target.source_account_id, target.destination_account_id]
+        .into_iter()
+        .flatten()
+    {
+        let owns = target_accounts
+            .iter()
+            .any(|a| a.account_id == account_id && a.owner_member_id == caller_member_id);
+        if !owns {
+            return Err(DomainError::InsufficientRole { role: caller_role });
+        }
+    }
+    Ok(())
 }
 
 fn validate_corrected_payload(
@@ -981,7 +1024,7 @@ fn build_reversal_transaction(
         destination_amount,
         source_account_id: original.destination_account_id,
         destination_account_id: original.source_account_id,
-        category_id: None,
+        category_id: original.category_id,
         amendment_of_id: Some(original.id),
         tags: Vec::new(),
         description: None,
@@ -1029,19 +1072,24 @@ fn build_corrected_transaction(
 }
 
 fn build_reversed_event(
+    original: &Transaction,
     reversal: &Transaction,
     corrected_transaction_id: TransactionId,
-    amendment_of_id: TransactionId,
+    corrected_occurred_at: DateTime<Utc>,
 ) -> DomainEvent {
     DomainEvent::TransactionReversed {
         family_id: reversal.family_id,
         reversal_transaction_id: reversal.id,
         corrected_transaction_id,
-        amendment_of_id,
+        amendment_of_id: original.id,
+        original_kind: original.kind,
+        category_id: original.category_id,
         source_account_id: reversal.source_account_id,
         destination_account_id: reversal.destination_account_id,
         amount: reversal.amount.clone(),
         destination_amount: reversal.destination_amount.clone(),
+        original_occurred_at: reversal.occurred_at,
+        corrected_occurred_at,
         reversed_by: reversal.recorded_by,
         occurred_at: reversal.occurred_at,
     }
@@ -1296,9 +1344,10 @@ mod tests {
     }
 
     #[test]
-    fn verify_amendment_replay_checks_target_deleted_kind_and_payload() {
+    fn verify_amendment_replay_checks_target_deleted_kind_recorder_and_payload() {
         let original_id = TransactionId::now_v7();
         let other_original_id = TransactionId::now_v7();
+        let recorder_id = MemberId::new_v4();
         let account_id = AccountId::new_v4();
         let category_id = CategoryId::new_v4();
         let key = Uuid::new_v4();
@@ -1306,6 +1355,7 @@ mod tests {
         let amount = positive(dec!(65.00), "USD");
 
         let payload = TransactionIdempotencyPayload {
+            recorded_by: recorder_id,
             kind: TransactionKind::Expense,
             amount: amount.clone(),
             destination_amount: None,
@@ -1320,7 +1370,7 @@ mod tests {
         let corrected = Transaction::reconstitute(TransactionParams {
             id: TransactionId::now_v7(),
             family_id: FamilyId::new_v4(),
-            recorded_by: MemberId::new_v4(),
+            recorded_by: recorder_id,
             kind: TransactionKind::Expense,
             amount,
             destination_amount: None,

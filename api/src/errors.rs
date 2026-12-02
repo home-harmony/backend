@@ -142,6 +142,7 @@ fn domain_error_status_and_code(err: &DomainError) -> (StatusCode, &'static str)
         | E::InvalidBankName { .. }
         | E::InvalidLastFour { .. }
         | E::CreditLimitNotAllowed { .. }
+        | E::MonthNotClosed { .. }
         | E::InvalidCategoryName { .. }
         | E::InvalidCategoryIcon { .. }
         | E::InvalidTag { .. }
@@ -177,6 +178,7 @@ fn validation_error_code(err: &DomainError) -> (StatusCode, &'static str) {
         E::InvalidBankName { .. } => "INVALID_BANK_NAME",
         E::InvalidLastFour { .. } => "INVALID_LAST_FOUR",
         E::CreditLimitNotAllowed { .. } => "CREDIT_LIMIT_NOT_ALLOWED",
+        E::MonthNotClosed { .. } => "MONTH_NOT_CLOSED",
         E::InvalidCategoryName { .. } => "INVALID_CATEGORY_NAME",
         E::InvalidCategoryIcon { .. } => "INVALID_CATEGORY_ICON",
         E::InvalidTag { .. } => "INVALID_TAG",
@@ -273,7 +275,7 @@ mod tests {
                 assert_ne!(json["code"], "INVARIANT_VIOLATION");
             }
         }
-        assert_eq!(seen.len(), 50, "test must cover every DomainError variant");
+        assert_eq!(seen.len(), 51, "test must cover every DomainError variant");
     }
 
     fn assert_exhaustive_variant(err: &DomainError) -> usize {
@@ -307,6 +309,7 @@ mod tests {
             E::AccountNotFound { .. } => 25,
             E::AccountDeleted { .. } => 26,
             E::CreditLimitNotAllowed { .. } => 27,
+            E::MonthNotClosed { .. } => 50,
             E::InvalidCategoryName { .. } => 28,
             E::InvalidCategoryIcon { .. } => 29,
             E::InvalidTag { .. } => 30,
@@ -396,6 +399,9 @@ mod tests {
                 account_id: *account_id,
             },
             E::CreditLimitNotAllowed { kind } => E::CreditLimitNotAllowed { kind: *kind },
+            E::MonthNotClosed { year_month } => E::MonthNotClosed {
+                year_month: *year_month,
+            },
             E::InvalidCategoryName { reason } => E::InvalidCategoryName {
                 reason: reason.clone(),
             },
@@ -679,6 +685,12 @@ mod tests {
             (E::InvalidBankName { reason: r("bad") }, "INVALID_BANK_NAME"),
             (E::InvalidLastFour { reason: r("bad") }, "INVALID_LAST_FOUR"),
             (E::CreditLimitNotAllowed { kind: AccountKind::Cash }, "CREDIT_LIMIT_NOT_ALLOWED"),
+            (
+                E::MonthNotClosed {
+                    year_month: domain::value_objects::YearMonth::from_ym(2026, 12).unwrap(),
+                },
+                "MONTH_NOT_CLOSED",
+            ),
             (E::InvalidCategoryName { reason: r("bad") }, "INVALID_CATEGORY_NAME"),
             (E::InvalidCategoryIcon { reason: r("bad") }, "INVALID_CATEGORY_ICON"),
         ]

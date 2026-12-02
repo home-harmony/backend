@@ -10,8 +10,8 @@ pub mod payment_account;
 pub mod transaction;
 
 pub use account_balance_snapshot::{
-    compute_month_end_snapshot, derive_current_balance, AccountBalanceSnapshot,
-    AccountBalanceSnapshotParams,
+    AccountBalanceSnapshot, AccountBalanceSnapshotParams, WATERMARK_LAG,
+    compute_snapshots_forward, derive_current_balance, ensure_month_closed,
 };
 pub use category::{Category, CategoryParams, CreateCategoryParams, UpdateCategoryParams};
 pub use family::{

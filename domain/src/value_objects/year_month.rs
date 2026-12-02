@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::errors::DomainError;
@@ -34,6 +34,31 @@ impl YearMonth {
             return Err(invalid_ym());
         }
         Ok(Self { year, month })
+    }
+
+    /// Extracts the UTC calendar [`YearMonth`] from a [`DateTime<Utc>`].
+    pub fn from_utc(ts: DateTime<Utc>) -> Result<Self, DomainError> {
+        Self::from_ym(ts.year(), ts.month())
+    }
+
+    /// Returns the immediately following calendar month.
+    pub fn next_month(self) -> Result<Self, DomainError> {
+        let (next_year, next_month) = if self.month == 12 {
+            (self.year + 1, 1)
+        } else {
+            (self.year, self.month + 1)
+        };
+        Self::from_ym(next_year, next_month)
+    }
+
+    /// Returns the immediately preceding calendar month.
+    pub fn prev_month(self) -> Result<Self, DomainError> {
+        let (prev_year, prev_month) = if self.month == 1 {
+            (self.year - 1, 12)
+        } else {
+            (self.year, self.month - 1)
+        };
+        Self::from_ym(prev_year, prev_month)
     }
 
     /// Returns the 4-digit year (`1970..=9999`).
