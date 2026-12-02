@@ -1,7 +1,10 @@
 //! Shared Layer 2b HTTP test harness and in-memory fakes for `accounts_service`.
 #![allow(dead_code)]
 
-use std::{collections::{BTreeSet, HashMap}, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -787,20 +790,52 @@ pub fn soft_delete_seed(account: &mut PaymentAccount, owner: &TestActor) -> Resu
     Ok(())
 }
 
-pub fn get_req(uri: &str, user_id: Option<UserId>, family_header: Option<&str>) -> Result<Request<Body>> {
+pub fn get_req(
+    uri: &str,
+    user_id: Option<UserId>,
+    family_header: Option<&str>,
+) -> Result<Request<Body>> {
     request_with_auth(Method::GET, uri, user_id, family_header, None)
 }
 
-pub fn post_req(uri: &str, user_id: UserId, family_header: &str, body: &str) -> Result<Request<Body>> {
-    request_with_auth(Method::POST, uri, Some(user_id), Some(family_header), Some(body))
+pub fn post_req(
+    uri: &str,
+    user_id: UserId,
+    family_header: &str,
+    body: &str,
+) -> Result<Request<Body>> {
+    request_with_auth(
+        Method::POST,
+        uri,
+        Some(user_id),
+        Some(family_header),
+        Some(body),
+    )
 }
 
-pub fn put_req(uri: &str, user_id: UserId, family_header: &str, body: &str) -> Result<Request<Body>> {
-    request_with_auth(Method::PUT, uri, Some(user_id), Some(family_header), Some(body))
+pub fn put_req(
+    uri: &str,
+    user_id: UserId,
+    family_header: &str,
+    body: &str,
+) -> Result<Request<Body>> {
+    request_with_auth(
+        Method::PUT,
+        uri,
+        Some(user_id),
+        Some(family_header),
+        Some(body),
+    )
 }
 
 pub fn delete_req(uri: &str, user_id: UserId, family_header: &str) -> Result<Request<Body>> {
-    request_with_auth(Method::DELETE, uri, Some(user_id), Some(family_header), None)
+    request_with_auth(
+        Method::DELETE,
+        uri,
+        Some(user_id),
+        Some(family_header),
+        None,
+    )
 }
 
 pub fn request_with_auth(
@@ -882,8 +917,14 @@ pub fn assert_security_headers(headers: &HeaderMap) -> Result<()> {
     let cache = headers
         .get(header::CACHE_CONTROL)
         .and_then(|v| v.to_str().ok());
-    anyhow::ensure!(nosniff == Some("nosniff"), "missing nosniff header: {nosniff:?}");
-    anyhow::ensure!(cache == Some("no-store"), "missing no-store header: {cache:?}");
+    anyhow::ensure!(
+        nosniff == Some("nosniff"),
+        "missing nosniff header: {nosniff:?}"
+    );
+    anyhow::ensure!(
+        cache == Some("no-store"),
+        "missing no-store header: {cache:?}"
+    );
     Ok(())
 }
 

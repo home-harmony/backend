@@ -195,18 +195,6 @@ enum TxFailure {
     Domain(DomainError),
 }
 
-impl From<sqlx::Error> for TxFailure {
-    fn from(err: sqlx::Error) -> Self {
-        Self::Db(err)
-    }
-}
-
-impl From<DomainError> for TxFailure {
-    fn from(err: DomainError) -> Self {
-        Self::Domain(err)
-    }
-}
-
 impl DsqlAccountBalanceReader {
     /// Creates a single-transaction balance input reader backed by `pool`.
     #[must_use]
@@ -237,6 +225,18 @@ impl DsqlAccountSnapshotRepository {
     #[must_use]
     pub fn with_occ_config(pool: PgPool, occ_config: OCCRetryConfig) -> Self {
         Self { pool, occ_config }
+    }
+}
+
+impl From<sqlx::Error> for TxFailure {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Db(err)
+    }
+}
+
+impl From<DomainError> for TxFailure {
+    fn from(err: DomainError) -> Self {
+        Self::Domain(err)
     }
 }
 
@@ -322,9 +322,10 @@ impl AccountLedgerDeltaReader for DsqlAccountLedgerDeltaReader {
             .await
             .map_err(|err| internal_err("Failed to begin read-only visible movements tx", err))?;
 
-        let rows = fetch_visible_movements(&mut tx, family_id, account_id, through_inclusive, as_of)
-            .await
-            .map_err(|err| internal_err("Failed to query visible ledger movements", err))?;
+        let rows =
+            fetch_visible_movements(&mut tx, family_id, account_id, through_inclusive, as_of)
+                .await
+                .map_err(|err| internal_err("Failed to query visible ledger movements", err))?;
 
         tx.commit()
             .await
@@ -445,7 +446,9 @@ impl AccountSnapshotRepository for DsqlAccountSnapshotRepository {
             + Sync,
     {
         retry_on_occ(&self.occ_config, || {
-            attempt_rebuild_forward(&self.pool, family_id, account_id, from_month, scope, now, &build)
+            attempt_rebuild_forward(
+                &self.pool, family_id, account_id, from_month, scope, now, &build,
+            )
         })
         .await
         .map_err(|err| internal_err("Failed to rebuild AccountBalanceSnapshots forward", err))?
@@ -460,10 +463,11 @@ impl SnapshotMaintenanceReader for DsqlAccountSnapshotRepository {
             .await
             .map_err(|err| internal_err("Failed to begin read-only stale snapshot scan tx", err))?;
 
-        let latest_rows = sqlx::query_as::<_, LatestSnapshotMetaRow>(SELECT_LATEST_SNAPSHOT_PER_ACCOUNT_SQL)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|err| internal_err("Failed to list latest snapshots per account", err))?;
+        let latest_rows =
+            sqlx::query_as::<_, LatestSnapshotMetaRow>(SELECT_LATEST_SNAPSHOT_PER_ACCOUNT_SQL)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|err| internal_err("Failed to list latest snapshots per account", err))?;
 
         let mut stale = Vec::new();
         for row in latest_rows {
@@ -472,18 +476,22 @@ impl SnapshotMaintenanceReader for DsqlAccountSnapshotRepository {
             }
         }
 
-        tx.commit()
-            .await
-            .map_err(|err| internal_err("Failed to commit read-only stale snapshot scan tx", err))?;
+        tx.commit().await.map_err(|err| {
+            internal_err("Failed to commit read-only stale snapshot scan tx", err)
+        })?;
         Ok(stale)
     }
 
-    async fn list_active_accounts_for_close(&self) -> Result<Vec<ActiveAccountTarget>, DomainError> {
+    async fn list_active_accounts_for_close(
+        &self,
+    ) -> Result<Vec<ActiveAccountTarget>, DomainError> {
         let mut tx = self
             .pool
             .begin_with("BEGIN READ ONLY")
             .await
-            .map_err(|err| internal_err("Failed to begin read-only active accounts close tx", err))?;
+            .map_err(|err| {
+                internal_err("Failed to begin read-only active accounts close tx", err)
+            })?;
 
         let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(SELECT_ACTIVE_ACCOUNTS_FOR_CLOSE_SQL)
             .fetch_all(&mut *tx)
@@ -647,8 +655,10 @@ where
     ) -> Result<(Vec<AccountBalanceSnapshot>, Vec<DomainEvent>), DomainError>,
 {
     let mut tx = pool.begin().await?;
-    let result =
-        run_rebuild_forward(&mut tx, family_id, account_id, from_month, scope, now, build).await;
+    let result = run_rebuild_forward(
+        &mut tx, family_id, account_id, from_month, scope, now, build,
+    )
+    .await;
     match result {
         Ok(snaps) => {
             tx.commit().await?;
@@ -689,9 +699,14 @@ where
         return Ok(Vec::new());
     };
     let as_of = now - WATERMARK_LAG;
-    let movement_rows =
-        fetch_visible_movements(conn, family_id, account_id, last_month.end_of_month_utc(), as_of)
-            .await?;
+    let movement_rows = fetch_visible_movements(
+        conn,
+        family_id,
+        account_id,
+        last_month.end_of_month_utc(),
+        as_of,
+    )
+    .await?;
     let movements: Vec<LedgerMovement> = movement_rows
         .into_iter()
         .map(reconstitute_movement)
@@ -728,8 +743,9 @@ async fn load_existing_snapshot_months(
     raw_months
         .into_iter()
         .map(|raw| {
-            YearMonth::try_new(raw.trim())
-                .map_err(|err| TxFailure::Domain(internal_err("Invalid persisted snapshot year_month", err)))
+            YearMonth::try_new(raw.trim()).map_err(|err| {
+                TxFailure::Domain(internal_err("Invalid persisted snapshot year_month", err))
+            })
         })
         .collect()
 }
@@ -814,15 +830,17 @@ fn parse_optional_destination_amount(
 ) -> Result<Option<PositiveMoney>, DomainError> {
     match (value, currency) {
         (Some(amount), Some(raw_currency)) => {
-            let code = CurrencyCode::try_new(raw_currency.trim())
-                .map_err(|err| internal_err("Invalid persisted destination_amount_currency", err))?;
+            let code = CurrencyCode::try_new(raw_currency.trim()).map_err(|err| {
+                internal_err("Invalid persisted destination_amount_currency", err)
+            })?;
             let money = PositiveMoney::new(amount, code)
                 .map_err(|err| internal_err("Invalid persisted destination_amount_value", err))?;
             Ok(Some(money))
         }
         (None, None) => Ok(None),
         _ => Err(DomainError::Internal {
-            message: "Corrupt persisted destination_amount columns on ledger_transactions".to_owned(),
+            message: "Corrupt persisted destination_amount columns on ledger_transactions"
+                .to_owned(),
         }),
     }
 }
@@ -895,11 +913,17 @@ mod tests {
         assert_eq!(movement.amount.currency().as_str(), "MDL");
         assert_eq!(movement.amount.amount(), Decimal::new(380000, 2));
         assert_eq!(
-            movement.destination_amount.as_ref().map(|m| m.currency().as_str()),
+            movement
+                .destination_amount
+                .as_ref()
+                .map(|m| m.currency().as_str()),
             Some("EUR")
         );
         assert_eq!(
-            movement.destination_amount.as_ref().map(PositiveMoney::amount),
+            movement
+                .destination_amount
+                .as_ref()
+                .map(PositiveMoney::amount),
             Some(Decimal::new(20000, 2))
         );
 
@@ -1003,12 +1027,8 @@ mod tests {
     #[test]
     fn build_list_snapshots_query_uses_keyset_pagination_and_never_offset() {
         let cursor = YearMonth::from_ym(2026, 10).expect("valid year month");
-        let with_cursor = build_list_snapshots_query(
-            FamilyId::new_v4(),
-            AccountId::new_v4(),
-            Some(cursor),
-            99,
-        );
+        let with_cursor =
+            build_list_snapshots_query(FamilyId::new_v4(), AccountId::new_v4(), Some(cursor), 99);
         let sql_str = with_cursor.sql();
         let sql = sql_str.as_str();
         assert!(!sql.contains("OFFSET"));

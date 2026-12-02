@@ -8,8 +8,7 @@ use serde_json::Value;
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
 use infrastructure::{
-    db::pool::create_service_pool,
-    events::EventBridgePublisher,
+    db::pool::create_service_pool, events::EventBridgePublisher,
     repositories::DsqlAccountSnapshotRepository,
 };
 use snapshot_worker::{WorkerDeps, WorkerOutput, handle_payload};

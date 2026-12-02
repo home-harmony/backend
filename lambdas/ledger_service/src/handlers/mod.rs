@@ -125,9 +125,19 @@ mod tests {
 
     #[test]
     fn parse_numeric_19_4_rejects_overflow_excessive_scale_and_garbage() {
-        for raw in ["1000000000000000", "-1000000000000000", "0.00001", "10.12345", "abc", ""] {
+        for raw in [
+            "1000000000000000",
+            "-1000000000000000",
+            "0.00001",
+            "10.12345",
+            "abc",
+            "",
+        ] {
             let err = parse_numeric_19_4(raw, "amount").unwrap_err();
-            assert!(matches!(err, DomainError::InvariantViolation { .. }), "raw={raw}");
+            assert!(
+                matches!(err, DomainError::InvariantViolation { .. }),
+                "raw={raw}"
+            );
         }
     }
 }

@@ -374,7 +374,8 @@ mod tests {
             "CREATE UNIQUE INDEX idx_b ON tbl (col);"
         );
 
-        let alter = "ALTER TABLE ASYNC family_members VALIDATE CONSTRAINT family_members_role_check;";
+        let alter =
+            "ALTER TABLE ASYNC family_members VALIDATE CONSTRAINT family_members_role_check;";
         assert_eq!(
             rewrite_sql_for_postgres(alter),
             "ALTER TABLE family_members VALIDATE CONSTRAINT family_members_role_check;"

@@ -411,10 +411,7 @@ fn push_list_filters(qb: &mut QueryBuilder<Postgres>, filter: &TransactionListFi
     }
 }
 
-fn push_audit_and_member_scope(
-    qb: &mut QueryBuilder<Postgres>,
-    filter: &TransactionListFilter,
-) {
+fn push_audit_and_member_scope(qb: &mut QueryBuilder<Postgres>, filter: &TransactionListFilter) {
     if !filter.include_audit {
         qb.push(
             " AND t.kind <> 'reversal' \
@@ -760,7 +757,9 @@ async fn load_amend_context(
         .collect();
     let category = lock_optional_category(conn, refs.family_id, refs.category_id).await?;
     let ctx = RecordTransactionContext {
-        source_account: refs.source_account_id.and_then(|id| locked.get(&id).cloned()),
+        source_account: refs
+            .source_account_id
+            .and_then(|id| locked.get(&id).cloned()),
         destination_account: refs
             .destination_account_id
             .and_then(|id| locked.get(&id).cloned()),

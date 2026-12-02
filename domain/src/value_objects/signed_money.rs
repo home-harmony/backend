@@ -115,12 +115,11 @@ impl SignedMoney {
 
     /// Negates this `SignedMoney` amount (`-amount`).
     pub fn negate(&self) -> Result<Self, DomainError> {
-        let amount = self
-            .amount
-            .checked_mul(Decimal::NEGATIVE_ONE)
-            .ok_or(DomainError::ArithmeticOverflow {
+        let amount = self.amount.checked_mul(Decimal::NEGATIVE_ONE).ok_or(
+            DomainError::ArithmeticOverflow {
                 operation: "signed money negation",
-            })?;
+            },
+        )?;
         Ok(Self {
             amount,
             currency: self.currency.clone(),

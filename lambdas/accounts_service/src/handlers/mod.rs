@@ -13,10 +13,7 @@ use rust_decimal::Decimal;
 
 use api::errors::ApiError;
 use domain::{
-    errors::DomainError,
-    events::DomainEvent,
-    ports::EventPublisher,
-    value_objects::AccountId,
+    errors::DomainError, events::DomainEvent, ports::EventPublisher, value_objects::AccountId,
 };
 
 pub use accounts::{delete_account, get_account, get_accounts, post_accounts, put_account};
@@ -112,9 +109,19 @@ mod tests {
 
     #[test]
     fn parse_numeric_19_4_rejects_overflow_excessive_scale_and_garbage() {
-        for raw in ["1000000000000000", "-1000000000000000", "0.00001", "10.12345", "abc", ""] {
+        for raw in [
+            "1000000000000000",
+            "-1000000000000000",
+            "0.00001",
+            "10.12345",
+            "abc",
+            "",
+        ] {
             let err = parse_numeric_19_4(raw, "opening_balance").unwrap_err();
-            assert!(matches!(err, DomainError::InvariantViolation { .. }), "raw={raw}");
+            assert!(
+                matches!(err, DomainError::InvariantViolation { .. }),
+                "raw={raw}"
+            );
         }
     }
 }

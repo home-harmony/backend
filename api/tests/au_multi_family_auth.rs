@@ -552,12 +552,7 @@ struct SignedClaims<'a> {
     email_verified: Option<bool>,
 }
 
-fn make_signed_id_token(
-    secret: &[u8],
-    iss: &str,
-    aud: &str,
-    exp: i64,
-) -> Result<String, String> {
+fn make_signed_id_token(secret: &[u8], iss: &str, aud: &str, exp: i64) -> Result<String, String> {
     let sub = UserId::new_v4().to_string();
     let claims = SignedClaims {
         sub: &sub,
@@ -576,25 +571,73 @@ fn make_signed_id_token(
 async fn au_09_claims_require_sub_supported_token_use_and_verified_id_email() {
     let sub = UserId::new_v4().to_string();
     let bad_cases = [
-        (HashMap::from([("sub".into(), "bad-uuid".into()), ("token_use".into(), "access".into())]), "INVALID_CLAIMS"),
-        (HashMap::from([("sub".into(), sub.clone())]), "INVALID_CLAIMS"),
-        (HashMap::from([("sub".into(), sub.clone()), ("token_use".into(), "refresh".into())]), "INVALID_CLAIMS"),
-        (HashMap::from([("sub".into(), sub.clone()), ("token_use".into(), "id".into()), ("email".into(), "a@b.com".into())]), "UNVERIFIED_EMAIL"),
-        (HashMap::from([("sub".into(), sub.clone()), ("token_use".into(), "id".into()), ("email".into(), "a@b.com".into()), ("email_verified".into(), "false".into())]), "UNVERIFIED_EMAIL"),
-        (HashMap::from([("sub".into(), sub.clone()), ("token_use".into(), "id".into()), ("email_verified".into(), "true".into()), ("email".into(), "not-an-email".into())]), "INVALID_CLAIMS"),
+        (
+            HashMap::from([
+                ("sub".into(), "bad-uuid".into()),
+                ("token_use".into(), "access".into()),
+            ]),
+            "INVALID_CLAIMS",
+        ),
+        (
+            HashMap::from([("sub".into(), sub.clone())]),
+            "INVALID_CLAIMS",
+        ),
+        (
+            HashMap::from([
+                ("sub".into(), sub.clone()),
+                ("token_use".into(), "refresh".into()),
+            ]),
+            "INVALID_CLAIMS",
+        ),
+        (
+            HashMap::from([
+                ("sub".into(), sub.clone()),
+                ("token_use".into(), "id".into()),
+                ("email".into(), "a@b.com".into()),
+            ]),
+            "UNVERIFIED_EMAIL",
+        ),
+        (
+            HashMap::from([
+                ("sub".into(), sub.clone()),
+                ("token_use".into(), "id".into()),
+                ("email".into(), "a@b.com".into()),
+                ("email_verified".into(), "false".into()),
+            ]),
+            "UNVERIFIED_EMAIL",
+        ),
+        (
+            HashMap::from([
+                ("sub".into(), sub.clone()),
+                ("token_use".into(), "id".into()),
+                ("email_verified".into(), "true".into()),
+                ("email".into(), "not-an-email".into()),
+            ]),
+            "INVALID_CLAIMS",
+        ),
     ];
     for (claims, expected_code) in bad_cases {
         let err = UserIdentity::from_claim_map(&claims).unwrap_err();
-        assert_problem_response(err.into_response(), StatusCode::UNAUTHORIZED, expected_code, "AU-09")
-            .await
-            .unwrap();
+        assert_problem_response(
+            err.into_response(),
+            StatusCode::UNAUTHORIZED,
+            expected_code,
+            "AU-09",
+        )
+        .await
+        .unwrap();
     }
     let access = HashMap::from([
         ("sub".into(), sub.clone()),
         ("token_use".into(), "access".into()),
         ("email".into(), "ignored@b.com".into()),
     ]);
-    assert!(UserIdentity::from_claim_map(&access).unwrap().email.is_none());
+    assert!(
+        UserIdentity::from_claim_map(&access)
+            .unwrap()
+            .email
+            .is_none()
+    );
     let id = HashMap::from([
         ("sub".into(), sub),
         ("token_use".into(), "id".into()),
@@ -602,7 +645,11 @@ async fn au_09_claims_require_sub_supported_token_use_and_verified_id_email() {
         ("email_verified".into(), "true".into()),
     ]);
     assert_eq!(
-        UserIdentity::from_claim_map(&id).unwrap().email.as_ref().map(|e| e.as_str()),
+        UserIdentity::from_claim_map(&id)
+            .unwrap()
+            .email
+            .as_ref()
+            .map(|e| e.as_str()),
         Some("alice@example.com")
     );
 }
@@ -618,9 +665,21 @@ async fn au_10_local_jwt_verifier_fails_closed_and_responses_carry_security_head
     );
     let mut no_auth = HeaderMap::new();
     no_auth.insert("x-user-id", UserId::new_v4().to_string().parse().unwrap());
-    let missing = verifier.verify_headers(&no_auth).unwrap_err().into_response();
-    assert_eq!(missing.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
-    assert_eq!(missing.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+    let missing = verifier
+        .verify_headers(&no_auth)
+        .unwrap_err()
+        .into_response();
+    assert_eq!(
+        missing
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        missing.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
     assert_problem_response(missing, StatusCode::UNAUTHORIZED, "MISSING_CLAIMS", "AU-10")
         .await
         .unwrap();
@@ -629,12 +688,23 @@ async fn au_10_local_jwt_verifier_fails_closed_and_responses_carry_security_head
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    let expired = make_signed_id_token(secret, "https://iss.local", "client-app", now - 120).unwrap();
-    let bad_iss = make_signed_id_token(secret, "https://evil.local", "client-app", now + 300).unwrap();
-    let bad_aud = make_signed_id_token(secret, "https://iss.local", "wrong-client", now + 300).unwrap();
-    for raw in ["not-a-jwt", expired.as_str(), bad_iss.as_str(), bad_aud.as_str()] {
+    let expired =
+        make_signed_id_token(secret, "https://iss.local", "client-app", now - 120).unwrap();
+    let bad_iss =
+        make_signed_id_token(secret, "https://evil.local", "client-app", now + 300).unwrap();
+    let bad_aud =
+        make_signed_id_token(secret, "https://iss.local", "wrong-client", now + 300).unwrap();
+    for raw in [
+        "not-a-jwt",
+        expired.as_str(),
+        bad_iss.as_str(),
+        bad_aud.as_str(),
+    ] {
         let mut h = HeaderMap::new();
-        h.insert(header::AUTHORIZATION, format!("Bearer {raw}").parse().unwrap());
+        h.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {raw}").parse().unwrap(),
+        );
         let resp = verifier.verify_headers(&h).unwrap_err().into_response();
         assert_problem_response(resp, StatusCode::UNAUTHORIZED, "INVALID_CLAIMS", "AU-10")
             .await
@@ -644,21 +714,31 @@ async fn au_10_local_jwt_verifier_fails_closed_and_responses_carry_security_head
         .route("/ping", get(|| async { StatusCode::OK }))
         .layer(nosniff_layer())
         .layer(no_store_cache_layer());
-    let ok = app.oneshot(Request::builder().uri("/ping").body(Body::empty()).unwrap()).await.unwrap();
-    assert_eq!(ok.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+    let ok = app
+        .oneshot(Request::builder().uri("/ping").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        ok.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff"
+    );
     assert_eq!(ok.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
 }
 
 #[tokio::test]
 async fn au_11_auth_claims_populates_member_id_and_permissions() {
-    let (user_id, family_id, member_id) = (UserId::new_v4(), FamilyId::new_v4(), MemberId::new_v4());
+    let (user_id, family_id, member_id) =
+        (UserId::new_v4(), FamilyId::new_v4(), MemberId::new_v4());
     let mut reader = FakeMembershipReader::default();
     reader.memberships.insert(
         (family_id, user_id),
         MemberAccess {
             member_id,
             role: Role::Guest,
-            permissions: vec![Permission::ViewAllAccounts, Permission::RecordOwnTransactions],
+            permissions: vec![
+                Permission::ViewAllAccounts,
+                Permission::RecordOwnTransactions,
+            ],
         },
     );
     let state = FamilyAuthState {
@@ -666,27 +746,39 @@ async fn au_11_auth_claims_populates_member_id_and_permissions() {
         required_action: domain::value_objects::DomainAction::ViewFamilyWorkspace,
     };
     let app = Router::new()
-        .route("/families/{id}", get(|claims: AuthClaims| async move {
-            Json(serde_json::json!({
-                "member_id": claims.member_id,
-                "role": claims.role,
-                "permissions": claims.permissions,
-            }))
-        }))
-        .route_layer(middleware::from_fn_with_state(state, family_auth_middleware));
+        .route(
+            "/families/{id}",
+            get(|claims: AuthClaims| async move {
+                Json(serde_json::json!({
+                    "member_id": claims.member_id,
+                    "role": claims.role,
+                    "permissions": claims.permissions,
+                }))
+            }),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state,
+            family_auth_middleware,
+        ));
     let mut req = Request::builder()
         .uri(format!("/families/{family_id}"))
         .header(FAMILY_ID_HEADER, family_id.to_string())
         .body(Body::empty())
         .unwrap();
-    req.extensions_mut().insert(UserIdentity { user_id, email: None });
+    req.extensions_mut().insert(UserIdentity {
+        user_id,
+        email: None,
+    });
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let bytes = to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
     let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(json["member_id"], member_id.to_string());
     assert_eq!(json["role"], "guest");
-    assert_eq!(json["permissions"], serde_json::json!(["view_all_accounts", "record_own_transactions"]));
+    assert_eq!(
+        json["permissions"],
+        serde_json::json!(["view_all_accounts", "record_own_transactions"])
+    );
 }
 
 #[tokio::test]
@@ -703,7 +795,10 @@ async fn au_12_guest_without_accounts_or_ledger_flags_gets_403() {
     );
     let reader = Arc::new(reader);
     let mut router = Router::new();
-    for policy in ACCOUNTS_ROUTE_POLICIES.iter().chain(LEDGER_ROUTE_POLICIES.iter()) {
+    for policy in ACCOUNTS_ROUTE_POLICIES
+        .iter()
+        .chain(LEDGER_ROUTE_POLICIES.iter())
+    {
         router = router.route(policy.path, route_handler(policy, Arc::clone(&reader)));
     }
     for (method, path) in [
@@ -719,7 +814,10 @@ async fn au_12_guest_without_accounts_or_ledger_flags_gets_403() {
             .header(FAMILY_ID_HEADER, family_id.to_string())
             .body(Body::empty())
             .unwrap();
-        req.extensions_mut().insert(UserIdentity { user_id, email: None });
+        req.extensions_mut().insert(UserIdentity {
+            user_id,
+            email: None,
+        });
         let resp = router.clone().oneshot(req).await.unwrap();
         assert_problem_response(resp, StatusCode::FORBIDDEN, "INSUFFICIENT_ROLE", "AU-12")
             .await

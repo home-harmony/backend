@@ -330,7 +330,8 @@ fn ld_18_idempotent_replay_detection_conflicts_and_reversal_key_derivation() {
 }
 
 #[test]
-fn ld_19_amend_reversal_inherits_original_occurred_at_and_category_while_corrected_keeps_client_date() {
+fn ld_19_amend_reversal_inherits_original_occurred_at_and_category_while_corrected_keeps_client_date()
+ {
     assert_ld_19_reversal_dating_and_category().unwrap();
 }
 
@@ -2275,8 +2276,14 @@ fn assert_ld_16_soft_delete_active_variants() -> Result<(), DomainError> {
 
     let orig_accounts = [bank.clone(), cash.clone()];
     for mut tx in txs {
-        let events =
-            tx.soft_delete_at(member_id, Role::Member, &[], false, &orig_accounts, delete_ts)?;
+        let events = tx.soft_delete_at(
+            member_id,
+            Role::Member,
+            &[],
+            false,
+            &orig_accounts,
+            delete_ts,
+        )?;
         assert_eq!(tx.deleted_at(), Some(delete_ts), "LD-16");
         assert!(tx.is_deleted(), "LD-16");
         assert_deleted_event(&tx, member_id, delete_ts, &events, "LD-16");
@@ -2444,14 +2451,8 @@ fn assert_ld_17_own_recorder_succeeds(caller: &CallerSpec) -> Result<(), DomainE
         Err(DomainError::InsufficientRole { role: caller.role }),
         "LD-17: own recorder cannot amend onto M2's account"
     );
-    let del_events = original.soft_delete_at(
-        m1,
-        caller.role,
-        caller.permissions,
-        false,
-        &[m1_acct],
-        now,
-    )?;
+    let del_events =
+        original.soft_delete_at(m1, caller.role, caller.permissions, false, &[m1_acct], now)?;
     assert_eq!(original.deleted_at(), Some(now), "LD-17: own soft_delete");
     assert_deleted_event(&original, m1, now, &del_events, "LD-17");
     Ok(())
@@ -2510,14 +2511,8 @@ fn assert_ld_17_record_any_succeeds_for_other_member(
     assert_eq!(pair.corrected.recorded_by(), m2, "LD-17");
     assert_amend_events(&original, &pair, m2, &events, "LD-17");
 
-    let del_events = original.soft_delete_at(
-        m2,
-        caller.role,
-        caller.permissions,
-        false,
-        &[m1_acct],
-        now,
-    )?;
+    let del_events =
+        original.soft_delete_at(m2, caller.role, caller.permissions, false, &[m1_acct], now)?;
     assert_eq!(
         original.deleted_at(),
         Some(now),

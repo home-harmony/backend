@@ -98,8 +98,7 @@ async fn handler(pg_pool: &PgPool, event: LambdaEvent<Request>) -> Result<Respon
         .context("Migration run failed")?;
     let normalized_roles = normalize_legacy_other_roles(pg_pool).await?;
     validate_role_check_constraints(pg_pool, true).await?;
-    let validation_jobs =
-        wait_for_pending_async_jobs(pg_pool, options.wait_for_indexes).await?;
+    let validation_jobs = wait_for_pending_async_jobs(pg_pool, options.wait_for_indexes).await?;
     let seeded_categories = seed_system_categories(pg_pool).await?;
 
     info!(

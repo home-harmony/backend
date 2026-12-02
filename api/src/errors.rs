@@ -595,10 +595,26 @@ mod tests {
         use StatusCode as S;
         let (aid, cid) = (AccountId::new_v4(), CategoryId::new_v4());
         vec![
-            (E::AccountNotFound { account_id: aid }, S::NOT_FOUND, "ACCOUNT_NOT_FOUND"),
-            (E::AccountDeleted { account_id: aid }, S::GONE, "ACCOUNT_DELETED"),
-            (E::CategoryNotFound { category_id: cid }, S::NOT_FOUND, "CATEGORY_NOT_FOUND"),
-            (E::CategoryDeleted { category_id: cid }, S::GONE, "CATEGORY_DELETED"),
+            (
+                E::AccountNotFound { account_id: aid },
+                S::NOT_FOUND,
+                "ACCOUNT_NOT_FOUND",
+            ),
+            (
+                E::AccountDeleted { account_id: aid },
+                S::GONE,
+                "ACCOUNT_DELETED",
+            ),
+            (
+                E::CategoryNotFound { category_id: cid },
+                S::NOT_FOUND,
+                "CATEGORY_NOT_FOUND",
+            ),
+            (
+                E::CategoryDeleted { category_id: cid },
+                S::GONE,
+                "CATEGORY_DELETED",
+            ),
             (
                 E::CannotModifySystemCategory { category_id: cid },
                 S::CONFLICT,
@@ -613,22 +629,30 @@ mod tests {
         let tid = TransactionId::now_v7();
         vec![
             (
-                E::TransactionNotFound { transaction_id: tid },
+                E::TransactionNotFound {
+                    transaction_id: tid,
+                },
                 S::NOT_FOUND,
                 "TRANSACTION_NOT_FOUND",
             ),
             (
-                E::TransactionDeleted { transaction_id: tid },
+                E::TransactionDeleted {
+                    transaction_id: tid,
+                },
                 S::GONE,
                 "TRANSACTION_DELETED",
             ),
             (
-                E::TransactionAlreadyAmended { transaction_id: tid },
+                E::TransactionAlreadyAmended {
+                    transaction_id: tid,
+                },
                 S::CONFLICT,
                 "TRANSACTION_ALREADY_AMENDED",
             ),
             (
-                E::IdempotencyConflict { idempotency_key: Uuid::new_v4() },
+                E::IdempotencyConflict {
+                    idempotency_key: Uuid::new_v4(),
+                },
                 S::CONFLICT,
                 "IDEMPOTENCY_CONFLICT",
             ),
@@ -649,7 +673,10 @@ mod tests {
         let neg = Money::from_str_parts("-1.00", "USD").unwrap_err();
         let r = |msg: &str| msg.to_owned();
         vec![
-            (E::CurrencyMismatch { expected, actual }, "CURRENCY_MISMATCH"),
+            (
+                E::CurrencyMismatch { expected, actual },
+                "CURRENCY_MISMATCH",
+            ),
             (neg, "NEGATIVE_AMOUNT"),
             (
                 E::NonPositiveAmount {
@@ -657,13 +684,35 @@ mod tests {
                 },
                 "NON_POSITIVE_AMOUNT",
             ),
-            (E::ArithmeticOverflow { operation: "money addition" }, "ARITHMETIC_OVERFLOW"),
-            (E::InvalidCurrencyCode { reason: r("3 chars") }, "INVALID_CURRENCY_CODE"),
-            (E::InvalidFamilyName { reason: r("empty") }, "INVALID_FAMILY_NAME"),
-            (E::InvalidDisplayName { reason: r("empty") }, "INVALID_DISPLAY_NAME"),
+            (
+                E::ArithmeticOverflow {
+                    operation: "money addition",
+                },
+                "ARITHMETIC_OVERFLOW",
+            ),
+            (
+                E::InvalidCurrencyCode {
+                    reason: r("3 chars"),
+                },
+                "INVALID_CURRENCY_CODE",
+            ),
+            (
+                E::InvalidFamilyName { reason: r("empty") },
+                "INVALID_FAMILY_NAME",
+            ),
+            (
+                E::InvalidDisplayName { reason: r("empty") },
+                "INVALID_DISPLAY_NAME",
+            ),
             (E::InvalidEmail { reason: r("bad") }, "INVALID_EMAIL"),
-            (E::InvalidRelationship { reason: r("empty") }, "INVALID_RELATIONSHIP"),
-            (E::InvalidInviteTtl { reason: r("<= 0") }, "INVALID_INVITE_TTL"),
+            (
+                E::InvalidRelationship { reason: r("empty") },
+                "INVALID_RELATIONSHIP",
+            ),
+            (
+                E::InvalidInviteTtl { reason: r("<= 0") },
+                "INVALID_INVITE_TTL",
+            ),
             (
                 E::InvalidPaymentSplit {
                     principal: Money::from_str_parts("1", "USD").unwrap().amount(),
@@ -679,20 +728,37 @@ mod tests {
         use DomainError as E;
         let r = |msg: &str| msg.to_owned();
         vec![
-            (E::InvalidYearMonth { reason: r("bad") }, "INVALID_YEAR_MONTH"),
+            (
+                E::InvalidYearMonth { reason: r("bad") },
+                "INVALID_YEAR_MONTH",
+            ),
             (E::InvalidHexColor { reason: r("bad") }, "INVALID_HEX_COLOR"),
-            (E::InvalidAccountName { reason: r("bad") }, "INVALID_ACCOUNT_NAME"),
+            (
+                E::InvalidAccountName { reason: r("bad") },
+                "INVALID_ACCOUNT_NAME",
+            ),
             (E::InvalidBankName { reason: r("bad") }, "INVALID_BANK_NAME"),
             (E::InvalidLastFour { reason: r("bad") }, "INVALID_LAST_FOUR"),
-            (E::CreditLimitNotAllowed { kind: AccountKind::Cash }, "CREDIT_LIMIT_NOT_ALLOWED"),
+            (
+                E::CreditLimitNotAllowed {
+                    kind: AccountKind::Cash,
+                },
+                "CREDIT_LIMIT_NOT_ALLOWED",
+            ),
             (
                 E::MonthNotClosed {
                     year_month: domain::value_objects::YearMonth::from_ym(2026, 12).unwrap(),
                 },
                 "MONTH_NOT_CLOSED",
             ),
-            (E::InvalidCategoryName { reason: r("bad") }, "INVALID_CATEGORY_NAME"),
-            (E::InvalidCategoryIcon { reason: r("bad") }, "INVALID_CATEGORY_ICON"),
+            (
+                E::InvalidCategoryName { reason: r("bad") },
+                "INVALID_CATEGORY_NAME",
+            ),
+            (
+                E::InvalidCategoryIcon { reason: r("bad") },
+                "INVALID_CATEGORY_ICON",
+            ),
         ]
     }
 
@@ -702,16 +768,36 @@ mod tests {
         vec![
             (E::InvalidTag { reason: r("bad") }, "INVALID_TAG"),
             (E::TooManyTags { max: 20 }, "TOO_MANY_TAGS"),
-            (E::InvalidDescription { reason: r("bad") }, "INVALID_DESCRIPTION"),
             (
-                E::CategoryKindMismatch { expected: "expense".into(), actual: "income".into() },
+                E::InvalidDescription { reason: r("bad") },
+                "INVALID_DESCRIPTION",
+            ),
+            (
+                E::CategoryKindMismatch {
+                    expected: "expense".into(),
+                    actual: "income".into(),
+                },
                 "CATEGORY_KIND_MISMATCH",
             ),
             (E::CannotAmendReversal, "CANNOT_AMEND_REVERSAL"),
-            (E::SameAccountTransfer { account_id: AccountId::new_v4() }, "SAME_ACCOUNT_TRANSFER"),
-            (E::InvalidCashWithdrawalAccounts, "INVALID_CASH_WITHDRAWAL_ACCOUNTS"),
-            (E::CrossCurrencyDestinationRequired, "CROSS_CURRENCY_DESTINATION_REQUIRED"),
-            (E::SameCurrencyDestinationForbidden, "SAME_CURRENCY_DESTINATION_FORBIDDEN"),
+            (
+                E::SameAccountTransfer {
+                    account_id: AccountId::new_v4(),
+                },
+                "SAME_ACCOUNT_TRANSFER",
+            ),
+            (
+                E::InvalidCashWithdrawalAccounts,
+                "INVALID_CASH_WITHDRAWAL_ACCOUNTS",
+            ),
+            (
+                E::CrossCurrencyDestinationRequired,
+                "CROSS_CURRENCY_DESTINATION_REQUIRED",
+            ),
+            (
+                E::SameCurrencyDestinationForbidden,
+                "SAME_CURRENCY_DESTINATION_FORBIDDEN",
+            ),
         ]
     }
 

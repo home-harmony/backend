@@ -77,6 +77,46 @@ where
     ))
 }
 
+#[derive(Default)]
+struct RunCounters {
+    accounts_repaired: usize,
+    snapshots_rebuilt: usize,
+    failures: usize,
+}
+
+impl RunCounters {
+    fn record_success(&mut self, count: usize) {
+        self.snapshots_rebuilt += count;
+        if count > 0 {
+            self.accounts_repaired += 1;
+        }
+    }
+
+    fn finish(
+        self,
+        trigger: TriggerKind,
+        started: Instant,
+        now: DateTime<Utc>,
+    ) -> ScheduledRunReport {
+        log_emf_metric(
+            &RebuildStats {
+                trigger,
+                accounts_repaired: self.accounts_repaired,
+                snapshots_rebuilt: self.snapshots_rebuilt,
+                duration_ms: elapsed_ms(started),
+            },
+            now,
+        );
+        ScheduledRunReport {
+            trigger: trigger.as_str().to_owned(),
+            accounts_repaired: self.accounts_repaired,
+            snapshots_rebuilt: self.snapshots_rebuilt,
+            skipped_unclosed_month: None,
+            failures: self.failures,
+        }
+    }
+}
+
 async fn handle_sqs_event<S, M, P>(
     deps: &WorkerDeps<S, M, P>,
     event: SqsEvent,
@@ -88,44 +128,62 @@ where
 {
     let started = Instant::now();
     let (coalesced, mut failed_ids) = collect_sqs_targets(event.records);
-    let mut accounts_repaired = 0_usize;
-    let mut snapshots_rebuilt = 0_usize;
+    let mut counters = RunCounters::default();
 
     for ((family_id, account_id), target) in coalesced {
-        match rebuild_and_publish(
+        process_sqs_target(
             deps,
             family_id,
             account_id,
-            target.from_month,
-            RebuildScope::ExistingOnly,
+            target,
             now,
+            &mut counters,
+            &mut failed_ids,
         )
-        .await
-        {
-            Ok(count) => {
-                snapshots_rebuilt += count;
-                if count > 0 {
-                    accounts_repaired += 1;
-                }
-            }
-            Err(_) => {
-                for id in target.message_ids {
-                    if !id.is_empty() {
-                        failed_ids.insert(id);
-                    }
-                }
+        .await;
+    }
+
+    log_emf_metric(
+        &RebuildStats {
+            trigger: TriggerKind::SqsBatch,
+            accounts_repaired: counters.accounts_repaired,
+            snapshots_rebuilt: counters.snapshots_rebuilt,
+            duration_ms: elapsed_ms(started),
+        },
+        now,
+    );
+    build_sqs_batch_response(failed_ids)
+}
+
+async fn process_sqs_target<S, M, P>(
+    deps: &WorkerDeps<S, M, P>,
+    family_id: FamilyId,
+    account_id: AccountId,
+    target: CoalescedTarget,
+    now: DateTime<Utc>,
+    counters: &mut RunCounters,
+    failed_ids: &mut BTreeSet<String>,
+) where
+    S: AccountSnapshotRepository,
+    P: EventPublisher,
+{
+    match rebuild_and_publish(
+        deps,
+        family_id,
+        account_id,
+        target.from_month,
+        RebuildScope::ExistingOnly,
+        now,
+    )
+    .await
+    {
+        Ok(count) => counters.record_success(count),
+        Err(_) => {
+            for id in target.message_ids {
+                record_failed_id(failed_ids, &id);
             }
         }
     }
-
-    let stats = RebuildStats {
-        trigger: TriggerKind::SqsBatch,
-        accounts_repaired,
-        snapshots_rebuilt,
-        duration_ms: elapsed_ms(started),
-    };
-    log_emf_metric(&stats, now);
-    build_sqs_batch_response(failed_ids)
 }
 
 async fn handle_scheduled_trigger<S, M, P>(
@@ -154,14 +212,15 @@ where
     P: EventPublisher,
 {
     let started = Instant::now();
-    let stale_accounts = deps.maintenance_reader.find_stale_snapshot_accounts().await?;
-    let mut accounts_repaired = 0_usize;
-    let mut snapshots_rebuilt = 0_usize;
-    let mut failures = 0_usize;
+    let stale_accounts = deps
+        .maintenance_reader
+        .find_stale_snapshot_accounts()
+        .await?;
+    let mut counters = RunCounters::default();
 
     for item in stale_accounts {
         let from_month = YearMonth::from_utc(item.earliest_affected_occurred_at)?;
-        match rebuild_and_publish(
+        let res = rebuild_and_publish(
             deps,
             item.family_id,
             item.account_id,
@@ -169,32 +228,11 @@ where
             RebuildScope::ExistingOnly,
             now,
         )
-        .await
-        {
-            Ok(count) => {
-                snapshots_rebuilt += count;
-                if count > 0 {
-                    accounts_repaired += 1;
-                }
-            }
-            Err(_) => failures += 1,
-        }
+        .await;
+        accumulate_result(&mut counters, res);
     }
 
-    let stats = RebuildStats {
-        trigger: TriggerKind::NightlySweep,
-        accounts_repaired,
-        snapshots_rebuilt,
-        duration_ms: elapsed_ms(started),
-    };
-    log_emf_metric(&stats, now);
-    Ok(ScheduledRunReport {
-        trigger: TriggerKind::NightlySweep.as_str().to_owned(),
-        accounts_repaired,
-        snapshots_rebuilt,
-        skipped_unclosed_month: None,
-        failures,
-    })
+    Ok(counters.finish(TriggerKind::NightlySweep, started, now))
 }
 
 async fn handle_month_end_close<S, M, P>(
@@ -208,33 +246,18 @@ where
 {
     let started = Instant::now();
     let target_month = YearMonth::from_utc(now)?.prev_month()?;
-    if let Err(DomainError::MonthNotClosed { year_month }) = ensure_month_closed(target_month, now) {
-        info!(%year_month, %now, "Skipping month-end close inside WATERMARK_LAG");
-        log_emf_metric(
-            &RebuildStats {
-                trigger: TriggerKind::MonthEndClose,
-                accounts_repaired: 0,
-                snapshots_rebuilt: 0,
-                duration_ms: elapsed_ms(started),
-            },
-            now,
-        );
-        return Ok(ScheduledRunReport {
-            trigger: TriggerKind::MonthEndClose.as_str().to_owned(),
-            accounts_repaired: 0,
-            snapshots_rebuilt: 0,
-            skipped_unclosed_month: Some(year_month),
-            failures: 0,
-        });
+    if let Err(DomainError::MonthNotClosed { year_month }) = ensure_month_closed(target_month, now)
+    {
+        return Ok(skip_unclosed_month(year_month, started, now));
     }
 
-    let targets = deps.maintenance_reader.list_active_accounts_for_close().await?;
-    let mut accounts_repaired = 0_usize;
-    let mut snapshots_rebuilt = 0_usize;
-    let mut failures = 0_usize;
-
+    let targets = deps
+        .maintenance_reader
+        .list_active_accounts_for_close()
+        .await?;
+    let mut counters = RunCounters::default();
     for target in targets {
-        match rebuild_and_publish(
+        let res = rebuild_and_publish(
             deps,
             target.family_id,
             target.account_id,
@@ -242,37 +265,50 @@ where
             RebuildScope::CloseMonth,
             now,
         )
-        .await
-        {
-            Ok(count) => {
-                snapshots_rebuilt += count;
-                if count > 0 {
-                    accounts_repaired += 1;
-                }
-            }
-            Err(_) => failures += 1,
-        }
+        .await;
+        accumulate_result(&mut counters, res);
     }
 
-    let stats = RebuildStats {
-        trigger: TriggerKind::MonthEndClose,
-        accounts_repaired,
-        snapshots_rebuilt,
-        duration_ms: elapsed_ms(started),
-    };
-    log_emf_metric(&stats, now);
-    Ok(ScheduledRunReport {
+    Ok(counters.finish(TriggerKind::MonthEndClose, started, now))
+}
+
+fn skip_unclosed_month(
+    year_month: YearMonth,
+    started: Instant,
+    now: DateTime<Utc>,
+) -> ScheduledRunReport {
+    info!(%year_month, %now, "Skipping month-end close inside WATERMARK_LAG");
+    log_emf_metric(
+        &RebuildStats {
+            trigger: TriggerKind::MonthEndClose,
+            accounts_repaired: 0,
+            snapshots_rebuilt: 0,
+            duration_ms: elapsed_ms(started),
+        },
+        now,
+    );
+    ScheduledRunReport {
         trigger: TriggerKind::MonthEndClose.as_str().to_owned(),
-        accounts_repaired,
-        snapshots_rebuilt,
-        skipped_unclosed_month: None,
-        failures,
-    })
+        accounts_repaired: 0,
+        snapshots_rebuilt: 0,
+        skipped_unclosed_month: Some(year_month),
+        failures: 0,
+    }
+}
+
+fn accumulate_result(counters: &mut RunCounters, res: Result<usize, DomainError>) {
+    match res {
+        Ok(count) => counters.record_success(count),
+        Err(_) => counters.failures += 1,
+    }
 }
 
 fn collect_sqs_targets(
     records: Vec<SqsMessage>,
-) -> (BTreeMap<(FamilyId, AccountId), CoalescedTarget>, BTreeSet<String>) {
+) -> (
+    BTreeMap<(FamilyId, AccountId), CoalescedTarget>,
+    BTreeSet<String>,
+) {
     let mut coalesced: BTreeMap<(FamilyId, AccountId), CoalescedTarget> = BTreeMap::new();
     let mut failed_ids = BTreeSet::new();
 
@@ -330,7 +366,7 @@ where
     S: AccountSnapshotRepository,
     P: EventPublisher,
 {
-    match deps
+    let result = deps
         .snapshot_repo
         .rebuild_forward(
             family_id,
@@ -340,11 +376,21 @@ where
             now,
             compute_snapshots_forward,
         )
-        .await
-    {
+        .await;
+    handle_rebuild_outcome(&*deps.publisher, family_id, account_id, from_month, result).await
+}
+
+async fn handle_rebuild_outcome<P: EventPublisher>(
+    publisher: &P,
+    family_id: FamilyId,
+    account_id: AccountId,
+    from_month: YearMonth,
+    result: Result<Vec<AccountBalanceSnapshot>, DomainError>,
+) -> Result<usize, DomainError> {
+    match result {
         Ok(persisted) => {
             if !persisted.is_empty() {
-                publish_best_effort(&*deps.publisher, &persisted).await;
+                publish_best_effort(publisher, &persisted).await;
             }
             Ok(persisted.len())
         }
@@ -363,7 +409,10 @@ where
     }
 }
 
-async fn publish_best_effort<P: EventPublisher>(publisher: &P, snapshots: &[AccountBalanceSnapshot]) {
+async fn publish_best_effort<P: EventPublisher>(
+    publisher: &P,
+    snapshots: &[AccountBalanceSnapshot],
+) {
     let events: Vec<DomainEvent> = snapshots
         .iter()
         .map(AccountBalanceSnapshot::snapshotted_event)

@@ -120,7 +120,6 @@ pub enum DomainEvent {
         deleted_by: MemberId,
         occurred_at: DateTime<Utc>,
     },
-
     // ── TODO: Sprint 4 — Debt Planner Context ────────────────────────────────────
     // - LoanRegistered { family_id, loan_id, name, loan_kind_id, principal, occurred_at }
     // - LoanKindCreated { family_id, loan_kind_id, code, name, occurred_at }

@@ -301,7 +301,10 @@ where
         .await?;
     publish_best_effort(&*state.publisher, &updated.events).await;
     let balance = derive_balance_for_account(state, claims.family_id, &updated.value).await?;
-    Ok(AccountResponse::with_current_balance(&updated.value, balance))
+    Ok(AccountResponse::with_current_balance(
+        &updated.value,
+        balance,
+    ))
 }
 
 async fn delete_account_workflow<R, S, L, M, P>(
@@ -316,8 +319,7 @@ where
     let updated = state
         .repo
         .update(claims.family_id, account_id, |account| {
-            let events =
-                account.soft_delete(claims.member_id, claims.role, &claims.permissions)?;
+            let events = account.soft_delete(claims.member_id, claims.role, &claims.permissions)?;
             Ok(((), events))
         })
         .await?;

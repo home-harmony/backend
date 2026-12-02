@@ -475,6 +475,8 @@ Outputs:
     Value: !Ref FamilyLedgerSnapshotWorkerFunction
   SnapshotWorkerFunctionArn:
     Value: !GetAtt FamilyLedgerSnapshotWorkerFunction.Arn
+  SnapshotWorkerRoleArn:
+    Value: !GetAtt FamilyLedgerSnapshotWorkerRole.Arn
   SnapshotRebuildQueueUrl:
     Value: !Ref SnapshotRebuildQueue
   SnapshotRebuildDlqUrl:

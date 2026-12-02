@@ -290,7 +290,9 @@ impl SnapshotMaintenanceReader for InMemoryWorkerStore {
         Ok(stale)
     }
 
-    async fn list_active_accounts_for_close(&self) -> Result<Vec<ActiveAccountTarget>, DomainError> {
+    async fn list_active_accounts_for_close(
+        &self,
+    ) -> Result<Vec<ActiveAccountTarget>, DomainError> {
         Ok(self
             .accounts
             .lock()
@@ -391,14 +393,26 @@ async fn sqs_batch_coalesces_earliest_month_and_preserves_snapshot_ids_t7() {
     let member_id = MemberId::new_v4();
     let usd_card =
         sample_account(family_id, AccountKind::CreditCard, "USD", dec!(0.00), false).unwrap();
-    let eur_bank =
-        sample_account(family_id, AccountKind::BankAccount, "EUR", dec!(500.00), false).unwrap();
+    let eur_bank = sample_account(
+        family_id,
+        AccountKind::BankAccount,
+        "EUR",
+        dec!(500.00),
+        false,
+    )
+    .unwrap();
 
     // Seed stale Sep & Oct snapshots for usd_card and Oct snapshot for eur_bank (transfer used to be in Oct).
     let old_computed = ts(2026, 11, 1, 0, 10, 0);
-    let usd_sep =
-        seed_snapshot(family_id, usd_card.id(), "2026-09", dec!(0.00), "USD", old_computed)
-            .unwrap();
+    let usd_sep = seed_snapshot(
+        family_id,
+        usd_card.id(),
+        "2026-09",
+        dec!(0.00),
+        "USD",
+        old_computed,
+    )
+    .unwrap();
     let usd_oct = seed_snapshot(
         family_id,
         usd_card.id(),
@@ -525,9 +539,10 @@ async fn sqs_batch_coalesces_earliest_month_and_preserves_snapshot_ids_t7() {
     });
 
     let now = ts(2026, 12, 2, 10, 0, 0);
-    let WorkerOutput::Sqs(resp) = handle_payload(&deps(Arc::clone(&store), Arc::clone(&spy)), payload, now)
-        .await
-        .unwrap()
+    let WorkerOutput::Sqs(resp) =
+        handle_payload(&deps(Arc::clone(&store), Arc::clone(&spy)), payload, now)
+            .await
+            .unwrap()
     else {
         panic!("expected SQS output");
     };
@@ -551,15 +566,24 @@ async fn sqs_batch_coalesces_earliest_month_and_preserves_snapshot_ids_t7() {
     let all = store.all_snapshots().await;
     let usd_sep_after = all
         .iter()
-        .find(|s| s.account_id() == usd_card.id() && s.year_month() == YearMonth::from_ym(2026, 9).unwrap())
+        .find(|s| {
+            s.account_id() == usd_card.id()
+                && s.year_month() == YearMonth::from_ym(2026, 9).unwrap()
+        })
         .unwrap();
     let usd_oct_after = all
         .iter()
-        .find(|s| s.account_id() == usd_card.id() && s.year_month() == YearMonth::from_ym(2026, 10).unwrap())
+        .find(|s| {
+            s.account_id() == usd_card.id()
+                && s.year_month() == YearMonth::from_ym(2026, 10).unwrap()
+        })
         .unwrap();
     let eur_oct_after = all
         .iter()
-        .find(|s| s.account_id() == eur_bank.id() && s.year_month() == YearMonth::from_ym(2026, 10).unwrap())
+        .find(|s| {
+            s.account_id() == eur_bank.id()
+                && s.year_month() == YearMonth::from_ym(2026, 10).unwrap()
+        })
         .unwrap();
     assert_eq!(usd_sep_after.id(), usd_sep.id());
     assert_eq!(usd_sep_after.closing_balance().amount(), dec!(200.00));
@@ -577,10 +601,15 @@ async fn sqs_batch_reports_only_failed_and_malformed_items_and_skips_missing_acc
     let family_id = FamilyId::new_v4();
     let member_id = MemberId::new_v4();
     let usd = currency("USD").unwrap();
-    let ok_acc =
-        sample_account(family_id, AccountKind::BankAccount, "USD", dec!(100.00), false).unwrap();
-    let fail_acc =
-        sample_account(family_id, AccountKind::Cash, "USD", dec!(50.00), false).unwrap();
+    let ok_acc = sample_account(
+        family_id,
+        AccountKind::BankAccount,
+        "USD",
+        dec!(100.00),
+        false,
+    )
+    .unwrap();
+    let fail_acc = sample_account(family_id, AccountKind::Cash, "USD", dec!(50.00), false).unwrap();
     let missing_acc_id = AccountId::new_v4();
     let ok_oct = seed_snapshot(
         family_id,
@@ -633,13 +662,10 @@ async fn sqs_batch_reports_only_failed_and_malformed_items_and_skips_missing_acc
         ]
     });
 
-    let WorkerOutput::Sqs(resp) = handle_payload(
-        &deps(store, spy),
-        payload,
-        ts(2026, 12, 2, 10, 0, 0),
-    )
-    .await
-    .unwrap()
+    let WorkerOutput::Sqs(resp) =
+        handle_payload(&deps(store, spy), payload, ts(2026, 12, 2, 10, 0, 0))
+            .await
+            .unwrap()
     else {
         panic!("expected SQS response");
     };
@@ -655,8 +681,14 @@ async fn sqs_batch_reports_only_failed_and_malformed_items_and_skips_missing_acc
 async fn nightly_sweep_repairs_dropped_event_drift_t16_and_month_end_close_respects_lag_t10() {
     let family_id = FamilyId::new_v4();
     let usd = currency("USD").unwrap();
-    let active_acc =
-        sample_account(family_id, AccountKind::BankAccount, "USD", dec!(1000.00), false).unwrap();
+    let active_acc = sample_account(
+        family_id,
+        AccountKind::BankAccount,
+        "USD",
+        dec!(1000.00),
+        false,
+    )
+    .unwrap();
     let deleted_acc =
         sample_account(family_id, AccountKind::Cash, "USD", dec!(50.00), true).unwrap();
 
@@ -696,8 +728,7 @@ async fn nightly_sweep_repairs_dropped_event_drift_t16_and_month_end_close_respe
         ts(2026, 11, 6, 2, 0, 0),
     )
     .await
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("expected scheduled report");
     };
     assert_eq!(sweep.accounts_repaired, 1);
@@ -708,7 +739,10 @@ async fn nightly_sweep_repairs_dropped_event_drift_t16_and_month_end_close_respe
         .all_snapshots()
         .await
         .into_iter()
-        .find(|s| s.account_id() == active_acc.id() && s.year_month() == YearMonth::from_ym(2026, 10).unwrap())
+        .find(|s| {
+            s.account_id() == active_acc.id()
+                && s.year_month() == YearMonth::from_ym(2026, 10).unwrap()
+        })
         .unwrap();
     assert_eq!(repaired.id(), oct_snap.id());
     assert_eq!(repaired.closing_balance().amount(), dec!(850.00));
@@ -720,8 +754,7 @@ async fn nightly_sweep_repairs_dropped_event_drift_t16_and_month_end_close_respe
         ts(2026, 12, 1, 0, 3, 0),
     )
     .await
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("expected scheduled report");
     };
     assert_eq!(
@@ -737,8 +770,7 @@ async fn nightly_sweep_repairs_dropped_event_drift_t16_and_month_end_close_respe
         ts(2026, 12, 1, 0, 10, 0),
     )
     .await
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("expected scheduled report");
     };
     assert_eq!(closed.skipped_unclosed_month, None);
@@ -757,5 +789,8 @@ async fn nightly_sweep_repairs_dropped_event_drift_t16_and_month_end_close_respe
     );
     assert_eq!(emf["AccountsRepaired"], 1);
     assert_eq!(emf["trigger"], "nightly_sweep");
-    assert_eq!(emf["_aws"]["CloudWatchMetrics"][0]["Namespace"], "HomeHarmony/SnapshotWorker");
+    assert_eq!(
+        emf["_aws"]["CloudWatchMetrics"][0]["Namespace"],
+        "HomeHarmony/SnapshotWorker"
+    );
 }

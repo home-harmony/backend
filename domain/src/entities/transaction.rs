@@ -256,7 +256,10 @@ impl Transaction {
         )?;
         ensure_account_active(params.destination_account)?;
         let category_id = validate_required_category(params.category, CategoryKind::Income)?;
-        validate_currency(&params.destination_account.currency, params.amount.currency())?;
+        validate_currency(
+            &params.destination_account.currency,
+            params.amount.currency(),
+        )?;
 
         Ok(build_recorded_transaction(RecordedSpec {
             family_id: params.family_id,
@@ -980,10 +983,7 @@ fn validate_transfer_amounts(
     validate_currency(destination_currency, dest_amount.currency())
 }
 
-fn validate_currency(
-    expected: &CurrencyCode,
-    actual: &CurrencyCode,
-) -> Result<(), DomainError> {
+fn validate_currency(expected: &CurrencyCode, actual: &CurrencyCode) -> Result<(), DomainError> {
     if actual != expected {
         return Err(DomainError::CurrencyMismatch {
             expected: expected.clone(),
@@ -1386,7 +1386,11 @@ mod tests {
             deleted_at: None,
         });
 
-        assert!(corrected.verify_amendment_replay(original_id, &payload).is_ok());
+        assert!(
+            corrected
+                .verify_amendment_replay(original_id, &payload)
+                .is_ok()
+        );
         assert_eq!(
             corrected.verify_amendment_replay(other_original_id, &payload),
             Err(DomainError::IdempotencyConflict {

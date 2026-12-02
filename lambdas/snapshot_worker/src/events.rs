@@ -45,15 +45,12 @@ fn targets_from_domain_event(event: &DomainEvent) -> Result<Vec<RebuildTarget>, 
             destination_account_id,
             occurred_at,
             ..
-        } => {
-            let from_month = month_from_utc(*occurred_at)?;
-            Ok(build_targets(
-                *family_id,
-                *source_account_id,
-                *destination_account_id,
-                from_month,
-            ))
-        }
+        } => targets_at_date(
+            *family_id,
+            *source_account_id,
+            *destination_account_id,
+            *occurred_at,
+        ),
         DomainEvent::TransactionReversed {
             family_id,
             source_account_id,
@@ -62,14 +59,13 @@ fn targets_from_domain_event(event: &DomainEvent) -> Result<Vec<RebuildTarget>, 
             corrected_occurred_at,
             ..
         } => {
-            let orig_month = month_from_utc(*original_occurred_at)?;
-            let corr_month = month_from_utc(*corrected_occurred_at)?;
-            Ok(build_targets(
+            let earliest = (*original_occurred_at).min(*corrected_occurred_at);
+            targets_at_date(
                 *family_id,
                 *source_account_id,
                 *destination_account_id,
-                orig_month.min(corr_month),
-            ))
+                earliest,
+            )
         }
         DomainEvent::TransactionDeleted {
             family_id,
@@ -77,15 +73,12 @@ fn targets_from_domain_event(event: &DomainEvent) -> Result<Vec<RebuildTarget>, 
             destination_account_id,
             original_occurred_at,
             ..
-        } => {
-            let from_month = month_from_utc(*original_occurred_at)?;
-            Ok(build_targets(
-                *family_id,
-                *source_account_id,
-                *destination_account_id,
-                from_month,
-            ))
-        }
+        } => targets_at_date(
+            *family_id,
+            *source_account_id,
+            *destination_account_id,
+            *original_occurred_at,
+        ),
         DomainEvent::FamilyCreated { .. }
         | DomainEvent::MemberInvited { .. }
         | DomainEvent::MemberJoined { .. }
@@ -96,8 +89,20 @@ fn targets_from_domain_event(event: &DomainEvent) -> Result<Vec<RebuildTarget>, 
     }
 }
 
-fn month_from_utc(ts: DateTime<Utc>) -> Result<YearMonth, String> {
-    YearMonth::from_utc(ts).map_err(|err| format!("Timestamp {ts} outside YearMonth range: {err}"))
+fn targets_at_date(
+    family_id: FamilyId,
+    source_account_id: Option<AccountId>,
+    destination_account_id: Option<AccountId>,
+    ts: DateTime<Utc>,
+) -> Result<Vec<RebuildTarget>, String> {
+    let from_month = YearMonth::from_utc(ts)
+        .map_err(|err| format!("Timestamp {ts} outside YearMonth range: {err}"))?;
+    Ok(build_targets(
+        family_id,
+        source_account_id,
+        destination_account_id,
+        from_month,
+    ))
 }
 
 fn build_targets(
@@ -131,7 +136,9 @@ mod tests {
     use rust_decimal_macros::dec;
     use uuid::Uuid;
 
-    use domain::value_objects::{CurrencyCode, MemberId, PositiveMoney, TransactionId, TransactionKind};
+    use domain::value_objects::{
+        CurrencyCode, MemberId, PositiveMoney, TransactionId, TransactionKind,
+    };
 
     use super::*;
 

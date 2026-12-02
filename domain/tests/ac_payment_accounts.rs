@@ -1460,8 +1460,12 @@ fn assert_ac_17_deleted_rows_not_folded_at_as_of() -> Result<(), DomainError> {
 }
 
 fn ac_18_fixture() -> Result<(PaymentAccount, Vec<LedgerMovement>), DomainError> {
-    let account =
-        account_with_opening(FamilyId::new_v4(), eur()?, -10_000, AccountKind::BankAccount)?;
+    let account = account_with_opening(
+        FamilyId::new_v4(),
+        eur()?,
+        -10_000,
+        AccountKind::BankAccount,
+    )?;
     let id = account.id();
     let movements = vec![
         movement_with_lifecycle(
@@ -1529,14 +1533,21 @@ fn assert_ac_18_forward_rebuild_visibility() -> Result<(), DomainError> {
     let as_of = utc_rfc3339("2026-12-01T00:04:00Z")?;
     let now = utc_rfc3339("2026-12-01T00:10:00Z")?;
 
-    let (snaps, events) =
-        compute_snapshots_forward(&account, oct, nov, &movements, as_of, now)?;
+    let (snaps, events) = compute_snapshots_forward(&account, oct, nov, &movements, as_of, now)?;
     assert_eq!(snaps.len(), 2, "AC-18");
     assert_eq!(snaps[0].year_month(), oct, "AC-18");
-    assert_eq!(snaps[0].closing_balance(), &signed_money(-15_000, eur()?)?, "AC-18");
+    assert_eq!(
+        snaps[0].closing_balance(),
+        &signed_money(-15_000, eur()?)?,
+        "AC-18"
+    );
     assert_eq!(snaps[0].as_of(), as_of, "AC-18");
     assert_eq!(snaps[1].year_month(), nov, "AC-18");
-    assert_eq!(snaps[1].closing_balance(), &signed_money(-13_700, eur()?)?, "AC-18");
+    assert_eq!(
+        snaps[1].closing_balance(),
+        &signed_money(-13_700, eur()?)?,
+        "AC-18"
+    );
     assert_eq!(snaps[1].as_of(), as_of, "AC-18");
 
     assert_eq!(
@@ -1544,18 +1555,20 @@ fn assert_ac_18_forward_rebuild_visibility() -> Result<(), DomainError> {
         vec![snaps[0].snapshotted_event(), snaps[1].snapshotted_event()],
         "AC-18: emits one AccountBalanceSnapshotted per month with snapshot_id and as_of"
     );
-    assert!(matches!(
-        &events[0],
-        DomainEvent::AccountBalanceSnapshotted { snapshot_id, as_of: ev_as_of, .. }
-            if *snapshot_id == snaps[0].id() && *ev_as_of == as_of
-    ), "AC-18");
+    assert!(
+        matches!(
+            &events[0],
+            DomainEvent::AccountBalanceSnapshotted { snapshot_id, as_of: ev_as_of, .. }
+                if *snapshot_id == snaps[0].id() && *ev_as_of == as_of
+        ),
+        "AC-18"
+    );
     Ok(())
 }
 
 fn assert_ac_19_watermark_lag_boundary() -> Result<(), DomainError> {
     assert_eq!(WATERMARK_LAG, Duration::minutes(6), "AC-19");
-    let account =
-        account_with_opening(FamilyId::new_v4(), usd()?, 0, AccountKind::BankAccount)?;
+    let account = account_with_opening(FamilyId::new_v4(), usd()?, 0, AccountKind::BankAccount)?;
     let nov = YearMonth::try_new("2026-11")?;
     let as_of = utc_rfc3339("2026-12-01T00:00:00Z")?;
 

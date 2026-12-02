@@ -212,13 +212,8 @@ async fn month_end_snapshots_upsert_idempotently_chain_months_and_handle_ac13_am
     let oct = YearMonth::from_ym(2026, 10)?;
     let nov = YearMonth::from_ym(2026, 11)?;
 
-    let oct_snap = compute_and_upsert_snapshot(
-        &repos,
-        &usd_acct,
-        oct,
-        utc(2026, 11, 1, 0, 10, 0)?,
-    )
-    .await?;
+    let oct_snap =
+        compute_and_upsert_snapshot(&repos, &usd_acct, oct, utc(2026, 11, 1, 0, 10, 0)?).await?;
     assert_eq!(oct_snap.id().as_uuid().get_version_num(), 7);
     assert_eq!(oct_snap.closing_balance().amount(), Decimal::new(130000, 2));
 
@@ -272,16 +267,15 @@ async fn month_end_snapshots_upsert_idempotently_chain_months_and_handle_ac13_am
         Decimal::new(130000, 2)
     );
 
-    let live_nov_balance = derive_current_balance(&usd_acct, inputs.latest_snapshot.as_ref(), &inputs.movements)?;
+    let live_nov_balance = derive_current_balance(
+        &usd_acct,
+        inputs.latest_snapshot.as_ref(),
+        &inputs.movements,
+    )?;
     assert_eq!(live_nov_balance.amount(), Decimal::new(115000, 2));
 
-    let nov_snap = compute_and_upsert_snapshot(
-        &repos,
-        &usd_acct,
-        nov,
-        utc(2026, 12, 1, 0, 10, 0)?,
-    )
-    .await?;
+    let nov_snap =
+        compute_and_upsert_snapshot(&repos, &usd_acct, nov, utc(2026, 12, 1, 0, 10, 0)?).await?;
     assert_eq!(nov_snap.year_month(), nov);
     assert_eq!(nov_snap.closing_balance().amount(), Decimal::new(115000, 2));
 
@@ -338,13 +332,8 @@ async fn snapshot_keyset_pagination_and_cross_tenant_isolation() -> Result<()> {
 
     for (month, computed_month) in [(7, 8), (8, 9), (9, 10), (10, 11)] {
         let ym = YearMonth::from_ym(2026, month)?;
-        compute_and_upsert_snapshot(
-            &repos,
-            &acct_a,
-            ym,
-            utc(2026, computed_month, 1, 0, 10, 0)?,
-        )
-        .await?;
+        compute_and_upsert_snapshot(&repos, &acct_a, ym, utc(2026, computed_month, 1, 0, 10, 0)?)
+            .await?;
     }
 
     let page1 = repos
@@ -539,28 +528,38 @@ async fn record_income_at(
     };
     let (owner, family_id) = (fam.owner_member_id, fam.family_id);
     let (outcome, _) = repo
-        .record(family_id, key, &expected, None, Some(dest_id), Some(cat_id), move |ctx| {
-            let dst = ctx
-                .destination_account
-                .as_ref()
-                .ok_or(DomainError::AccountNotFound { account_id: dest_id })?;
-            Transaction::record_income_at(
-                RecordIncomeParams {
-                    family_id,
-                    caller_member_id: owner,
-                    caller_role: Role::Owner,
-                    caller_permissions: &[],
-                    destination_account: dst,
-                    category: ctx.category.as_ref(),
-                    amount: amount.clone(),
-                    tags: vec![],
-                    description: None,
-                    occurred_at,
-                    idempotency_key: key,
-                },
-                created_at,
-            )
-        })
+        .record(
+            family_id,
+            key,
+            &expected,
+            None,
+            Some(dest_id),
+            Some(cat_id),
+            move |ctx| {
+                let dst = ctx
+                    .destination_account
+                    .as_ref()
+                    .ok_or(DomainError::AccountNotFound {
+                        account_id: dest_id,
+                    })?;
+                Transaction::record_income_at(
+                    RecordIncomeParams {
+                        family_id,
+                        caller_member_id: owner,
+                        caller_role: Role::Owner,
+                        caller_permissions: &[],
+                        destination_account: dst,
+                        category: ctx.category.as_ref(),
+                        amount: amount.clone(),
+                        tags: vec![],
+                        description: None,
+                        occurred_at,
+                        idempotency_key: key,
+                    },
+                    created_at,
+                )
+            },
+        )
         .await?;
     match outcome {
         RecordOutcome::Created(tx) => Ok(tx),
@@ -576,7 +575,16 @@ async fn record_expense(
     amount: PositiveMoney,
     occurred_at: DateTime<Utc>,
 ) -> Result<Transaction> {
-    record_expense_at(repo, fam, source_id, cat_id, amount, occurred_at, occurred_at).await
+    record_expense_at(
+        repo,
+        fam,
+        source_id,
+        cat_id,
+        amount,
+        occurred_at,
+        occurred_at,
+    )
+    .await
 }
 
 async fn record_expense_at(
@@ -603,28 +611,38 @@ async fn record_expense_at(
     };
     let (owner, family_id) = (fam.owner_member_id, fam.family_id);
     let (outcome, _) = repo
-        .record(family_id, key, &expected, Some(source_id), None, Some(cat_id), move |ctx| {
-            let src = ctx
-                .source_account
-                .as_ref()
-                .ok_or(DomainError::AccountNotFound { account_id: source_id })?;
-            Transaction::record_expense_at(
-                RecordExpenseParams {
-                    family_id,
-                    caller_member_id: owner,
-                    caller_role: Role::Owner,
-                    caller_permissions: &[],
-                    source_account: src,
-                    category: ctx.category.as_ref(),
-                    amount: amount.clone(),
-                    tags: vec![],
-                    description: None,
-                    occurred_at,
-                    idempotency_key: key,
-                },
-                created_at,
-            )
-        })
+        .record(
+            family_id,
+            key,
+            &expected,
+            Some(source_id),
+            None,
+            Some(cat_id),
+            move |ctx| {
+                let src = ctx
+                    .source_account
+                    .as_ref()
+                    .ok_or(DomainError::AccountNotFound {
+                        account_id: source_id,
+                    })?;
+                Transaction::record_expense_at(
+                    RecordExpenseParams {
+                        family_id,
+                        caller_member_id: owner,
+                        caller_role: Role::Owner,
+                        caller_permissions: &[],
+                        source_account: src,
+                        category: ctx.category.as_ref(),
+                        amount: amount.clone(),
+                        tags: vec![],
+                        description: None,
+                        occurred_at,
+                        idempotency_key: key,
+                    },
+                    created_at,
+                )
+            },
+        )
         .await?;
     match outcome {
         RecordOutcome::Created(tx) => Ok(tx),
@@ -656,34 +674,46 @@ async fn record_fx_transfer(
     };
     let (owner, family_id) = (fam.owner_member_id, fam.family_id);
     let (outcome, _) = repo
-        .record(family_id, key, &expected, Some(source_id), Some(dest_id), None, move |ctx| {
-            let src = ctx
-                .source_account
-                .as_ref()
-                .ok_or(DomainError::AccountNotFound { account_id: source_id })?;
-            let dst = ctx
-                .destination_account
-                .as_ref()
-                .ok_or(DomainError::AccountNotFound { account_id: dest_id })?;
-            Transaction::record_transfer_at(
-                RecordTransferParams {
-                    family_id,
-                    caller_member_id: owner,
-                    caller_role: Role::Owner,
-                    caller_permissions: &[],
-                    source_account: src,
-                    destination_account: dst,
-                    category: ctx.category.as_ref(),
-                    amount: amount.clone(),
-                    destination_amount: Some(destination_amount.clone()),
-                    tags: vec![],
-                    description: None,
+        .record(
+            family_id,
+            key,
+            &expected,
+            Some(source_id),
+            Some(dest_id),
+            None,
+            move |ctx| {
+                let src = ctx
+                    .source_account
+                    .as_ref()
+                    .ok_or(DomainError::AccountNotFound {
+                        account_id: source_id,
+                    })?;
+                let dst = ctx
+                    .destination_account
+                    .as_ref()
+                    .ok_or(DomainError::AccountNotFound {
+                        account_id: dest_id,
+                    })?;
+                Transaction::record_transfer_at(
+                    RecordTransferParams {
+                        family_id,
+                        caller_member_id: owner,
+                        caller_role: Role::Owner,
+                        caller_permissions: &[],
+                        source_account: src,
+                        destination_account: dst,
+                        category: ctx.category.as_ref(),
+                        amount: amount.clone(),
+                        destination_amount: Some(destination_amount.clone()),
+                        tags: vec![],
+                        description: None,
+                        occurred_at,
+                        idempotency_key: key,
+                    },
                     occurred_at,
-                    idempotency_key: key,
-                },
-                occurred_at,
-            )
-        })
+                )
+            },
+        )
         .await?;
     match outcome {
         RecordOutcome::Created(tx) => Ok(tx),
@@ -789,7 +819,14 @@ async fn soft_delete_tx(
         fam.family_id,
         target_id,
         move |tx, is_already_amended, original_accounts| {
-            tx.soft_delete_at(owner, Role::Owner, &[], is_already_amended, original_accounts, now)
+            tx.soft_delete_at(
+                owner,
+                Role::Owner,
+                &[],
+                is_already_amended,
+                original_accounts,
+                now,
+            )
         },
     )
     .await?;
@@ -856,7 +893,8 @@ async fn t1_t2_t11_backdated_amend_uses_watermark_b_then_rebuild_preserves_id_an
     .await?;
 
     let oct = YearMonth::from_ym(2026, 10)?;
-    let s_oct = compute_and_upsert_snapshot(&repos, &acct, oct, utc(2026, 11, 1, 0, 10, 0)?).await?;
+    let s_oct =
+        compute_and_upsert_snapshot(&repos, &acct, oct, utc(2026, 11, 1, 0, 10, 0)?).await?;
     assert_eq!(s_oct.closing_balance().amount(), Decimal::new(80000, 2));
 
     // T1: Amend October -100 expense to -60 dated in October on Nov 5 (worker not run).
@@ -873,7 +911,10 @@ async fn t1_t2_t11_backdated_amend_uses_watermark_b_then_rebuild_preserves_id_an
     )
     .await?;
     assert_eq!(pair.reversal.occurred_at(), orig_exp.occurred_at());
-    assert_eq!(derive_live_balance(&repos, &acct).await?.amount(), Decimal::new(84000, 2));
+    assert_eq!(
+        derive_live_balance(&repos, &acct).await?.amount(),
+        Decimal::new(84000, 2)
+    );
     let still_oct = repos
         .snapshots
         .find_latest(fam.family_id, acct.id())
@@ -896,9 +937,15 @@ async fn t1_t2_t11_backdated_amend_uses_watermark_b_then_rebuild_preserves_id_an
         .await?;
     assert_eq!(rebuilt1.len(), 1);
     assert_eq!(rebuilt1[0].id(), s_oct.id());
-    assert_eq!(rebuilt1[0].closing_balance().amount(), Decimal::new(84000, 2));
+    assert_eq!(
+        rebuilt1[0].closing_balance().amount(),
+        Decimal::new(84000, 2)
+    );
     assert_eq!(rebuilt1[0].as_of(), worker_now - Duration::minutes(6));
-    assert_eq!(derive_live_balance(&repos, &acct).await?.amount(), Decimal::new(84000, 2));
+    assert_eq!(
+        derive_live_balance(&repos, &acct).await?.amount(),
+        Decimal::new(84000, 2)
+    );
 
     let rebuilt2 = repos
         .snapshots
@@ -958,8 +1005,17 @@ async fn t3_t4_t6_open_month_term_c_delete_and_multi_month_carry_forward() -> Re
     }
 
     // T4: Soft-delete October +50 income on Nov 6 -> balance drops to 1000 immediately (term c), then rebuild Oct drops Oct to 1000.
-    soft_delete_tx(&repos.transactions, &fam, oct_inc.id(), utc(2026, 11, 6, 8, 0, 0)?).await?;
-    assert_eq!(derive_live_balance(&repos, &acct).await?.amount(), Decimal::new(100000, 2));
+    soft_delete_tx(
+        &repos.transactions,
+        &fam,
+        oct_inc.id(),
+        utc(2026, 11, 6, 8, 0, 0)?,
+    )
+    .await?;
+    assert_eq!(
+        derive_live_balance(&repos, &acct).await?.amount(),
+        Decimal::new(100000, 2)
+    );
     let t4_rebuilt = repos
         .snapshots
         .rebuild_forward(
@@ -971,8 +1027,14 @@ async fn t3_t4_t6_open_month_term_c_delete_and_multi_month_carry_forward() -> Re
             compute_snapshots_forward,
         )
         .await?;
-    assert_eq!(t4_rebuilt[0].closing_balance().amount(), Decimal::new(100000, 2));
-    assert_eq!(derive_live_balance(&repos, &acct).await?.amount(), Decimal::new(100000, 2));
+    assert_eq!(
+        t4_rebuilt[0].closing_balance().amount(),
+        Decimal::new(100000, 2)
+    );
+    assert_eq!(
+        derive_live_balance(&repos, &acct).await?.amount(),
+        Decimal::new(100000, 2)
+    );
 
     // T6: Record -30 backdated to 2026-08-20 on Nov 7 -> balance 970; rebuild Aug -> Aug/Sep/Oct drop by 30, Jul untouched.
     record_expense_at(
@@ -985,7 +1047,10 @@ async fn t3_t4_t6_open_month_term_c_delete_and_multi_month_carry_forward() -> Re
         utc(2026, 11, 7, 9, 0, 0)?,
     )
     .await?;
-    assert_eq!(derive_live_balance(&repos, &acct).await?.amount(), Decimal::new(97000, 2));
+    assert_eq!(
+        derive_live_balance(&repos, &acct).await?.amount(),
+        Decimal::new(97000, 2)
+    );
     let t6_rebuilt = repos
         .snapshots
         .rebuild_forward(
@@ -997,7 +1062,10 @@ async fn t3_t4_t6_open_month_term_c_delete_and_multi_month_carry_forward() -> Re
             compute_snapshots_forward,
         )
         .await?;
-    assert_eq!(year_months(&t6_rebuilt), vec!["2026-08", "2026-09", "2026-10"]);
+    assert_eq!(
+        year_months(&t6_rebuilt),
+        vec!["2026-08", "2026-09", "2026-10"]
+    );
     for snap in &t6_rebuilt {
         assert_eq!(snap.closing_balance().amount(), Decimal::new(97000, 2));
     }
@@ -1029,7 +1097,10 @@ async fn t3_t4_t6_open_month_term_c_delete_and_multi_month_carry_forward() -> Re
         utc(2026, 12, 2, 10, 0, 0)?,
     )
     .await?;
-    assert_eq!(derive_live_balance(&repos, &acct).await?.amount(), Decimal::new(95500, 2));
+    assert_eq!(
+        derive_live_balance(&repos, &acct).await?.amount(),
+        Decimal::new(95500, 2)
+    );
     let dec_noop = repos
         .snapshots
         .rebuild_forward(
@@ -1106,8 +1177,12 @@ async fn t7_cross_currency_transfer_amended_across_month_updates_both_accounts()
         description: None,
         occurred_at: nov_tx,
     };
-    let (owner, fam_id, usd_id, eur_id) =
-        (fam.owner_member_id, fam.family_id, usd_card.id(), eur_acct.id());
+    let (owner, fam_id, usd_id, eur_id) = (
+        fam.owner_member_id,
+        fam.family_id,
+        usd_card.id(),
+        eur_acct.id(),
+    );
     repos
         .transactions
         .amend(
@@ -1144,20 +1219,43 @@ async fn t7_cross_currency_transfer_amended_across_month_updates_both_accounts()
         )
         .await?;
 
-    assert_eq!(derive_live_balance(&repos, &usd_card).await?.amount(), Decimal::new(-8000, 2));
-    assert_eq!(derive_live_balance(&repos, &eur_acct).await?.amount(), Decimal::new(57400, 2));
+    assert_eq!(
+        derive_live_balance(&repos, &usd_card).await?.amount(),
+        Decimal::new(-8000, 2)
+    );
+    assert_eq!(
+        derive_live_balance(&repos, &eur_acct).await?.amount(),
+        Decimal::new(57400, 2)
+    );
 
     let rebuild_now = utc(2026, 11, 6, 9, 10, 0)?;
     let usd_rebuilt = repos
         .snapshots
-        .rebuild_forward(fam_id, usd_id, oct, RebuildScope::ExistingOnly, rebuild_now, compute_snapshots_forward)
+        .rebuild_forward(
+            fam_id,
+            usd_id,
+            oct,
+            RebuildScope::ExistingOnly,
+            rebuild_now,
+            compute_snapshots_forward,
+        )
         .await?;
     let eur_rebuilt = repos
         .snapshots
-        .rebuild_forward(fam_id, eur_id, oct, RebuildScope::ExistingOnly, rebuild_now, compute_snapshots_forward)
+        .rebuild_forward(
+            fam_id,
+            eur_id,
+            oct,
+            RebuildScope::ExistingOnly,
+            rebuild_now,
+            compute_snapshots_forward,
+        )
         .await?;
     assert_eq!(usd_rebuilt[0].closing_balance().amount(), Decimal::ZERO);
-    assert_eq!(eur_rebuilt[0].closing_balance().amount(), Decimal::new(50000, 2));
+    assert_eq!(
+        eur_rebuilt[0].closing_balance().amount(),
+        Decimal::new(50000, 2)
+    );
     Ok(())
 }
 
@@ -1201,9 +1299,13 @@ async fn t10_t12_t13_watermark_lag_guard_and_commit_ordering_races() -> Result<(
         utc(2026, 10, 31, 23, 59, 59)?,
     )
     .await?;
-    let s_oct = compute_and_upsert_snapshot(&repos, &acct, oct, utc(2026, 11, 1, 0, 10, 0)?).await?;
+    let s_oct =
+        compute_and_upsert_snapshot(&repos, &acct, oct, utc(2026, 11, 1, 0, 10, 0)?).await?;
     assert_eq!(s_oct.closing_balance().amount(), Decimal::new(46000, 2));
-    assert_eq!(derive_live_balance(&repos, &acct).await?.amount(), Decimal::new(46000, 2));
+    assert_eq!(
+        derive_live_balance(&repos, &acct).await?.amount(),
+        Decimal::new(46000, 2)
+    );
 
     // T13: Backdated Oct write with created_at = 00:05Z > as_of (00:04Z) stays out of snapshot,
     // is counted by formula (b), and gets folded on subsequent sweep rebuild.
@@ -1217,7 +1319,10 @@ async fn t10_t12_t13_watermark_lag_guard_and_commit_ordering_races() -> Result<(
         utc(2026, 11, 1, 0, 5, 0)?,
     )
     .await?;
-    assert_eq!(derive_live_balance(&repos, &acct).await?.amount(), Decimal::new(44500, 2));
+    assert_eq!(
+        derive_live_balance(&repos, &acct).await?.amount(),
+        Decimal::new(44500, 2)
+    );
     let stale = repos.snapshots.find_stale_snapshot_accounts().await?;
     assert_eq!(stale.len(), 1);
     let swept = repos
@@ -1232,13 +1337,20 @@ async fn t10_t12_t13_watermark_lag_guard_and_commit_ordering_races() -> Result<(
         )
         .await?;
     assert_eq!(swept[0].closing_balance().amount(), Decimal::new(44500, 2));
-    assert!(repos.snapshots.find_stale_snapshot_accounts().await?.is_empty());
+    assert!(
+        repos
+            .snapshots
+            .find_stale_snapshot_accounts()
+            .await?
+            .is_empty()
+    );
     Ok(())
 }
 
 #[tokio::test]
 #[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
-async fn t14_two_connection_single_tx_balance_read_resists_concurrent_snapshot_rebuild() -> Result<()> {
+async fn t14_two_connection_single_tx_balance_read_resists_concurrent_snapshot_rebuild()
+-> Result<()> {
     let (_container, repos) = start_repos().await?;
     let fam = seed_family(&repos.families, "T14 Isolation Home").await?;
     let acct = register_account(
@@ -1310,10 +1422,16 @@ async fn t14_two_connection_single_tx_balance_read_resists_concurrent_snapshot_r
     .fetch_one(&mut *tx1)
     .await?;
     tx1.commit().await?;
-    assert_eq!(closing_before + term_b_sum.unwrap_or(Decimal::ZERO), Decimal::new(90000, 2));
+    assert_eq!(
+        closing_before + term_b_sum.unwrap_or(Decimal::ZERO),
+        Decimal::new(90000, 2)
+    );
 
     // Fresh DsqlAccountBalanceReader call after commit also yields exact 900.00.
-    assert_eq!(derive_live_balance(&repos, &acct).await?.amount(), Decimal::new(90000, 2));
+    assert_eq!(
+        derive_live_balance(&repos, &acct).await?.amount(),
+        Decimal::new(90000, 2)
+    );
     Ok(())
 }
 
@@ -1370,31 +1488,93 @@ async fn t15_random_operation_property_test_preserves_balance_and_snap_w() -> Re
                 let occurred_at = utc(2026, month, day, 10, 0, 0)?;
                 let cents = 500 + (next_u64(&mut rng) % 4_500) as i64;
                 if next_u64(&mut rng).is_multiple_of(2) {
-                    let tx = record_income_at(&repos.transactions, &fam, acct.id(), salary, usd(cents)?, occurred_at, clock).await?;
-                    oracle.push(OracleTx { id: tx.id(), occurred_at, created_at: clock, deleted_at: None, signed_cents: cents, amended: false });
+                    let tx = record_income_at(
+                        &repos.transactions,
+                        &fam,
+                        acct.id(),
+                        salary,
+                        usd(cents)?,
+                        occurred_at,
+                        clock,
+                    )
+                    .await?;
+                    oracle.push(OracleTx {
+                        id: tx.id(),
+                        occurred_at,
+                        created_at: clock,
+                        deleted_at: None,
+                        signed_cents: cents,
+                        amended: false,
+                    });
                 } else {
-                    let tx = record_expense_at(&repos.transactions, &fam, acct.id(), groceries, usd(cents)?, occurred_at, clock).await?;
-                    oracle.push(OracleTx { id: tx.id(), occurred_at, created_at: clock, deleted_at: None, signed_cents: -cents, amended: false });
+                    let tx = record_expense_at(
+                        &repos.transactions,
+                        &fam,
+                        acct.id(),
+                        groceries,
+                        usd(cents)?,
+                        occurred_at,
+                        clock,
+                    )
+                    .await?;
+                    oracle.push(OracleTx {
+                        id: tx.id(),
+                        occurred_at,
+                        created_at: clock,
+                        deleted_at: None,
+                        signed_cents: -cents,
+                        amended: false,
+                    });
                 }
             }
             2 => {
                 // Amend an unamended active expense.
-                if let Some(pos) = oracle.iter().position(|t| !t.amended && t.deleted_at.is_none() && t.signed_cents < 0) {
+                if let Some(pos) = oracle
+                    .iter()
+                    .position(|t| !t.amended && t.deleted_at.is_none() && t.signed_cents < 0)
+                {
                     let target_id = oracle[pos].id;
                     let orig_occurred = oracle[pos].occurred_at;
                     let orig_signed = oracle[pos].signed_cents;
                     let new_cents = 500 + (next_u64(&mut rng) % 4_500) as i64;
                     let new_month = 6 + (next_u64(&mut rng) % 5) as u32;
                     let corr_occurred = utc(2026, new_month, 12, 10, 0, 0)?;
-                    let pair = amend_expense_at(&repos.transactions, &fam, target_id, acct.id(), groceries, usd(new_cents)?, corr_occurred, clock).await?;
+                    let pair = amend_expense_at(
+                        &repos.transactions,
+                        &fam,
+                        target_id,
+                        acct.id(),
+                        groceries,
+                        usd(new_cents)?,
+                        corr_occurred,
+                        clock,
+                    )
+                    .await?;
                     oracle[pos].amended = true;
-                    oracle.push(OracleTx { id: pair.reversal.id(), occurred_at: orig_occurred, created_at: clock, deleted_at: None, signed_cents: -orig_signed, amended: true });
-                    oracle.push(OracleTx { id: pair.corrected.id(), occurred_at: corr_occurred, created_at: clock, deleted_at: None, signed_cents: -new_cents, amended: false });
+                    oracle.push(OracleTx {
+                        id: pair.reversal.id(),
+                        occurred_at: orig_occurred,
+                        created_at: clock,
+                        deleted_at: None,
+                        signed_cents: -orig_signed,
+                        amended: true,
+                    });
+                    oracle.push(OracleTx {
+                        id: pair.corrected.id(),
+                        occurred_at: corr_occurred,
+                        created_at: clock,
+                        deleted_at: None,
+                        signed_cents: -new_cents,
+                        amended: false,
+                    });
                 }
             }
             3 => {
                 // Soft-delete an unamended active transaction.
-                if let Some(pos) = oracle.iter().position(|t| !t.amended && t.deleted_at.is_none()) {
+                if let Some(pos) = oracle
+                    .iter()
+                    .position(|t| !t.amended && t.deleted_at.is_none())
+                {
                     let target_id = oracle[pos].id;
                     soft_delete_tx(&repos.transactions, &fam, target_id, clock).await?;
                     oracle[pos].deleted_at = Some(clock);
@@ -1403,9 +1583,11 @@ async fn t15_random_operation_property_test_preserves_balance_and_snap_w() -> Re
             4 => {
                 // Close next month if clock can advance cleanly after it.
                 if next_close_month <= YearMonth::from_ym(2026, 10)? {
-                    let close_clock = clock.max(next_close_month.end_of_month_utc() + Duration::minutes(10));
+                    let close_clock =
+                        clock.max(next_close_month.end_of_month_utc() + Duration::minutes(10));
                     clock = close_clock;
-                    compute_and_upsert_snapshot(&repos, &acct, next_close_month, close_clock).await?;
+                    compute_and_upsert_snapshot(&repos, &acct, next_close_month, close_clock)
+                        .await?;
                     next_close_month = next_close_month.next_month()?;
                 }
             }
@@ -1414,7 +1596,17 @@ async fn t15_random_operation_property_test_preserves_balance_and_snap_w() -> Re
                 clock += Duration::minutes(10);
                 for stale in repos.snapshots.find_stale_snapshot_accounts().await? {
                     let fm = YearMonth::from_utc(stale.earliest_affected_occurred_at)?;
-                    repos.snapshots.rebuild_forward(stale.family_id, stale.account_id, fm, RebuildScope::ExistingOnly, clock, compute_snapshots_forward).await?;
+                    repos
+                        .snapshots
+                        .rebuild_forward(
+                            stale.family_id,
+                            stale.account_id,
+                            fm,
+                            RebuildScope::ExistingOnly,
+                            clock,
+                            compute_snapshots_forward,
+                        )
+                        .await?;
                 }
             }
         }
@@ -1426,18 +1618,41 @@ async fn t15_random_operation_property_test_preserves_balance_and_snap_w() -> Re
                 .map(|t| t.signed_cents)
                 .sum::<i64>();
         let live = derive_live_balance(&repos, &acct).await?;
-        assert_eq!(live.amount(), Decimal::new(expected_cents, 2), "mismatch at step {step}");
+        assert_eq!(
+            live.amount(),
+            Decimal::new(expected_cents, 2),
+            "mismatch at step {step}"
+        );
     }
 
     // Final sweep ensures every snapshot satisfies SNAP-W and zero stale accounts remain.
     clock += Duration::minutes(10);
     for stale in repos.snapshots.find_stale_snapshot_accounts().await? {
         let fm = YearMonth::from_utc(stale.earliest_affected_occurred_at)?;
-        repos.snapshots.rebuild_forward(stale.family_id, stale.account_id, fm, RebuildScope::ExistingOnly, clock, compute_snapshots_forward).await?;
+        repos
+            .snapshots
+            .rebuild_forward(
+                stale.family_id,
+                stale.account_id,
+                fm,
+                RebuildScope::ExistingOnly,
+                clock,
+                compute_snapshots_forward,
+            )
+            .await?;
     }
-    assert!(repos.snapshots.find_stale_snapshot_accounts().await?.is_empty());
+    assert!(
+        repos
+            .snapshots
+            .find_stale_snapshot_accounts()
+            .await?
+            .is_empty()
+    );
 
-    let snaps = repos.snapshots.list_for_account(fam.family_id, acct.id(), None, 20).await?;
+    let snaps = repos
+        .snapshots
+        .list_for_account(fam.family_id, acct.id(), None, 20)
+        .await?;
     for snap in snaps {
         let eom = snap.year_month().end_of_month_utc();
         let snap_expected_cents: i64 = opening_cents
@@ -1450,7 +1665,10 @@ async fn t15_random_operation_property_test_preserves_balance_and_snap_w() -> Re
                 })
                 .map(|t| t.signed_cents)
                 .sum::<i64>();
-        assert_eq!(snap.closing_balance().amount(), Decimal::new(snap_expected_cents, 2));
+        assert_eq!(
+            snap.closing_balance().amount(),
+            Decimal::new(snap_expected_cents, 2)
+        );
     }
     Ok(())
 }
@@ -1472,7 +1690,8 @@ async fn t16_dropped_event_drift_detected_and_repaired_by_maintenance_sweep() ->
     .await?;
     let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
     let oct = YearMonth::from_ym(2026, 10)?;
-    let s_oct = compute_and_upsert_snapshot(&repos, &acct, oct, utc(2026, 11, 1, 0, 10, 0)?).await?;
+    let s_oct =
+        compute_and_upsert_snapshot(&repos, &acct, oct, utc(2026, 11, 1, 0, 10, 0)?).await?;
 
     // Dropped event: backdated -120 Oct expense written on Nov 5 without triggering worker.
     record_expense_at(
@@ -1486,7 +1705,10 @@ async fn t16_dropped_event_drift_detected_and_repaired_by_maintenance_sweep() ->
     )
     .await?;
 
-    assert_eq!(derive_live_balance(&repos, &acct).await?.amount(), Decimal::new(88000, 2));
+    assert_eq!(
+        derive_live_balance(&repos, &acct).await?.amount(),
+        Decimal::new(88000, 2)
+    );
     let stale = repos.snapshots.find_stale_snapshot_accounts().await?;
     assert_eq!(stale.len(), 1);
     assert_eq!(stale[0].account_id, acct.id());
@@ -1505,8 +1727,20 @@ async fn t16_dropped_event_drift_detected_and_repaired_by_maintenance_sweep() ->
         .await?;
     assert_eq!(repaired.len(), 1);
     assert_eq!(repaired[0].id(), s_oct.id());
-    assert_eq!(repaired[0].closing_balance().amount(), Decimal::new(88000, 2));
-    assert!(repos.snapshots.find_stale_snapshot_accounts().await?.is_empty());
-    assert_eq!(derive_live_balance(&repos, &acct).await?.amount(), Decimal::new(88000, 2));
+    assert_eq!(
+        repaired[0].closing_balance().amount(),
+        Decimal::new(88000, 2)
+    );
+    assert!(
+        repos
+            .snapshots
+            .find_stale_snapshot_accounts()
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        derive_live_balance(&repos, &acct).await?.amount(),
+        Decimal::new(88000, 2)
+    );
     Ok(())
 }

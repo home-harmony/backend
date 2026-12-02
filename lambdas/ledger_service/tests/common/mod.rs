@@ -342,7 +342,11 @@ impl InMemoryTransactionRepo {
             .ok_or(DomainError::CategoryNotFound { category_id: id })
     }
 
-    async fn owned_account_ids(&self, family_id: FamilyId, member_id: MemberId) -> HashSet<AccountId> {
+    async fn owned_account_ids(
+        &self,
+        family_id: FamilyId,
+        member_id: MemberId,
+    ) -> HashSet<AccountId> {
         self.accounts
             .lock()
             .await
@@ -888,7 +892,13 @@ pub fn put_req(
 }
 
 pub fn delete_req(uri: &str, user_id: UserId, family_header: &str) -> Result<Request<Body>> {
-    request_with_auth(Method::DELETE, uri, Some(user_id), Some(family_header), None)
+    request_with_auth(
+        Method::DELETE,
+        uri,
+        Some(user_id),
+        Some(family_header),
+        None,
+    )
 }
 
 pub fn request_with_auth(
@@ -974,7 +984,10 @@ pub fn assert_security_headers(headers: &HeaderMap) -> Result<()> {
         nosniff == Some("nosniff"),
         "missing nosniff header: {nosniff:?}"
     );
-    anyhow::ensure!(cache == Some("no-store"), "missing no-store header: {cache:?}");
+    anyhow::ensure!(
+        cache == Some("no-store"),
+        "missing no-store header: {cache:?}"
+    );
     Ok(())
 }
 
@@ -993,7 +1006,10 @@ fn matches_list_filter(
     {
         return false;
     }
-    if filter.category_id.is_some_and(|cid| tx.category_id() != Some(cid)) {
+    if filter
+        .category_id
+        .is_some_and(|cid| tx.category_id() != Some(cid))
+    {
         return false;
     }
     if filter.account_id.is_some_and(|aid| {

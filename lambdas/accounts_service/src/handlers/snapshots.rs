@@ -81,7 +81,12 @@ where
     let fetch_limit = u32::try_from(parsed.limit.query_limit_plus_one()).unwrap_or(51);
     let rows = state
         .snapshot_repo
-        .list_for_account(claims.family_id, account_id, parsed.before_month, fetch_limit)
+        .list_for_account(
+            claims.family_id,
+            account_id,
+            parsed.before_month,
+            fetch_limit,
+        )
         .await?;
     Ok(build_snapshot_page(rows, parsed.limit))
 }
@@ -109,7 +114,11 @@ fn parse_snapshots_query(
     query: Result<Query<ListSnapshotsQuery>, QueryRejection>,
 ) -> Result<ParsedSnapshotsQuery, ApiError> {
     let Query(raw) = query.map_err(|err| {
-        ApiError::problem(StatusCode::BAD_REQUEST, "INVALID_QUERY_PARAM", err.body_text())
+        ApiError::problem(
+            StatusCode::BAD_REQUEST,
+            "INVALID_QUERY_PARAM",
+            err.body_text(),
+        )
     })?;
     let before_month = raw
         .cursor
