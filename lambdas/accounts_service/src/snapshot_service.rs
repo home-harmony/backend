@@ -1,25 +1,21 @@
-//! Month-end `AccountBalanceSnapshot` computation service (reusable by Sprint 6 EventBridge Scheduler).
+//! Month-end `AccountBalanceSnapshot` forward-rebuild service.
 
 use chrono::{DateTime, Utc};
 
 use domain::{
-    entities::{AccountBalanceSnapshot, PaymentAccount, compute_month_end_snapshot},
+    entities::{AccountBalanceSnapshot, compute_snapshots_forward, ensure_month_closed},
     errors::DomainError,
-    ports::{
-        AccountLedgerDeltaReader, AccountSnapshotRepository, EventPublisher,
-        PaymentAccountRepository,
-    },
+    events::DomainEvent,
+    ports::{AccountSnapshotRepository, EventPublisher, PaymentAccountRepository, RebuildScope},
     value_objects::{AccountId, FamilyId, YearMonth},
 };
 
 use crate::handlers::publish_best_effort;
 
-/// Computes, upserts idempotently, and publishes `AccountBalanceSnapshotted` for one account.
-#[allow(clippy::too_many_arguments)]
-pub async fn compute_and_store_account_snapshot<R, S, L, P>(
-    account_repo: &R,
+/// Rebuilds `target_month` (and any later existing snapshots) forward in one transaction,
+/// publishing `AccountBalanceSnapshotted` with persisted snapshot IDs (`R4`, `R6`, `D6`, `D7`).
+pub async fn compute_and_store_account_snapshot<S, P>(
     snapshot_repo: &S,
-    delta_reader: &L,
     publisher: &P,
     family_id: FamilyId,
     account_id: AccountId,
@@ -27,32 +23,37 @@ pub async fn compute_and_store_account_snapshot<R, S, L, P>(
     now: DateTime<Utc>,
 ) -> Result<AccountBalanceSnapshot, DomainError>
 where
-    R: PaymentAccountRepository,
     S: AccountSnapshotRepository,
-    L: AccountLedgerDeltaReader,
     P: EventPublisher,
 {
-    let account = account_repo
-        .find_by_id(family_id, account_id)
-        .await?
-        .ok_or(DomainError::AccountNotFound { account_id })?;
-    compute_for_loaded_account(
-        snapshot_repo,
-        delta_reader,
-        publisher,
-        &account,
-        target_month,
-        now,
-    )
-    .await
+    ensure_month_closed(target_month, now)?;
+    let persisted = snapshot_repo
+        .rebuild_forward(
+            family_id,
+            account_id,
+            target_month,
+            RebuildScope::CloseMonth,
+            now,
+            compute_snapshots_forward,
+        )
+        .await?;
+    let events: Vec<DomainEvent> = persisted
+        .iter()
+        .map(AccountBalanceSnapshot::snapshotted_event)
+        .collect();
+    publish_best_effort(publisher, &events).await;
+    persisted
+        .into_iter()
+        .find(|s| s.year_month() == target_month)
+        .ok_or_else(|| DomainError::Internal {
+            message: format!("Missing persisted snapshot for target month {target_month}"),
+        })
 }
 
-/// Computes, upserts idempotently, and publishes month-end snapshots for every active account in a family.
-#[allow(clippy::too_many_arguments)]
-pub async fn compute_and_store_family_snapshots<R, S, L, P>(
+/// Computes and stores month-end snapshots for every active account in `family_id`.
+pub async fn compute_and_store_family_snapshots<R, S, P>(
     account_repo: &R,
     snapshot_repo: &S,
-    delta_reader: &L,
     publisher: &P,
     family_id: FamilyId,
     target_month: YearMonth,
@@ -61,17 +62,17 @@ pub async fn compute_and_store_family_snapshots<R, S, L, P>(
 where
     R: PaymentAccountRepository,
     S: AccountSnapshotRepository,
-    L: AccountLedgerDeltaReader,
     P: EventPublisher,
 {
+    ensure_month_closed(target_month, now)?;
     let accounts = account_repo.list_for_family(family_id, false).await?;
     let mut snapshots = Vec::with_capacity(accounts.len());
     for account in &accounts {
-        let snapshot = compute_for_loaded_account(
+        let snapshot = compute_and_store_account_snapshot(
             snapshot_repo,
-            delta_reader,
             publisher,
-            account,
+            family_id,
+            account.id(),
             target_month,
             now,
         )
@@ -79,34 +80,4 @@ where
         snapshots.push(snapshot);
     }
     Ok(snapshots)
-}
-
-async fn compute_for_loaded_account<S, L, P>(
-    snapshot_repo: &S,
-    delta_reader: &L,
-    publisher: &P,
-    account: &PaymentAccount,
-    target_month: YearMonth,
-    now: DateTime<Utc>,
-) -> Result<AccountBalanceSnapshot, DomainError>
-where
-    S: AccountSnapshotRepository,
-    L: AccountLedgerDeltaReader,
-    P: EventPublisher,
-{
-    let family_id = account.family_id();
-    let account_id = account.id();
-    let prior = snapshot_repo
-        .find_latest_before(family_id, account_id, target_month)
-        .await?;
-    let after_exclusive = prior.as_ref().map(|s| s.year_month().end_of_month_utc());
-    let through_inclusive = Some(target_month.end_of_month_utc());
-    let movements = delta_reader
-        .list_active_movements_after(family_id, account_id, after_exclusive, through_inclusive)
-        .await?;
-    let (snapshot, events) =
-        compute_month_end_snapshot(account, prior.as_ref(), target_month, &movements, now)?;
-    snapshot_repo.upsert(&snapshot).await?;
-    publish_best_effort(publisher, &events).await;
-    Ok(snapshot)
 }

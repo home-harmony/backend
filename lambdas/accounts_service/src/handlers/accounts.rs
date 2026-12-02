@@ -18,10 +18,7 @@ use domain::{
     },
     errors::DomainError,
     events::DomainEvent,
-    ports::{
-        AccountLedgerDeltaReader, AccountSnapshotRepository, EventPublisher, MembershipReader,
-        PaymentAccountRepository,
-    },
+    ports::{AccountBalanceReader, EventPublisher, MembershipReader, PaymentAccountRepository},
     value_objects::{
         AccountId, AccountName, BankName, CurrencyCode, FamilyId, HexColor, LastFour, MemberId,
         Money, Role, SignedMoney,
@@ -66,15 +63,15 @@ where
 }
 
 /// `GET /accounts` — lists visible payment accounts in the caller's active family.
-pub async fn get_accounts<R, S, L, M, P>(
-    State(state): State<AppState<R, S, L, M, P>>,
+pub async fn get_accounts<R, S, B, M, P>(
+    State(state): State<AppState<R, S, B, M, P>>,
     claims: AuthClaims,
     query: Result<Query<ListAccountsQuery>, QueryRejection>,
 ) -> Response
 where
     R: PaymentAccountRepository + Send + Sync + 'static,
-    S: AccountSnapshotRepository + Send + Sync + 'static,
-    L: AccountLedgerDeltaReader + Send + Sync + 'static,
+    S: Send + Sync + 'static,
+    B: AccountBalanceReader + Send + Sync + 'static,
     M: Send + Sync + 'static,
     P: Send + Sync + 'static,
 {
@@ -96,15 +93,15 @@ where
 }
 
 /// `GET /accounts/{id}` — returns a single active payment account visible to the caller.
-pub async fn get_account<R, S, L, M, P>(
-    State(state): State<AppState<R, S, L, M, P>>,
+pub async fn get_account<R, S, B, M, P>(
+    State(state): State<AppState<R, S, B, M, P>>,
     claims: AuthClaims,
     Path(raw_id): Path<String>,
 ) -> Response
 where
     R: PaymentAccountRepository + Send + Sync + 'static,
-    S: AccountSnapshotRepository + Send + Sync + 'static,
-    L: AccountLedgerDeltaReader + Send + Sync + 'static,
+    S: Send + Sync + 'static,
+    B: AccountBalanceReader + Send + Sync + 'static,
     M: Send + Sync + 'static,
     P: Send + Sync + 'static,
 {
@@ -119,16 +116,16 @@ where
 }
 
 /// `PUT /accounts/{id}` — updates mutable metadata on an active payment account.
-pub async fn put_account<R, S, L, M, P>(
-    State(state): State<AppState<R, S, L, M, P>>,
+pub async fn put_account<R, S, B, M, P>(
+    State(state): State<AppState<R, S, B, M, P>>,
     claims: AuthClaims,
     Path(raw_id): Path<String>,
     ApiJson(req): ApiJson<UpdateAccountRequest>,
 ) -> Response
 where
     R: PaymentAccountRepository + Send + Sync + 'static,
-    S: AccountSnapshotRepository + Send + Sync + 'static,
-    L: AccountLedgerDeltaReader + Send + Sync + 'static,
+    S: Send + Sync + 'static,
+    B: AccountBalanceReader + Send + Sync + 'static,
     M: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
@@ -238,15 +235,14 @@ fn build_register_params(
     })
 }
 
-async fn list_accounts_workflow<R, S, L, M, P>(
-    state: &AppState<R, S, L, M, P>,
+async fn list_accounts_workflow<R, S, B, M, P>(
+    state: &AppState<R, S, B, M, P>,
     claims: &AuthClaims,
     include_deleted: bool,
 ) -> Result<ListAccountsResponse, DomainError>
 where
     R: PaymentAccountRepository,
-    S: AccountSnapshotRepository,
-    L: AccountLedgerDeltaReader,
+    B: AccountBalanceReader,
 {
     let accounts = state
         .repo
@@ -263,15 +259,14 @@ where
     Ok(ListAccountsResponse { items })
 }
 
-async fn get_account_workflow<R, S, L, M, P>(
-    state: &AppState<R, S, L, M, P>,
+async fn get_account_workflow<R, S, B, M, P>(
+    state: &AppState<R, S, B, M, P>,
     claims: &AuthClaims,
     account_id: AccountId,
 ) -> Result<AccountResponse, DomainError>
 where
     R: PaymentAccountRepository,
-    S: AccountSnapshotRepository,
-    L: AccountLedgerDeltaReader,
+    B: AccountBalanceReader,
 {
     let account = state
         .repo
@@ -286,16 +281,15 @@ where
     Ok(AccountResponse::with_current_balance(&account, balance))
 }
 
-async fn update_account_workflow<R, S, L, M, P>(
-    state: &AppState<R, S, L, M, P>,
+async fn update_account_workflow<R, S, B, M, P>(
+    state: &AppState<R, S, B, M, P>,
     claims: &AuthClaims,
     account_id: AccountId,
     req: UpdateAccountRequest,
 ) -> Result<AccountResponse, DomainError>
 where
     R: PaymentAccountRepository,
-    S: AccountSnapshotRepository,
-    L: AccountLedgerDeltaReader,
+    B: AccountBalanceReader,
     P: EventPublisher,
 {
     let fields = parse_update_fields(req)?;
@@ -331,27 +325,19 @@ where
     Ok(())
 }
 
-async fn derive_balance_for_account<R, S, L, M, P>(
-    state: &AppState<R, S, L, M, P>,
+async fn derive_balance_for_account<R, S, B, M, P>(
+    state: &AppState<R, S, B, M, P>,
     family_id: FamilyId,
     account: &PaymentAccount,
 ) -> Result<SignedMoney, DomainError>
 where
-    S: AccountSnapshotRepository,
-    L: AccountLedgerDeltaReader,
+    B: AccountBalanceReader,
 {
-    let latest = state
-        .snapshot_repo
-        .find_latest(family_id, account.id())
+    let inputs = state
+        .balance_reader
+        .read_balance_inputs(family_id, account.id())
         .await?;
-    let after_exclusive = latest
-        .as_ref()
-        .map(|snap| snap.year_month().end_of_month_utc());
-    let movements = state
-        .delta_reader
-        .list_active_movements_after(family_id, account.id(), after_exclusive, None)
-        .await?;
-    derive_current_balance(account, latest.as_ref(), &movements)
+    derive_current_balance(account, inputs.latest_snapshot.as_ref(), &inputs.movements)
 }
 
 fn apply_account_update(

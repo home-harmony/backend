@@ -13,7 +13,7 @@ use api::{
 };
 use domain::{
     ports::{
-        AccountLedgerDeltaReader, AccountSnapshotRepository, EventPublisher, MembershipReader,
+        AccountBalanceReader, AccountSnapshotRepository, EventPublisher, MembershipReader,
         PaymentAccountRepository,
     },
     value_objects::{DomainAction, Permission},
@@ -22,11 +22,11 @@ use domain::{
 use crate::{app_state::AppState, handlers};
 
 /// Builds the `accounts_service` Axum [`Router`] for all Payment Accounts endpoints.
-pub fn build_router<R, S, L, M, P>(state: AppState<R, S, L, M, P>) -> Router
+pub fn build_router<R, S, B, M, P>(state: AppState<R, S, B, M, P>) -> Router
 where
     R: PaymentAccountRepository + Send + Sync + 'static,
     S: AccountSnapshotRepository + Send + Sync + 'static,
-    L: AccountLedgerDeltaReader + Send + Sync + 'static,
+    B: AccountBalanceReader + Send + Sync + 'static,
     M: MembershipReader + Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
@@ -39,14 +39,14 @@ where
         .with_state(state)
 }
 
-fn add_collection_routes<R, S, L, M, P>(
-    router: Router<AppState<R, S, L, M, P>>,
-    state: &AppState<R, S, L, M, P>,
-) -> Router<AppState<R, S, L, M, P>>
+fn add_collection_routes<R, S, B, M, P>(
+    router: Router<AppState<R, S, B, M, P>>,
+    state: &AppState<R, S, B, M, P>,
+) -> Router<AppState<R, S, B, M, P>>
 where
     R: PaymentAccountRepository + Send + Sync + 'static,
-    S: AccountSnapshotRepository + Send + Sync + 'static,
-    L: AccountLedgerDeltaReader + Send + Sync + 'static,
+    S: Send + Sync + 'static,
+    B: AccountBalanceReader + Send + Sync + 'static,
     M: MembershipReader + Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
@@ -56,7 +56,7 @@ where
             with_family_auth(
                 state,
                 DomainAction::AccessAccounts,
-                get(handlers::get_accounts::<R, S, L, M, P>),
+                get(handlers::get_accounts::<R, S, B, M, P>),
             ),
         )
         .route(
@@ -64,36 +64,36 @@ where
             with_family_auth(
                 state,
                 DomainAction::Permission(Permission::ManageOwnAccounts),
-                post(handlers::post_accounts::<R, S, L, M, P>),
+                post(handlers::post_accounts::<R, S, B, M, P>),
             ),
         )
 }
 
-fn add_item_routes<R, S, L, M, P>(
-    router: Router<AppState<R, S, L, M, P>>,
-    state: &AppState<R, S, L, M, P>,
-) -> Router<AppState<R, S, L, M, P>>
+fn add_item_routes<R, S, B, M, P>(
+    router: Router<AppState<R, S, B, M, P>>,
+    state: &AppState<R, S, B, M, P>,
+) -> Router<AppState<R, S, B, M, P>>
 where
     R: PaymentAccountRepository + Send + Sync + 'static,
-    S: AccountSnapshotRepository + Send + Sync + 'static,
-    L: AccountLedgerDeltaReader + Send + Sync + 'static,
+    S: Send + Sync + 'static,
+    B: AccountBalanceReader + Send + Sync + 'static,
     M: MembershipReader + Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let get_route = with_family_auth(
         state,
         DomainAction::AccessAccounts,
-        get(handlers::get_account::<R, S, L, M, P>),
+        get(handlers::get_account::<R, S, B, M, P>),
     );
     let put_route = with_family_auth(
         state,
         DomainAction::Permission(Permission::ManageOwnAccounts),
-        put(handlers::put_account::<R, S, L, M, P>),
+        put(handlers::put_account::<R, S, B, M, P>),
     );
     let delete_route = with_family_auth(
         state,
         DomainAction::Permission(Permission::ManageOwnAccounts),
-        delete(handlers::delete_account::<R, S, L, M, P>),
+        delete(handlers::delete_account::<R, S, B, M, P>),
     );
     router
         .route("/accounts/{id}", get_route)

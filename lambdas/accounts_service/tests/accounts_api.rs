@@ -12,10 +12,10 @@ use uuid::Uuid;
 
 use accounts_service::{compute_and_store_account_snapshot, compute_and_store_family_snapshots};
 use common::{
-    InMemoryAccountRepo, InMemoryLedgerDeltaReader, InMemoryMembershipReader,
-    InMemorySnapshotRepo, RoleMatrixFixture, TestActor, assert_problem, assert_security_headers,
-    delete_req, get_req, post_req, put_req, seed_account, seed_movement, seed_snapshot, send,
-    send_json, soft_delete_seed, test_app, test_app_with_ledger,
+    InMemoryAccountRepo, InMemoryBalanceReader, InMemoryMembershipReader, InMemorySnapshotRepo,
+    RoleMatrixFixture, TestActor, assert_problem, assert_security_headers, delete_req, get_req,
+    post_req, put_req, seed_account, seed_movement, seed_movement_with_lifecycle, seed_snapshot,
+    seed_snapshot_with_as_of, send, send_json, soft_delete_seed, test_app, test_app_with_ledger,
 };
 use domain::{
     errors::DomainError,
@@ -713,11 +713,14 @@ async fn derived_current_balance_on_get_list_get_by_id_and_put_covers_negative_f
         eur_bank.clone(),
     ]));
     let snap_repo = Arc::new(InMemorySnapshotRepo::with_snapshots(vec![oct_snap]));
-    let delta_reader = Arc::new(InMemoryLedgerDeltaReader::with_movements(movements));
+    let balance_reader = Arc::new(InMemoryBalanceReader::with_snapshots_and_movements(
+        snap_repo.snapshots_handle(),
+        movements,
+    ));
     let app = test_app_with_ledger(
         repo,
         snap_repo,
-        delta_reader,
+        balance_reader,
         Arc::new(InMemoryMembershipReader::from_fixture(&fx)),
         Arc::new(SpyPublisher::new()),
     );
@@ -806,7 +809,7 @@ async fn get_account_snapshots_paginates_keyset_and_enforces_default_limit_24() 
     let app = test_app_with_ledger(
         repo,
         snap_repo,
-        Arc::new(InMemoryLedgerDeltaReader::default()),
+        Arc::new(InMemoryBalanceReader::default()),
         Arc::new(InMemoryMembershipReader::from_fixture(&fx)),
         Arc::new(SpyPublisher::new()),
     );
@@ -823,6 +826,7 @@ async fn get_account_snapshots_paginates_keyset_and_enforces_default_limit_24() 
     assert_eq!(items1[0]["account_id"], account.id().to_string());
     assert_eq!(items1[0]["closing_balance"], json!({"amount": "125.00", "currency": "USD"}));
     assert!(items1[0]["id"].as_str().is_some());
+    assert!(items1[0]["as_of"].as_str().is_some());
     assert!(items1[0]["computed_at"].as_str().is_some());
     assert_eq!(items1[23]["year_month"], "2024-03");
     assert_eq!(page1["has_more"], true);
@@ -926,7 +930,7 @@ async fn get_account_snapshots_errors_and_seven_actor_rbac_matrix() {
     let app = test_app_with_ledger(
         repo,
         Arc::new(InMemorySnapshotRepo::default()),
-        Arc::new(InMemoryLedgerDeltaReader::default()),
+        Arc::new(InMemoryBalanceReader::default()),
         Arc::new(InMemoryMembershipReader::from_fixture(&fx)),
         Arc::new(SpyPublisher::new()),
     );
@@ -1110,19 +1114,41 @@ async fn snapshot_service_computes_persists_idempotently_and_emits_events_for_ac
         deleted_acc.clone(),
         other_fam_acc.clone(),
     ]);
-    let snapshot_repo = InMemorySnapshotRepo::default();
-    let delta_reader = InMemoryLedgerDeltaReader::with_movements(movements);
+    let snapshot_repo = InMemorySnapshotRepo::with_state(
+        vec![
+            acc1.clone(),
+            acc2.clone(),
+            deleted_acc.clone(),
+            other_fam_acc.clone(),
+        ],
+        Vec::new(),
+        movements,
+    );
     let spy = SpyPublisher::new();
     let oct = YearMonth::from_ym(2026, 10).unwrap();
     let nov = YearMonth::from_ym(2026, 11).unwrap();
-    let now_oct = Utc.with_ymd_and_hms(2026, 11, 1, 0, 5, 0).unwrap();
-    let now_nov = Utc.with_ymd_and_hms(2026, 12, 1, 0, 5, 0).unwrap();
+    let too_early_oct = Utc.with_ymd_and_hms(2026, 11, 1, 0, 5, 0).unwrap();
+    let now_oct = Utc.with_ymd_and_hms(2026, 11, 1, 0, 10, 0).unwrap();
+    let now_nov = Utc.with_ymd_and_hms(2026, 12, 1, 0, 10, 0).unwrap();
+
+    // Reject October snapshot while still inside 6-minute WATERMARK_LAG (`MonthNotClosed`).
+    let early_err = compute_and_store_account_snapshot(
+        &snapshot_repo,
+        &spy,
+        fx.family_id,
+        acc1.id(),
+        oct,
+        too_early_oct,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(early_err, DomainError::MonthNotClosed { year_month } if year_month == oct));
+    assert!(spy.events().await.is_empty());
 
     // Compute family snapshots for October (skips deleted_acc and other_fam_acc).
     let oct_snaps = compute_and_store_family_snapshots(
         &account_repo,
         &snapshot_repo,
-        &delta_reader,
         &spy,
         fx.family_id,
         oct,
@@ -1134,6 +1160,7 @@ async fn snapshot_service_computes_persists_idempotently_and_emits_events_for_ac
     let s1 = oct_snaps.iter().find(|s| s.account_id() == acc1.id()).unwrap();
     let s2 = oct_snaps.iter().find(|s| s.account_id() == acc2.id()).unwrap();
     assert_eq!(s1.closing_balance().amount(), dec!(800.00));
+    assert_eq!(s1.as_of(), too_early_oct - chrono::Duration::minutes(1)); // 00:04:00Z
     assert_eq!(s2.closing_balance().amount(), dec!(-125.00));
     assert_eq!(snapshot_repo.all_snapshots().await.len(), 2);
 
@@ -1145,11 +1172,9 @@ async fn snapshot_service_computes_persists_idempotently_and_emits_events_for_ac
             if *family_id == fx.family_id && *year_month == oct
     )));
 
-    // Idempotent re-run for acc1 October upserts in place (no duplicate row).
+    // Idempotent re-run for acc1 October preserves the persisted snapshot ID (R6) without duplicate rows.
     let recomputed = compute_and_store_account_snapshot(
-        &account_repo,
         &snapshot_repo,
-        &delta_reader,
         &spy,
         fx.family_id,
         acc1.id(),
@@ -1158,14 +1183,13 @@ async fn snapshot_service_computes_persists_idempotently_and_emits_events_for_ac
     )
     .await
     .unwrap();
+    assert_eq!(recomputed.id(), s1.id());
     assert_eq!(recomputed.closing_balance().amount(), dec!(800.00));
     assert_eq!(snapshot_repo.all_snapshots().await.len(), 2);
 
-    // Chained November snapshot uses October snapshot (800) + November inflow (350) = 1150.
+    // Chained November snapshot uses October (800) + November inflow (350) = 1150.
     let nov_snap = compute_and_store_account_snapshot(
-        &account_repo,
         &snapshot_repo,
-        &delta_reader,
         &spy,
         fx.family_id,
         acc1.id(),
@@ -1177,12 +1201,50 @@ async fn snapshot_service_computes_persists_idempotently_and_emits_events_for_ac
     assert_eq!(nov_snap.closing_balance().amount(), dec!(1150.00));
     assert_eq!(snapshot_repo.all_snapshots().await.len(), 3);
 
+    // Backdated October +100 movement created on 2026-12-02 causes October close rebuild
+    // to carry forward into existing November snapshot (800->900, 1150->1250) preserving both IDs.
+    snapshot_repo
+        .push_movement(
+            fx.family_id,
+            seed_movement_with_lifecycle(
+                Utc.with_ymd_and_hms(2026, 10, 25, 12, 0, 0).unwrap(),
+                Utc.with_ymd_and_hms(2026, 12, 2, 9, 0, 0).unwrap(),
+                None,
+                None,
+                Some(acc1.id()),
+                dec!(100.00),
+                "USD",
+                None,
+            )
+            .unwrap(),
+        )
+        .await;
+    let now_after_backdate = Utc.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap();
+    let rebuilt_oct = compute_and_store_account_snapshot(
+        &snapshot_repo,
+        &spy,
+        fx.family_id,
+        acc1.id(),
+        oct,
+        now_after_backdate,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rebuilt_oct.id(), s1.id());
+    assert_eq!(rebuilt_oct.closing_balance().amount(), dec!(900.00));
+    let nov_after = snapshot_repo
+        .all_snapshots()
+        .await
+        .into_iter()
+        .find(|s| s.account_id() == acc1.id() && s.year_month() == nov)
+        .unwrap();
+    assert_eq!(nov_after.id(), nov_snap.id());
+    assert_eq!(nov_after.closing_balance().amount(), dec!(1250.00));
+
     // Missing or cross-tenant account returns AccountNotFound with 0 new events.
     let events_before = spy.events().await.len();
     let err = compute_and_store_account_snapshot(
-        &account_repo,
         &snapshot_repo,
-        &delta_reader,
         &spy,
         fx.family_id,
         other_fam_acc.id(),
@@ -1197,9 +1259,7 @@ async fn snapshot_service_computes_persists_idempotently_and_emits_events_for_ac
     // Best-effort publish: EventBridge failure still persists and returns Ok.
     let failing_pub = SpyPublisher::failing("eventbridge down");
     let res = compute_and_store_account_snapshot(
-        &account_repo,
         &snapshot_repo,
-        &delta_reader,
         &failing_pub,
         fx.family_id,
         acc2.id(),
@@ -1210,6 +1270,120 @@ async fn snapshot_service_computes_persists_idempotently_and_emits_events_for_ac
     .unwrap();
     assert_eq!(res.closing_balance().amount(), dec!(-125.00));
     assert_eq!(snapshot_repo.all_snapshots().await.len(), 4);
+}
+
+#[tokio::test]
+async fn get_account_derives_exact_balance_with_watermark_terms_b_and_c_before_worker_rebuild() {
+    let fx = RoleMatrixFixture::new();
+    let account = seed_account(
+        fx.family_id,
+        &fx.owner,
+        "Checking",
+        AccountKind::BankAccount,
+        "USD",
+        dec!(1000.00),
+        None,
+    )
+    .unwrap();
+
+    // October snapshot closed at 950 (opening 1000 - 100 expense + 50 income), watermarked as_of = 00:04Z.
+    let oct_snap = seed_snapshot_with_as_of(
+        fx.family_id,
+        account.id(),
+        "2026-10",
+        dec!(950.00),
+        "USD",
+        Utc.with_ymd_and_hms(2026, 11, 1, 0, 4, 0).unwrap(),
+        Utc.with_ymd_and_hms(2026, 11, 1, 0, 10, 0).unwrap(),
+    )
+    .unwrap();
+
+    let movements = vec![
+        // Already folded (-100) then remains active -> ignored by term (a)/(b)/(c)
+        (
+            fx.family_id,
+            seed_movement_with_lifecycle(
+                Utc.with_ymd_and_hms(2026, 10, 10, 12, 0, 0).unwrap(),
+                Utc.with_ymd_and_hms(2026, 10, 10, 12, 0, 0).unwrap(),
+                None,
+                Some(account.id()),
+                None,
+                dec!(100.00),
+                "USD",
+                None,
+            )
+            .unwrap(),
+        ),
+        // Term (b): backdated October amend after as_of (+100 reversal - 60 corrected = +40 net)
+        (
+            fx.family_id,
+            seed_movement_with_lifecycle(
+                Utc.with_ymd_and_hms(2026, 10, 10, 12, 0, 0).unwrap(),
+                Utc.with_ymd_and_hms(2026, 11, 5, 9, 0, 0).unwrap(),
+                None,
+                None,
+                Some(account.id()),
+                dec!(100.00),
+                "USD",
+                None,
+            )
+            .unwrap(),
+        ),
+        (
+            fx.family_id,
+            seed_movement_with_lifecycle(
+                Utc.with_ymd_and_hms(2026, 10, 10, 12, 0, 0).unwrap(),
+                Utc.with_ymd_and_hms(2026, 11, 5, 9, 0, 0).unwrap(),
+                None,
+                Some(account.id()),
+                None,
+                dec!(60.00),
+                "USD",
+                None,
+            )
+            .unwrap(),
+        ),
+        // Term (c): +50 income folded at as_of, then soft-deleted on Nov 6 -> subtract 50
+        (
+            fx.family_id,
+            seed_movement_with_lifecycle(
+                Utc.with_ymd_and_hms(2026, 10, 20, 12, 0, 0).unwrap(),
+                Utc.with_ymd_and_hms(2026, 10, 20, 12, 0, 0).unwrap(),
+                Some(Utc.with_ymd_and_hms(2026, 11, 6, 8, 0, 0).unwrap()),
+                None,
+                Some(account.id()),
+                dec!(50.00),
+                "USD",
+                None,
+            )
+            .unwrap(),
+        ),
+    ];
+
+    let repo = Arc::new(InMemoryAccountRepo::with_accounts(vec![account.clone()]));
+    let snap_repo = Arc::new(InMemorySnapshotRepo::with_snapshots(vec![oct_snap]));
+    let balance_reader = Arc::new(InMemoryBalanceReader::with_snapshots_and_movements(
+        snap_repo.snapshots_handle(),
+        movements,
+    ));
+    let app = test_app_with_ledger(
+        repo,
+        snap_repo,
+        balance_reader,
+        Arc::new(InMemoryMembershipReader::from_fixture(&fx)),
+        Arc::new(SpyPublisher::new()),
+    );
+
+    // Expected: 950 + 40 (term b) - 50 (term c) = 940.00
+    let req = get_req(
+        &format!("/accounts/{}", account.id()),
+        Some(fx.owner.user_id),
+        Some(&fx.family_header()),
+    )
+    .unwrap();
+    let (status, _, body) = send_json(app, req).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["current_balance"], json!({"amount": "940.00", "currency": "USD"}));
 }
 
 fn extract_ids(body: &Value) -> Vec<String> {

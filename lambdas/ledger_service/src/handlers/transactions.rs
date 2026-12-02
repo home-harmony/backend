@@ -28,7 +28,7 @@ use domain::{
         RecordOutcome, RecordTransactionContext, TransactionListFilter, TransactionRepository,
     },
     value_objects::{
-        AccountId, CategoryId, CurrencyCode, FamilyId, Permission, PositiveMoney, Tag,
+        AccountId, CategoryId, CurrencyCode, FamilyId, MemberId, Permission, PositiveMoney, Tag,
         TransactionDescription, TransactionId, TransactionKind, validate_tags,
     },
 };
@@ -80,8 +80,9 @@ enum AmendHttpResult {
 }
 
 impl ParsedTransactionInput {
-    fn to_idempotency_payload(&self) -> TransactionIdempotencyPayload {
+    fn to_idempotency_payload(&self, recorded_by: MemberId) -> TransactionIdempotencyPayload {
         TransactionIdempotencyPayload {
+            recorded_by,
             kind: self.kind,
             amount: self.amount.clone(),
             destination_amount: self.destination_amount.clone(),
@@ -239,7 +240,7 @@ where
     P: EventPublisher,
 {
     let input = parse_transaction_input(req)?;
-    let expected = input.to_idempotency_payload();
+    let expected = input.to_idempotency_payload(claims.member_id);
     let (outcome, events) = state
         .tx_repo
         .record(
@@ -296,7 +297,7 @@ where
     P: EventPublisher,
 {
     let input = parse_transaction_input(req)?;
-    let expected = input.to_idempotency_payload();
+    let expected = input.to_idempotency_payload(claims.member_id);
     let (outcome, events) = state
         .tx_repo
         .amend(
@@ -307,8 +308,15 @@ where
             input.source_account_id,
             input.destination_account_id,
             input.category_id,
-            |original, is_already_amended, ctx| {
-                build_amendment(claims, original, is_already_amended, &input, ctx)
+            |original, is_already_amended, original_accounts, ctx| {
+                build_amendment(
+                    claims,
+                    original,
+                    is_already_amended,
+                    original_accounts,
+                    &input,
+                    ctx,
+                )
             },
         )
         .await?;
@@ -380,14 +388,19 @@ where
 {
     let events = state
         .tx_repo
-        .soft_delete(claims.family_id, target_id, |tx, is_already_amended| {
-            tx.soft_delete(
-                claims.member_id,
-                claims.role,
-                &claims.permissions,
-                is_already_amended,
-            )
-        })
+        .soft_delete(
+            claims.family_id,
+            target_id,
+            |tx, is_already_amended, original_accounts| {
+                tx.soft_delete(
+                    claims.member_id,
+                    claims.role,
+                    &claims.permissions,
+                    is_already_amended,
+                    original_accounts,
+                )
+            },
+        )
         .await?;
     publish_best_effort(&*state.publisher, &events).await;
     Ok(())
@@ -717,6 +730,7 @@ fn build_amendment(
     claims: &AuthClaims,
     original: &Transaction,
     is_already_amended: bool,
+    original_accounts: &[AccountAccess],
     input: &ParsedTransactionInput,
     ctx: &RecordTransactionContext,
 ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError> {
@@ -727,6 +741,7 @@ fn build_amendment(
     let category = resolve_loaded_category(input.category_id, ctx.category.as_ref())?;
     Transaction::amend(AmendTransactionParams {
         original,
+        original_accounts,
         is_already_amended,
         caller_member_id: claims.member_id,
         caller_role: claims.role,

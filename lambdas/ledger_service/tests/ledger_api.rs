@@ -1969,7 +1969,7 @@ async fn post_amend_single_currency_preserves_original_emits_pair_and_updates_au
     assert_eq!(rev["amount"]["amount"], "50.00");
     assert_eq!(rev["amount"]["currency"], "USD");
     assert!(rev["destination_amount"].is_null());
-    assert!(rev["category_id"].is_null());
+    assert_eq!(rev["category_id"], exp_cat.id().to_string());
     assert_eq!(rev["tags"], json!([]));
     assert!(rev["description"].is_null());
     assert!(rev["implied_rate"].is_null());
@@ -1984,7 +1984,8 @@ async fn post_amend_single_currency_preserves_original_emits_pair_and_updates_au
     assert_eq!(cor["tags"], json!(["groceries", "adjusted"]));
     assert_eq!(cor["description"], "Fixed receipt total");
     assert_eq!(cor["idempotency_key"], amend_key.to_string());
-    assert_eq!(rev["occurred_at"], cor["occurred_at"]);
+    assert_eq!(rev["occurred_at"], "2026-11-28T10:00:00Z");
+    assert_eq!(cor["occurred_at"], "2026-11-29T12:00:00Z");
     assert!(cor["implied_rate"].is_null());
     assert!(cor["fx_spread"].is_null());
 
@@ -1996,7 +1997,7 @@ async fn post_amend_single_currency_preserves_original_emits_pair_and_updates_au
     let stored_original = tx_repo.stored_transaction(original.id()).await.unwrap();
     assert!(stored_original.deleted_at().is_none());
 
-    // SpyPublisher received [TransactionReversed, TransactionRecorded] in order
+    // SpyPublisher received [TransactionReversed, TransactionRecorded] in order with enriched fields
     let events = spy.events().await;
     assert_eq!(events.len(), 2);
     assert!(matches!(
@@ -2006,11 +2007,19 @@ async fn post_amend_single_currency_preserves_original_emits_pair_and_updates_au
             amendment_of_id,
             reversal_transaction_id,
             corrected_transaction_id,
+            original_kind,
+            category_id,
+            original_occurred_at,
+            corrected_occurred_at,
             ..
         } if *family_id == fx.family_id
             && *amendment_of_id == original.id()
             && *reversal_transaction_id == rev_id
             && *corrected_transaction_id == cor_id
+            && *original_kind == TransactionKind::Expense
+            && *category_id == Some(exp_cat.id())
+            && *original_occurred_at == original.occurred_at()
+            && *corrected_occurred_at == ts(2026, 11, 29, 12, 0, 0).unwrap()
     ));
     assert!(matches!(
         &events[1],
@@ -2243,7 +2252,13 @@ async fn post_amend_enforces_error_paths_400_404_409_410_422_and_500() {
     )
     .unwrap();
     deleted_tx
-        .soft_delete(fx.owner.member_id, fx.owner.role, &fx.owner.permissions, false)
+        .soft_delete(
+            fx.owner.member_id,
+            fx.owner.role,
+            &fx.owner.permissions,
+            false,
+            std::slice::from_ref(&bank),
+        )
         .unwrap();
     let other_family_tx = seed_expense_tx(
         TransactionId::now_v7(),
@@ -2771,15 +2786,25 @@ async fn delete_transaction_soft_deletes_emits_event_and_enforces_guards_and_rba
         DomainEvent::TransactionDeleted {
             family_id,
             transaction_id,
+            kind,
+            amount,
+            destination_amount,
+            category_id,
             source_account_id,
             destination_account_id,
             deleted_by,
+            original_occurred_at,
             ..
         } if *family_id == fx.family_id
             && *transaction_id == tx_to_delete.id()
+            && *kind == TransactionKind::Expense
+            && amount.amount() == dec!(18.00)
+            && destination_amount.is_none()
+            && *category_id == Some(exp_cat.id())
             && *source_account_id == Some(owner_acc.account_id)
             && destination_account_id.is_none()
             && *deleted_by == fx.owner.member_id
+            && *original_occurred_at == tx_to_delete.occurred_at()
     ));
 
     // Hidden from GET /transactions (both default and ?include_audit=true)
@@ -2790,7 +2815,8 @@ async fn delete_transaction_soft_deletes_emits_event_and_enforces_guards_and_rba
         assert!(!extract_ids(&body).contains(&tx_to_delete.id().to_string()));
     }
 
-    // 2. Repeat DELETE on already-deleted -> 410 TRANSACTION_DELETED
+    // 2. Repeat DELETE on already-deleted -> 410 TRANSACTION_DELETED and zero new events (T5)
+    let events_before_repeat_delete = spy.events().await.len();
     let req = delete_req(
         &format!("/transactions/{}", tx_to_delete.id()),
         fx.owner.user_id,
@@ -2800,6 +2826,7 @@ async fn delete_transaction_soft_deletes_emits_event_and_enforces_guards_and_rba
     assert_problem(app.clone(), req, StatusCode::GONE, "TRANSACTION_DELETED")
         .await
         .unwrap();
+    assert_eq!(spy.events().await.len(), events_before_repeat_delete);
 
     // 3. Amend tx_to_amend -> DELETE original yields 409 TRANSACTION_ALREADY_AMENDED,
     //    DELETE reversal yields 422 CANNOT_AMEND_REVERSAL
@@ -3011,6 +3038,143 @@ fn expense_payload(account_id: AccountId, category_id: CategoryId, amount: &str)
         "occurred_at": "2026-11-30T10:00:00Z",
         "idempotency_key": Uuid::new_v4()
     })
+}
+
+#[tokio::test]
+async fn t8_post_amend_and_delete_reject_own_recorder_when_touching_unowned_account() {
+    let fx = RoleMatrixFixture::new();
+    let owner_acc = seed_account_access(&fx.owner, AccountKind::BankAccount, "USD", false).unwrap();
+    let child_acc = seed_account_access(&fx.child, AccountKind::Cash, "USD", false).unwrap();
+    let exp_cat = seed_system_category("Groceries", CategoryKind::Expense).unwrap();
+
+    // Child recorded a transaction against Owner's account (e.g. before role/ownership audit).
+    let child_tx_on_owner_acc = seed_expense_tx(
+        TransactionId::now_v7(),
+        fx.family_id,
+        fx.child.member_id,
+        owner_acc.account_id,
+        exp_cat.id(),
+        dec!(18.00),
+        "USD",
+        ts(2026, 11, 20, 10, 0, 0).unwrap(),
+    )
+    .unwrap();
+
+    let spy = Arc::new(SpyPublisher::new());
+    let cat_repo = Arc::new(InMemoryCategoryRepo::with_categories(vec![exp_cat.clone()]));
+    let tx_repo = Arc::new(InMemoryTransactionRepo::new(
+        vec![
+            (fx.family_id, owner_acc.clone()),
+            (fx.family_id, child_acc.clone()),
+        ],
+        cat_repo.shared_store(),
+    ));
+    tx_repo.seed_transactions(vec![child_tx_on_owner_acc.clone()]).await;
+    let app = test_app(
+        cat_repo,
+        tx_repo,
+        Arc::new(InMemoryMembershipReader::from_fixture(&fx)),
+        Arc::clone(&spy),
+    );
+
+    // Child tries to amend onto child's own account -> 403 INSUFFICIENT_ROLE (original touches Owner's account).
+    let req = post_req(
+        &format!("/transactions/{}/amend", child_tx_on_owner_acc.id()),
+        fx.child.user_id,
+        &fx.family_header(),
+        &expense_payload(child_acc.account_id, exp_cat.id(), "15.00").to_string(),
+    )
+    .unwrap();
+    assert_problem(app.clone(), req, StatusCode::FORBIDDEN, "INSUFFICIENT_ROLE")
+        .await
+        .unwrap();
+
+    // Child tries to soft-delete their own record touching Owner's account -> 403 INSUFFICIENT_ROLE.
+    let req = delete_req(
+        &format!("/transactions/{}", child_tx_on_owner_acc.id()),
+        fx.child.user_id,
+        &fx.family_header(),
+    )
+    .unwrap();
+    assert_problem(app, req, StatusCode::FORBIDDEN, "INSUFFICIENT_ROLE")
+        .await
+        .unwrap();
+    assert!(spy.events().await.is_empty());
+}
+
+#[tokio::test]
+async fn t9_cross_member_idempotency_replay_returns_409_without_leaking_on_record_and_amend() {
+    let fx = RoleMatrixFixture::new();
+    let owner_acc = seed_account_access(&fx.owner, AccountKind::BankAccount, "USD", false).unwrap();
+    let exp_cat = seed_system_category("Groceries", CategoryKind::Expense).unwrap();
+
+    let cat_repo = Arc::new(InMemoryCategoryRepo::with_categories(vec![exp_cat.clone()]));
+    let tx_repo = Arc::new(InMemoryTransactionRepo::new(
+        vec![(fx.family_id, owner_acc.clone())],
+        cat_repo.shared_store(),
+    ));
+    let app = test_app(
+        cat_repo,
+        tx_repo,
+        Arc::new(InMemoryMembershipReader::from_fixture(&fx)),
+        Arc::new(SpyPublisher::new()),
+    );
+
+    // 1. Owner records a transaction with record_key -> 201
+    let record_key = Uuid::new_v4();
+    let record_body = json!({
+        "kind": "expense",
+        "amount": {"amount": "45.00", "currency": "USD"},
+        "source_account_id": owner_acc.account_id,
+        "category_id": exp_cat.id(),
+        "occurred_at": "2026-11-30T10:00:00Z",
+        "idempotency_key": record_key
+    })
+    .to_string();
+    let req = post_req("/transactions", fx.owner.user_id, &fx.family_header(), &record_body).unwrap();
+    let (status, _, created) = send_json(app.clone(), req).await.unwrap();
+    assert_eq!(status, StatusCode::CREATED);
+    let created_id = created["id"].as_str().unwrap().to_owned();
+
+    // 2. Member B replays the exact same payload and idempotency_key -> 409 IDEMPOTENCY_CONFLICT (no leak)
+    let req = post_req("/transactions", fx.member.user_id, &fx.family_header(), &record_body).unwrap();
+    let problem = assert_problem(
+        app.clone(),
+        req,
+        StatusCode::CONFLICT,
+        "IDEMPOTENCY_CONFLICT",
+    )
+    .await
+    .unwrap();
+    let problem_str = problem.to_string();
+    assert!(!problem_str.contains(&created_id));
+    assert!(!problem_str.contains(&fx.owner.member_id.to_string()));
+
+    // 3. Owner amends the transaction -> 201, then Member B replays the amend key -> 409
+    let amend_key = Uuid::new_v4();
+    let amend_body = json!({
+        "kind": "expense",
+        "amount": {"amount": "39.00", "currency": "USD"},
+        "source_account_id": owner_acc.account_id,
+        "category_id": exp_cat.id(),
+        "occurred_at": "2026-11-30T11:00:00Z",
+        "idempotency_key": amend_key
+    })
+    .to_string();
+    let amend_uri = format!("/transactions/{created_id}/amend");
+    let req = post_req(&amend_uri, fx.owner.user_id, &fx.family_header(), &amend_body).unwrap();
+    let (status, _, amended) = send_json(app.clone(), req).await.unwrap();
+    assert_eq!(status, StatusCode::CREATED);
+    let rev_id = amended["reversal"]["id"].as_str().unwrap().to_owned();
+    let cor_id = amended["corrected"]["id"].as_str().unwrap().to_owned();
+
+    let req = post_req(&amend_uri, fx.member.user_id, &fx.family_header(), &amend_body).unwrap();
+    let problem = assert_problem(app, req, StatusCode::CONFLICT, "IDEMPOTENCY_CONFLICT")
+        .await
+        .unwrap();
+    let problem_str = problem.to_string();
+    assert!(!problem_str.contains(&rev_id));
+    assert!(!problem_str.contains(&cor_id));
 }
 
 fn extract_ids(body: &Value) -> Vec<String> {

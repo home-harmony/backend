@@ -96,6 +96,7 @@ pub struct AccountSnapshotResponse {
     pub account_id: AccountId,
     pub year_month: YearMonth,
     pub closing_balance: SignedMoney,
+    pub as_of: DateTime<Utc>,
     pub computed_at: DateTime<Utc>,
 }
 
@@ -136,6 +137,7 @@ impl From<&AccountBalanceSnapshot> for AccountSnapshotResponse {
             account_id: snapshot.account_id(),
             year_month: snapshot.year_month(),
             closing_balance: snapshot.closing_balance().clone(),
+            as_of: snapshot.as_of(),
             computed_at: snapshot.computed_at(),
         }
     }

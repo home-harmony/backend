@@ -3,40 +3,40 @@
 use std::sync::Arc;
 
 /// Dependency container shared across `accounts_service` handlers.
-pub struct AppState<R, S, L, M, P> {
+pub struct AppState<R, S, B, M, P> {
     pub repo: Arc<R>,
     pub snapshot_repo: Arc<S>,
-    pub delta_reader: Arc<L>,
+    pub balance_reader: Arc<B>,
     pub membership_reader: Arc<M>,
     pub publisher: Arc<P>,
 }
 
-impl<R, S, L, M, P> AppState<R, S, L, M, P> {
-    /// Constructs a new [`AppState`] from account, snapshot, ledger delta, membership, and event ports.
+impl<R, S, B, M, P> AppState<R, S, B, M, P> {
+    /// Constructs a new [`AppState`] from account, snapshot, balance reader, membership, and event ports.
     #[must_use]
     pub fn new(
         repo: Arc<R>,
         snapshot_repo: Arc<S>,
-        delta_reader: Arc<L>,
+        balance_reader: Arc<B>,
         membership_reader: Arc<M>,
         publisher: Arc<P>,
     ) -> Self {
         Self {
             repo,
             snapshot_repo,
-            delta_reader,
+            balance_reader,
             membership_reader,
             publisher,
         }
     }
 }
 
-impl<R, S, L, M, P> Clone for AppState<R, S, L, M, P> {
+impl<R, S, B, M, P> Clone for AppState<R, S, B, M, P> {
     fn clone(&self) -> Self {
         Self {
             repo: Arc::clone(&self.repo),
             snapshot_repo: Arc::clone(&self.snapshot_repo),
-            delta_reader: Arc::clone(&self.delta_reader),
+            balance_reader: Arc::clone(&self.balance_reader),
             membership_reader: Arc::clone(&self.membership_reader),
             publisher: Arc::clone(&self.publisher),
         }

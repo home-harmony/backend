@@ -5,7 +5,6 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use chrono::Datelike;
 
 use api::{
     auth::AuthClaims,
@@ -126,8 +125,7 @@ fn parse_snapshots_query(
 
 fn parse_snapshot_cursor(raw: &str) -> Result<YearMonth, ApiError> {
     let cursor = PageCursor::decode(raw).map_err(|_| invalid_cursor())?;
-    YearMonth::from_ym(cursor.timestamp.year(), cursor.timestamp.month())
-        .map_err(|_| invalid_cursor())
+    YearMonth::from_utc(cursor.timestamp).map_err(|_| invalid_cursor())
 }
 
 fn parse_snapshot_limit(raw: Option<&str>) -> Result<PageLimit, ApiError> {

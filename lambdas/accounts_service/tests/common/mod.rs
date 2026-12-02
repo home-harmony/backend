@@ -1,7 +1,7 @@
 //! Shared Layer 2b HTTP test harness and in-memory fakes for `accounts_service`.
 #![allow(dead_code)]
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::{BTreeSet, HashMap}, sync::Arc};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -25,13 +25,13 @@ use chrono::{DateTime, Utc};
 use domain::{
     entities::{
         AccountBalanceSnapshot, AccountBalanceSnapshotParams, PaymentAccount,
-        RegisterAccountParams,
+        RegisterAccountParams, WATERMARK_LAG,
     },
     errors::DomainError,
     events::DomainEvent,
     ports::{
-        AccountLedgerDeltaReader, AccountSnapshotRepository, LedgerMovement, MemberAccess,
-        MembershipReader, PaymentAccountRepository, Updated,
+        AccountBalanceReader, AccountSnapshotRepository, BalanceInputs, LedgerMovement,
+        MemberAccess, MembershipReader, PaymentAccountRepository, RebuildScope, Updated,
     },
     value_objects::{
         AccountId, AccountKind, AccountName, BankName, CurrencyCode, FamilyId, HexColor, LastFour,
@@ -91,13 +91,16 @@ pub struct InMemoryMembershipReader {
 /// In-memory [`AccountSnapshotRepository`] fake for Layer 2b Axum and snapshot service tests.
 #[derive(Default)]
 pub struct InMemorySnapshotRepo {
-    snapshots: Mutex<Vec<AccountBalanceSnapshot>>,
+    accounts: Mutex<Vec<PaymentAccount>>,
+    snapshots: Arc<Mutex<Vec<AccountBalanceSnapshot>>>,
+    movements: Mutex<Vec<(FamilyId, LedgerMovement)>>,
     fail_all: Option<String>,
 }
 
-/// In-memory [`AccountLedgerDeltaReader`] fake for Layer 2b Axum and snapshot service tests.
+/// In-memory [`AccountBalanceReader`] fake for Layer 2b Axum handler tests.
 #[derive(Default)]
-pub struct InMemoryLedgerDeltaReader {
+pub struct InMemoryBalanceReader {
+    snapshots: Arc<Mutex<Vec<AccountBalanceSnapshot>>>,
     movements: Mutex<Vec<(FamilyId, LedgerMovement)>>,
     fail_all: Option<String>,
 }
@@ -315,20 +318,45 @@ impl RoleMatrixFixture {
 impl InMemorySnapshotRepo {
     pub fn with_snapshots(snapshots: Vec<AccountBalanceSnapshot>) -> Self {
         Self {
-            snapshots: Mutex::new(snapshots),
+            accounts: Mutex::new(Vec::new()),
+            snapshots: Arc::new(Mutex::new(snapshots)),
+            movements: Mutex::new(Vec::new()),
+            fail_all: None,
+        }
+    }
+
+    pub fn with_state(
+        accounts: Vec<PaymentAccount>,
+        snapshots: Vec<AccountBalanceSnapshot>,
+        movements: Vec<(FamilyId, LedgerMovement)>,
+    ) -> Self {
+        Self {
+            accounts: Mutex::new(accounts),
+            snapshots: Arc::new(Mutex::new(snapshots)),
+            movements: Mutex::new(movements),
             fail_all: None,
         }
     }
 
     pub fn failing(message: impl Into<String>) -> Self {
         Self {
-            snapshots: Mutex::new(Vec::new()),
+            accounts: Mutex::new(Vec::new()),
+            snapshots: Arc::new(Mutex::new(Vec::new())),
+            movements: Mutex::new(Vec::new()),
             fail_all: Some(message.into()),
         }
     }
 
+    pub fn snapshots_handle(&self) -> Arc<Mutex<Vec<AccountBalanceSnapshot>>> {
+        Arc::clone(&self.snapshots)
+    }
+
     pub async fn all_snapshots(&self) -> Vec<AccountBalanceSnapshot> {
         self.snapshots.lock().await.clone()
+    }
+
+    pub async fn push_movement(&self, family_id: FamilyId, movement: LedgerMovement) {
+        self.movements.lock().await.push((family_id, movement));
     }
 
     fn check_fail(&self) -> Result<(), DomainError> {
@@ -404,7 +432,10 @@ impl AccountSnapshotRepository for InMemorySnapshotRepo {
         Ok(rows)
     }
 
-    async fn upsert(&self, snapshot: &AccountBalanceSnapshot) -> Result<(), DomainError> {
+    async fn upsert(
+        &self,
+        snapshot: &AccountBalanceSnapshot,
+    ) -> Result<AccountBalanceSnapshot, DomainError> {
         self.check_fail()?;
         let mut guard = self.snapshots.lock().await;
         if let Some(existing) = guard.iter_mut().find(|s| {
@@ -415,44 +446,77 @@ impl AccountSnapshotRepository for InMemorySnapshotRepo {
                     message: "Cross-tenant snapshot upsert rejected".to_owned(),
                 });
             }
-            *existing = snapshot.clone();
+            let persisted = AccountBalanceSnapshot::reconstitute(AccountBalanceSnapshotParams {
+                id: existing.id(),
+                account_id: snapshot.account_id(),
+                family_id: snapshot.family_id(),
+                year_month: snapshot.year_month(),
+                closing_balance: snapshot.closing_balance().clone(),
+                as_of: snapshot.as_of(),
+                computed_at: snapshot.computed_at(),
+            });
+            *existing = persisted.clone();
+            Ok(persisted)
         } else {
             guard.push(snapshot.clone());
-        }
-        Ok(())
-    }
-}
-
-impl InMemoryLedgerDeltaReader {
-    pub fn with_movements(movements: Vec<(FamilyId, LedgerMovement)>) -> Self {
-        Self {
-            movements: Mutex::new(movements),
-            fail_all: None,
+            Ok(snapshot.clone())
         }
     }
 
-    pub fn failing(message: impl Into<String>) -> Self {
-        Self {
-            movements: Mutex::new(Vec::new()),
-            fail_all: Some(message.into()),
-        }
-    }
-}
-
-impl AccountLedgerDeltaReader for InMemoryLedgerDeltaReader {
-    async fn list_active_movements_after(
+    async fn rebuild_forward<F>(
         &self,
         family_id: FamilyId,
         account_id: AccountId,
-        after_exclusive: Option<DateTime<Utc>>,
-        through_inclusive: Option<DateTime<Utc>>,
-    ) -> Result<Vec<LedgerMovement>, DomainError> {
-        if let Some(message) = &self.fail_all {
-            return Err(DomainError::Internal {
-                message: message.clone(),
-            });
+        from_month: YearMonth,
+        scope: RebuildScope,
+        now: DateTime<Utc>,
+        build: F,
+    ) -> Result<Vec<AccountBalanceSnapshot>, DomainError>
+    where
+        F: Fn(
+                &PaymentAccount,
+                YearMonth,
+                YearMonth,
+                &[LedgerMovement],
+                DateTime<Utc>,
+                DateTime<Utc>,
+            ) -> Result<(Vec<AccountBalanceSnapshot>, Vec<DomainEvent>), DomainError>
+            + Send
+            + Sync,
+    {
+        self.check_fail()?;
+        let account = self
+            .accounts
+            .lock()
+            .await
+            .iter()
+            .find(|a| a.family_id() == family_id && a.id() == account_id)
+            .cloned()
+            .ok_or(DomainError::AccountNotFound { account_id })?;
+
+        let existing: BTreeSet<YearMonth> = self
+            .snapshots
+            .lock()
+            .await
+            .iter()
+            .filter(|s| s.family_id() == family_id && s.account_id() == account_id)
+            .map(AccountBalanceSnapshot::year_month)
+            .collect();
+        let mut targets: BTreeSet<YearMonth> = existing
+            .iter()
+            .copied()
+            .filter(|&month| month >= from_month)
+            .collect();
+        if scope == RebuildScope::CloseMonth {
+            targets.insert(from_month);
         }
-        Ok(self
+        let (Some(&first_month), Some(&last_month)) = (targets.first(), targets.last()) else {
+            return Ok(Vec::new());
+        };
+
+        let as_of = now - WATERMARK_LAG;
+        let through_eom = last_month.end_of_month_utc();
+        let visible: Vec<LedgerMovement> = self
             .movements
             .lock()
             .await
@@ -461,11 +525,111 @@ impl AccountLedgerDeltaReader for InMemoryLedgerDeltaReader {
                 *fam == family_id
                     && (m.source_account_id == Some(account_id)
                         || m.destination_account_id == Some(account_id))
-                    && after_exclusive.is_none_or(|c| m.occurred_at > c)
-                    && through_inclusive.is_none_or(|c| m.occurred_at <= c)
+                    && m.occurred_at <= through_eom
+                    && m.created_at <= as_of
+                    && m.deleted_at.is_none_or(|d| d > as_of)
             })
             .map(|(_, m)| m.clone())
-            .collect())
+            .collect();
+
+        let (computed, _) = build(&account, first_month, last_month, &visible, as_of, now)?;
+        let mut persisted = Vec::new();
+        for snap in computed {
+            if targets.contains(&snap.year_month()) {
+                persisted.push(self.upsert(&snap).await?);
+            }
+        }
+        Ok(persisted)
+    }
+}
+
+impl InMemoryBalanceReader {
+    pub fn with_movements(movements: Vec<(FamilyId, LedgerMovement)>) -> Self {
+        Self {
+            snapshots: Arc::new(Mutex::new(Vec::new())),
+            movements: Mutex::new(movements),
+            fail_all: None,
+        }
+    }
+
+    pub fn with_snapshots_and_movements(
+        snapshots: Arc<Mutex<Vec<AccountBalanceSnapshot>>>,
+        movements: Vec<(FamilyId, LedgerMovement)>,
+    ) -> Self {
+        Self {
+            snapshots,
+            movements: Mutex::new(movements),
+            fail_all: None,
+        }
+    }
+
+    pub fn failing(message: impl Into<String>) -> Self {
+        Self {
+            snapshots: Arc::new(Mutex::new(Vec::new())),
+            movements: Mutex::new(Vec::new()),
+            fail_all: Some(message.into()),
+        }
+    }
+
+    pub async fn push_movement(&self, family_id: FamilyId, movement: LedgerMovement) {
+        self.movements.lock().await.push((family_id, movement));
+    }
+}
+
+impl AccountBalanceReader for InMemoryBalanceReader {
+    async fn read_balance_inputs(
+        &self,
+        family_id: FamilyId,
+        account_id: AccountId,
+    ) -> Result<BalanceInputs, DomainError> {
+        if let Some(message) = &self.fail_all {
+            return Err(DomainError::Internal {
+                message: message.clone(),
+            });
+        }
+        let latest_snapshot = self
+            .snapshots
+            .lock()
+            .await
+            .iter()
+            .filter(|s| s.family_id() == family_id && s.account_id() == account_id)
+            .max_by_key(|s| s.year_month())
+            .cloned();
+
+        let movements = self
+            .movements
+            .lock()
+            .await
+            .iter()
+            .filter(|(fam, m)| {
+                if *fam != family_id
+                    || (m.source_account_id != Some(account_id)
+                        && m.destination_account_id != Some(account_id))
+                {
+                    return false;
+                }
+                match &latest_snapshot {
+                    None => m.deleted_at.is_none(),
+                    Some(snap) => {
+                        let cutoff = snap.year_month().end_of_month_utc();
+                        let as_of = snap.as_of();
+                        (m.deleted_at.is_none() && m.occurred_at > cutoff)
+                            || (m.deleted_at.is_none()
+                                && m.occurred_at <= cutoff
+                                && m.created_at > as_of)
+                            || (m.occurred_at <= cutoff
+                                && m.created_at <= as_of
+                                && m.deleted_at.is_some_and(|d| d > as_of))
+                    }
+                }
+            })
+            .map(|(_, m)| m.clone())
+            .collect();
+
+        Ok(BalanceInputs {
+            latest_snapshot,
+            movements,
+        })
     }
 }
 
@@ -477,7 +641,7 @@ pub fn test_app(
     test_app_with_ledger(
         repo,
         Arc::new(InMemorySnapshotRepo::default()),
-        Arc::new(InMemoryLedgerDeltaReader::default()),
+        Arc::new(InMemoryBalanceReader::default()),
         membership,
         spy,
     )
@@ -486,14 +650,14 @@ pub fn test_app(
 pub fn test_app_with_ledger(
     repo: Arc<InMemoryAccountRepo>,
     snapshot_repo: Arc<InMemorySnapshotRepo>,
-    delta_reader: Arc<InMemoryLedgerDeltaReader>,
+    balance_reader: Arc<InMemoryBalanceReader>,
     membership: Arc<InMemoryMembershipReader>,
     spy: Arc<SpyPublisher>,
 ) -> Router {
     build_router(AppState::new(
         repo,
         snapshot_repo,
-        delta_reader,
+        balance_reader,
         membership,
         spy,
     ))
@@ -507,6 +671,26 @@ pub fn seed_snapshot(
     currency: &str,
     computed_at: DateTime<Utc>,
 ) -> Result<AccountBalanceSnapshot> {
+    seed_snapshot_with_as_of(
+        family_id,
+        account_id,
+        ym,
+        closing,
+        currency,
+        computed_at - WATERMARK_LAG,
+        computed_at,
+    )
+}
+
+pub fn seed_snapshot_with_as_of(
+    family_id: FamilyId,
+    account_id: AccountId,
+    ym: &str,
+    closing: rust_decimal::Decimal,
+    currency: &str,
+    as_of: DateTime<Utc>,
+    computed_at: DateTime<Utc>,
+) -> Result<AccountBalanceSnapshot> {
     let curr = CurrencyCode::try_new(currency)?;
     Ok(AccountBalanceSnapshot::reconstitute(
         AccountBalanceSnapshotParams {
@@ -515,6 +699,7 @@ pub fn seed_snapshot(
             family_id,
             year_month: YearMonth::try_new(ym)?,
             closing_balance: SignedMoney::new(closing, curr),
+            as_of,
             computed_at,
         },
     ))
@@ -528,11 +713,36 @@ pub fn seed_movement(
     currency: &str,
     destination_amount: Option<(rust_decimal::Decimal, &str)>,
 ) -> Result<LedgerMovement> {
+    seed_movement_with_lifecycle(
+        occurred_at,
+        occurred_at,
+        None,
+        source_account_id,
+        destination_account_id,
+        amount,
+        currency,
+        destination_amount,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn seed_movement_with_lifecycle(
+    occurred_at: DateTime<Utc>,
+    created_at: DateTime<Utc>,
+    deleted_at: Option<DateTime<Utc>>,
+    source_account_id: Option<AccountId>,
+    destination_account_id: Option<AccountId>,
+    amount: rust_decimal::Decimal,
+    currency: &str,
+    destination_amount: Option<(rust_decimal::Decimal, &str)>,
+) -> Result<LedgerMovement> {
     let dest = destination_amount
         .map(|(amt, curr)| PositiveMoney::new(amt, CurrencyCode::try_new(curr)?))
         .transpose()?;
     Ok(LedgerMovement {
         occurred_at,
+        created_at,
+        deleted_at,
         source_account_id,
         destination_account_id,
         amount: PositiveMoney::new(amount, CurrencyCode::try_new(currency)?)?,

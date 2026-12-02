@@ -457,6 +457,7 @@ impl TransactionRepository for InMemoryTransactionRepo {
         F: Fn(
                 &Transaction,
                 bool,
+                &[AccountAccess],
                 &RecordTransactionContext,
             ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError>
             + Send
@@ -508,6 +509,21 @@ impl TransactionRepository for InMemoryTransactionRepo {
             (original, is_already_amended)
         };
 
+        let mut original_accounts = Vec::new();
+        if let Some(acc) = self
+            .load_account(family_id, original.source_account_id())
+            .await?
+        {
+            original_accounts.push(acc);
+        }
+        if original.destination_account_id() != original.source_account_id()
+            && let Some(acc) = self
+                .load_account(family_id, original.destination_account_id())
+                .await?
+        {
+            original_accounts.push(acc);
+        }
+
         let source_account = self.load_account(family_id, source_account_id).await?;
         let destination_account = self.load_account(family_id, destination_account_id).await?;
         let category = self.load_category(family_id, category_id).await?;
@@ -516,7 +532,7 @@ impl TransactionRepository for InMemoryTransactionRepo {
             destination_account,
             category,
         };
-        let (pair, events) = build(&original, is_already_amended, &ctx)?;
+        let (pair, events) = build(&original, is_already_amended, &original_accounts, &ctx)?;
         self.check_fail_write()?;
         let mut guard = self.transactions.lock().await;
         guard.push(pair.reversal.clone());
@@ -531,22 +547,45 @@ impl TransactionRepository for InMemoryTransactionRepo {
         op: F,
     ) -> Result<Vec<DomainEvent>, DomainError>
     where
-        F: Fn(&mut Transaction, bool) -> Result<Vec<DomainEvent>, DomainError> + Send + Sync,
+        F: Fn(&mut Transaction, bool, &[AccountAccess]) -> Result<Vec<DomainEvent>, DomainError>
+            + Send
+            + Sync,
     {
         self.check_fail_all()?;
-        let mut guard = self.transactions.lock().await;
-        let idx = guard
-            .iter()
-            .position(|t| t.family_id() == family_id && t.id() == target_id)
-            .ok_or(DomainError::TransactionNotFound {
-                transaction_id: target_id,
-            })?;
-        let is_already_amended = guard.iter().any(|t| {
-            t.family_id() == family_id && t.amendment_of_id() == Some(target_id) && !t.is_deleted()
-        });
-        let mut working = guard[idx].clone();
-        let events = op(&mut working, is_already_amended)?;
+        let (idx, is_already_amended, orig_src, orig_dst, mut working) = {
+            let guard = self.transactions.lock().await;
+            let idx = guard
+                .iter()
+                .position(|t| t.family_id() == family_id && t.id() == target_id)
+                .ok_or(DomainError::TransactionNotFound {
+                    transaction_id: target_id,
+                })?;
+            let is_already_amended = guard.iter().any(|t| {
+                t.family_id() == family_id
+                    && t.amendment_of_id() == Some(target_id)
+                    && !t.is_deleted()
+            });
+            let working = guard[idx].clone();
+            (
+                idx,
+                is_already_amended,
+                working.source_account_id(),
+                working.destination_account_id(),
+                working,
+            )
+        };
+        let mut original_accounts = Vec::new();
+        if let Some(acc) = self.load_account(family_id, orig_src).await? {
+            original_accounts.push(acc);
+        }
+        if orig_dst != orig_src
+            && let Some(acc) = self.load_account(family_id, orig_dst).await?
+        {
+            original_accounts.push(acc);
+        }
+        let events = op(&mut working, is_already_amended, &original_accounts)?;
         self.check_fail_write()?;
+        let mut guard = self.transactions.lock().await;
         guard[idx] = working;
         Ok(events)
     }
