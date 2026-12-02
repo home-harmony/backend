@@ -136,6 +136,19 @@ pub struct TransactionResponse {
     pub deleted_at: Option<DateTime<Utc>>,
 }
 
+/// One item of `GET /transactions`: the transaction plus caller-specific capabilities (`LD-25`).
+///
+/// `is_amended`, `can_amend` and `can_delete` are advisory for the calling member; the mutation
+/// endpoints still enforce the rules and races still return `409`/`410`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransactionListItem {
+    #[serde(flatten)]
+    pub transaction: TransactionResponse,
+    pub is_amended: bool,
+    pub can_amend: bool,
+    pub can_delete: bool,
+}
+
 impl TransactionResponse {
     /// Builds a wire [`TransactionResponse`] using `Transaction::implied_rate()` and the
     /// supplied optional FX spread.

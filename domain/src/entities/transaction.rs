@@ -122,6 +122,8 @@ pub type RecordCashWithdrawalParams<'a> = RecordTransferParams<'a>;
 pub struct AmendTransactionParams<'a> {
     pub original: &'a Transaction,
     pub is_already_amended: bool,
+    /// Accounts the **original** touches (source/destination), soft-deleted ones included (`LD-21`).
+    pub original_accounts: &'a [AccountAccess],
     pub caller_member_id: MemberId,
     pub caller_role: Role,
     pub caller_permissions: &'a [Permission],
@@ -135,6 +137,17 @@ pub struct AmendTransactionParams<'a> {
     pub description: Option<TransactionDescription>,
     pub occurred_at: DateTime<Utc>,
     pub idempotency_key: Uuid,
+}
+
+/// What a caller may do with an existing transaction row right now (`LD-25`, `LD-26`).
+///
+/// Advisory read model for listings: it projects the exact original-row guard of
+/// [`Transaction::amend_at`] and [`Transaction::soft_delete_at`]. `can_amend` does not judge a
+/// specific corrected payload; that is still validated on submit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransactionCapabilities {
+    pub can_amend: bool,
+    pub can_delete: bool,
 }
 
 /// Atomic amendment pair produced by [`Transaction::amend`] / [`Transaction::amend_at`]:
@@ -359,9 +372,12 @@ impl Transaction {
         guard_mutable_target(
             params.original,
             params.is_already_amended,
-            params.caller_member_id,
-            params.caller_role,
-            params.caller_permissions,
+            params.original_accounts,
+            &Caller {
+                member_id: params.caller_member_id,
+                role: params.caller_role,
+                permissions: params.caller_permissions,
+            },
         )?;
         let validated = validate_corrected_payload(&params)?;
         let (reversal_id, corrected_id) = mint_ordered_transaction_ids();
@@ -389,39 +405,46 @@ impl Transaction {
     }
 
     /// Soft-deletes this active, un-amended non-reversal transaction using `Utc::now()`
-    /// (`LD-16`, `LD-17`).
+    /// (`LD-16`, `LD-17`, `LD-21`, `LD-27`). `target_accounts` are the accounts this transaction
+    /// touches, soft-deleted ones included.
     pub fn soft_delete(
         &mut self,
         caller_member_id: MemberId,
         caller_role: Role,
         caller_permissions: &[Permission],
         is_already_amended: bool,
+        target_accounts: &[AccountAccess],
     ) -> Result<Vec<DomainEvent>, DomainError> {
         self.soft_delete_at(
             caller_member_id,
             caller_role,
             caller_permissions,
             is_already_amended,
+            target_accounts,
             Utc::now(),
         )
     }
 
     /// Soft-deletes this active, un-amended non-reversal transaction at an explicit `now`
-    /// timestamp (`LD-16`, `LD-17`).
+    /// timestamp (`LD-16`, `LD-17`, `LD-21`, `LD-27`).
     pub fn soft_delete_at(
         &mut self,
         caller_member_id: MemberId,
         caller_role: Role,
         caller_permissions: &[Permission],
         is_already_amended: bool,
+        target_accounts: &[AccountAccess],
         now: DateTime<Utc>,
     ) -> Result<Vec<DomainEvent>, DomainError> {
         guard_mutable_target(
             self,
             is_already_amended,
-            caller_member_id,
-            caller_role,
-            caller_permissions,
+            target_accounts,
+            &Caller {
+                member_id: caller_member_id,
+                role: caller_role,
+                permissions: caller_permissions,
+            },
         )?;
         let deleted_at = normalize_timestamp(now);
         self.deleted_at = Some(deleted_at);
@@ -433,6 +456,30 @@ impl Transaction {
             deleted_by: caller_member_id,
             occurred_at: deleted_at,
         }])
+    }
+
+    /// Projects the mutation guard for `caller` onto this row without changing it (`LD-25`, `LD-26`).
+    /// `touched_accounts` are the accounts this transaction touches, soft-deleted ones included.
+    #[must_use]
+    pub fn capabilities_for(
+        &self,
+        is_already_amended: bool,
+        touched_accounts: &[AccountAccess],
+        caller_member_id: MemberId,
+        caller_role: Role,
+        caller_permissions: &[Permission],
+    ) -> TransactionCapabilities {
+        let caller = Caller {
+            member_id: caller_member_id,
+            role: caller_role,
+            permissions: caller_permissions,
+        };
+        let allowed =
+            guard_mutable_target(self, is_already_amended, touched_accounts, &caller).is_ok();
+        TransactionCapabilities {
+            can_amend: allowed,
+            can_delete: allowed,
+        }
     }
 
     /// Verifies that an incoming request with the same `(family_id, idempotency_key)` is an
@@ -649,15 +696,25 @@ fn record_two_account_movement(
     }))
 }
 
+/// Verified caller identity (from `AuthClaims`) for mutation guards.
+struct Caller<'a> {
+    member_id: MemberId,
+    role: Role,
+    permissions: &'a [Permission],
+}
+
+/// Shared original-row guard of `amend_at` and `soft_delete_at` (`LD-15`–`LD-17`, `LD-21`, `LD-27`).
+/// `capabilities_for` projects the same guard, so the two can never disagree (`LD-26`).
 fn guard_mutable_target(
     target: &Transaction,
     is_already_amended: bool,
-    caller_member_id: MemberId,
-    caller_role: Role,
-    caller_permissions: &[Permission],
+    target_accounts: &[AccountAccess],
+    caller: &Caller<'_>,
 ) -> Result<(), DomainError> {
-    if target.kind == TransactionKind::Reversal {
-        return Err(DomainError::CannotAmendReversal);
+    match target.kind {
+        TransactionKind::Reversal => return Err(DomainError::CannotAmendReversal),
+        TransactionKind::LoanPayment => return Err(DomainError::CannotMutateLoanPayment),
+        _ => {}
     }
     if target.is_deleted() {
         return Err(DomainError::TransactionDeleted {
@@ -669,23 +726,42 @@ fn guard_mutable_target(
             transaction_id: target.id,
         });
     }
-    authorize_transaction_mutation(target, caller_member_id, caller_role, caller_permissions)
+    authorize_transaction_mutation(target, target_accounts, caller)
 }
 
+/// `RecordAnyTransaction` callers may mutate any row; others only rows they recorded **and** whose
+/// every touched account they own, soft-deleted accounts included (`LD-17`, `LD-21`). A touched
+/// account missing from `target_accounts` fails closed.
 fn authorize_transaction_mutation(
     target: &Transaction,
-    caller_member_id: MemberId,
-    caller_role: Role,
-    caller_permissions: &[Permission],
+    target_accounts: &[AccountAccess],
+    caller: &Caller<'_>,
 ) -> Result<(), DomainError> {
-    caller_role.assert_can_perform(caller_permissions, DomainAction::RecordTransactions)?;
-    if caller_role.has_permission(caller_permissions, Permission::RecordAnyTransaction) {
+    let denied = DomainError::InsufficientRole { role: caller.role };
+    caller
+        .role
+        .assert_can_perform(caller.permissions, DomainAction::RecordTransactions)?;
+    if caller
+        .role
+        .has_permission(caller.permissions, Permission::RecordAnyTransaction)
+    {
         return Ok(());
     }
-    if target.recorded_by == caller_member_id {
-        return Ok(());
+    if target.recorded_by != caller.member_id {
+        return Err(denied);
     }
-    Err(DomainError::InsufficientRole { role: caller_role })
+    let owns_all_touched = touched_account_ids(target).all(|account_id| {
+        target_accounts
+            .iter()
+            .any(|acc| acc.account_id == account_id && acc.owner_member_id == caller.member_id)
+    });
+    if owns_all_touched { Ok(()) } else { Err(denied) }
+}
+
+fn touched_account_ids(tx: &Transaction) -> impl Iterator<Item = AccountId> {
+    tx.source_account_id
+        .into_iter()
+        .chain(tx.destination_account_id)
 }
 
 fn validate_corrected_payload(

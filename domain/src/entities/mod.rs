@@ -24,5 +24,5 @@ pub use payment_account::{
 pub use transaction::{
     derive_reversal_idempotency_key, AmendTransactionParams, AmendedPair,
     RecordCashWithdrawalParams, RecordExpenseParams, RecordIncomeParams, RecordTransferParams,
-    Transaction, TransactionIdempotencyPayload, TransactionParams,
+    Transaction, TransactionCapabilities, TransactionIdempotencyPayload, TransactionParams,
 };

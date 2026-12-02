@@ -25,7 +25,8 @@ use domain::{
     events::DomainEvent,
     ports::{
         AccountAccess, AmendOutcome, EventPublisher, ExchangeRateReader, FamilyCurrencyReader,
-        RecordOutcome, RecordTransactionContext, TransactionListFilter, TransactionRepository,
+        ListedTransaction, MutationTargetState, RecordOutcome, RecordTransactionContext,
+        TransactionListFilter, TransactionRepository,
     },
     value_objects::{
         AccountId, CategoryId, CurrencyCode, FamilyId, Permission, PositiveMoney, Tag,
@@ -42,7 +43,7 @@ use crate::{
     app_state::AppState,
     dto::{
         AmendTransactionRequest, AmendTransactionResponse, CreateTransactionRequest,
-        ListTransactionsQuery, MoneyInput, TransactionResponse,
+        ListTransactionsQuery, MoneyInput, TransactionListItem, TransactionResponse,
     },
 };
 
@@ -200,7 +201,7 @@ async fn list_transactions_workflow<C, T, M, E, P>(
     state: &AppState<C, T, M, E, P>,
     claims: &AuthClaims,
     parsed: ParsedListQuery,
-) -> Result<Page<TransactionResponse>, DomainError>
+) -> Result<Page<TransactionListItem>, DomainError>
 where
     T: TransactionRepository,
     M: FamilyCurrencyReader,
@@ -210,21 +211,43 @@ where
         .tx_repo
         .list_keyset(claims.family_id, &parsed.filter)
         .await?;
-    let raw_page = Page::from_limited_query_result(rows, parsed.limit, |tx| {
-        (tx.occurred_at(), tx.id().into_inner())
-    });
-    let items = enrich_transactions(
+    let txs: Vec<Transaction> = rows.iter().map(|row| row.transaction.clone()).collect();
+    let enriched = enrich_transactions(
         &*state.membership_reader,
         &*state.rate_reader,
         claims.family_id,
-        &raw_page.items,
+        &txs,
     )
     .await?;
-    Ok(Page {
-        items,
-        next_cursor: raw_page.next_cursor,
-        has_more: raw_page.has_more,
-    })
+    let items: Vec<TransactionListItem> = rows
+        .iter()
+        .zip(enriched)
+        .map(|(row, transaction)| to_list_item(claims, row, transaction))
+        .collect();
+    Ok(Page::from_limited_query_result(items, parsed.limit, |item| {
+        (item.transaction.occurred_at, item.transaction.id.into_inner())
+    }))
+}
+
+/// Projects the mutation guard for the verified caller onto one listed row (`LD-25`).
+fn to_list_item(
+    claims: &AuthClaims,
+    row: &ListedTransaction,
+    transaction: TransactionResponse,
+) -> TransactionListItem {
+    let capabilities = row.transaction.capabilities_for(
+        row.state.is_already_amended,
+        &row.state.touched_accounts,
+        claims.member_id,
+        claims.role,
+        &claims.permissions,
+    );
+    TransactionListItem {
+        transaction,
+        is_amended: row.state.is_already_amended,
+        can_amend: capabilities.can_amend,
+        can_delete: capabilities.can_delete,
+    }
 }
 
 async fn record_transaction_workflow<C, T, M, E, P>(
@@ -307,8 +330,8 @@ where
             input.source_account_id,
             input.destination_account_id,
             input.category_id,
-            |original, is_already_amended, ctx| {
-                build_amendment(claims, original, is_already_amended, &input, ctx)
+            |original, target_state, ctx| {
+                build_amendment(claims, original, target_state, &input, ctx)
             },
         )
         .await?;
@@ -380,12 +403,13 @@ where
 {
     let events = state
         .tx_repo
-        .soft_delete(claims.family_id, target_id, |tx, is_already_amended| {
+        .soft_delete(claims.family_id, target_id, |tx, target_state| {
             tx.soft_delete(
                 claims.member_id,
                 claims.role,
                 &claims.permissions,
-                is_already_amended,
+                target_state.is_already_amended,
+                &target_state.touched_accounts,
             )
         })
         .await?;
@@ -716,7 +740,7 @@ fn build_two_account(
 fn build_amendment(
     claims: &AuthClaims,
     original: &Transaction,
-    is_already_amended: bool,
+    target_state: &MutationTargetState,
     input: &ParsedTransactionInput,
     ctx: &RecordTransactionContext,
 ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError> {
@@ -727,7 +751,8 @@ fn build_amendment(
     let category = resolve_loaded_category(input.category_id, ctx.category.as_ref())?;
     Transaction::amend(AmendTransactionParams {
         original,
-        is_already_amended,
+        is_already_amended: target_state.is_already_amended,
+        original_accounts: &target_state.touched_accounts,
         caller_member_id: claims.member_id,
         caller_role: claims.role,
         caller_permissions: &claims.permissions,

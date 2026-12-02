@@ -16,8 +16,8 @@ use domain::{
     errors::DomainError,
     events::DomainEvent,
     ports::{
-        AccountAccess, AccountAccessReader, AmendOutcome, RecordOutcome, RecordTransactionContext,
-        TransactionListFilter, TransactionRepository,
+        AccountAccess, AccountAccessReader, AmendOutcome, ListedTransaction, MutationTargetState,
+        RecordOutcome, RecordTransactionContext, TransactionListFilter, TransactionRepository,
     },
     value_objects::{
         AccountId, AccountKind, CategoryId, CurrencyCode, FamilyId, MemberId, PositiveMoney, Tag,
@@ -30,12 +30,29 @@ use super::category_repository::{CategoryRow, reconstitute_category};
 const PG_UNIQUE_VIOLATION: &str = "23505";
 const MAX_LIST_FETCH_LIMIT: u32 = 51;
 
+/// Listing rows carry the facts `Transaction::capabilities_for` needs (`LD-25`): the same
+/// active-amendment predicate as `EXISTS_ACTIVE_AMENDMENT_SQL` (served by `idx_tx_amendment_of`)
+/// and both legs' accounts, soft-deleted ones included (no `deleted_at` filter, like `lock_account`).
 const LIST_TX_BASE_SQL: &str = "\
-    SELECT id, family_id, recorded_by, kind, amount_value, amount_currency, \
-           source_account_id, destination_account_id, destination_amount_value, \
-           destination_amount_currency, category_id, amendment_of_id, tags, \
-           description, occurred_at, created_at, idempotency_key, deleted_at \
+    SELECT t.id, t.family_id, t.recorded_by, t.kind, t.amount_value, t.amount_currency, \
+           t.source_account_id, t.destination_account_id, t.destination_amount_value, \
+           t.destination_amount_currency, t.category_id, t.amendment_of_id, t.tags, \
+           t.description, t.occurred_at, t.created_at, t.idempotency_key, t.deleted_at, \
+           EXISTS (\
+               SELECT 1 FROM ledger_transactions am \
+               WHERE am.family_id = t.family_id \
+                 AND am.amendment_of_id = t.id \
+                 AND am.deleted_at IS NULL\
+           ) AS is_amended, \
+           sa.id AS src_id, sa.owner_member_id AS src_owner_member_id, sa.kind AS src_kind, \
+           sa.currency AS src_currency, sa.deleted_at AS src_deleted_at, \
+           da.id AS dst_id, da.owner_member_id AS dst_owner_member_id, da.kind AS dst_kind, \
+           da.currency AS dst_currency, da.deleted_at AS dst_deleted_at \
     FROM ledger_transactions t \
+    LEFT JOIN payment_accounts sa \
+           ON sa.family_id = t.family_id AND sa.id = t.source_account_id \
+    LEFT JOIN payment_accounts da \
+           ON da.family_id = t.family_id AND da.id = t.destination_account_id \
     WHERE t.family_id = ";
 
 const SELECT_TX_BY_ID_SQL: &str = "\
@@ -124,6 +141,24 @@ struct TransactionRow {
     created_at: DateTime<Utc>,
     idempotency_key: Uuid,
     deleted_at: Option<DateTime<Utc>>,
+}
+
+/// One `LIST_TX_BASE_SQL` row: the transaction plus its amendment flag and joined leg accounts.
+#[derive(sqlx::FromRow)]
+struct ListedTransactionRow {
+    #[sqlx(flatten)]
+    tx: TransactionRow,
+    is_amended: bool,
+    src_id: Option<Uuid>,
+    src_owner_member_id: Option<Uuid>,
+    src_kind: Option<String>,
+    src_currency: Option<String>,
+    src_deleted_at: Option<DateTime<Utc>>,
+    dst_id: Option<Uuid>,
+    dst_owner_member_id: Option<Uuid>,
+    dst_kind: Option<String>,
+    dst_currency: Option<String>,
+    dst_deleted_at: Option<DateTime<Utc>>,
 }
 
 struct ContextRefs {
@@ -250,7 +285,7 @@ impl TransactionRepository for DsqlTransactionRepository {
         &self,
         family_id: FamilyId,
         filter: &TransactionListFilter,
-    ) -> Result<Vec<Transaction>, DomainError> {
+    ) -> Result<Vec<ListedTransaction>, DomainError> {
         let mut tx = self
             .pool
             .begin_with("BEGIN READ ONLY")
@@ -259,7 +294,7 @@ impl TransactionRepository for DsqlTransactionRepository {
 
         let mut qb = build_list_keyset_query(family_id, filter);
         let rows = qb
-            .build_query_as::<TransactionRow>()
+            .build_query_as::<ListedTransactionRow>()
             .fetch_all(&mut *tx)
             .await
             .map_err(|err| internal_err("Failed to query ledger_transactions keyset page", err))?;
@@ -268,7 +303,7 @@ impl TransactionRepository for DsqlTransactionRepository {
             .await
             .map_err(|err| internal_err("Failed to commit read-only transaction list tx", err))?;
 
-        rows.into_iter().map(reconstitute_transaction).collect()
+        rows.into_iter().map(reconstitute_listed_transaction).collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -319,7 +354,7 @@ impl TransactionRepository for DsqlTransactionRepository {
     where
         F: Fn(
                 &Transaction,
-                bool,
+                &MutationTargetState,
                 &RecordTransactionContext,
             ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError>
             + Send
@@ -350,7 +385,9 @@ impl TransactionRepository for DsqlTransactionRepository {
         op: F,
     ) -> Result<Vec<DomainEvent>, DomainError>
     where
-        F: Fn(&mut Transaction, bool) -> Result<Vec<DomainEvent>, DomainError> + Send + Sync,
+        F: Fn(&mut Transaction, &MutationTargetState) -> Result<Vec<DomainEvent>, DomainError>
+            + Send
+            + Sync,
     {
         retry_on_occ(&self.occ_config, || {
             attempt_soft_delete(&self.pool, family_id, target_id, &op)
@@ -535,7 +572,7 @@ async fn attempt_amend<F>(
 where
     F: Fn(
         &Transaction,
-        bool,
+        &MutationTargetState,
         &RecordTransactionContext,
     ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError>,
 {
@@ -552,7 +589,7 @@ async fn run_amend<F>(
 where
     F: Fn(
         &Transaction,
-        bool,
+        &MutationTargetState,
         &RecordTransactionContext,
     ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError>,
 {
@@ -561,9 +598,8 @@ where
     }
 
     let original = lock_target_transaction(conn, params.refs.family_id, params.target_id).await?;
-    let is_already_amended =
-        has_active_amendment(conn, params.refs.family_id, params.target_id).await?;
-    let race_replay = if is_already_amended {
+    let state = load_mutation_target_state(conn, &original).await?;
+    let race_replay = if state.is_already_amended {
         try_replay_amendment(conn, params).await?
     } else {
         None
@@ -573,7 +609,7 @@ where
     }
 
     let ctx = load_and_lock_context(conn, &params.refs).await?;
-    let (pair, events) = build(&original, is_already_amended, &ctx)?;
+    let (pair, events) = build(&original, &state, &ctx)?;
     insert_transaction_row(conn, &pair.reversal).await?;
     insert_transaction_row(conn, &pair.corrected).await?;
     Ok((AmendOutcome::Created(pair), events))
@@ -672,7 +708,7 @@ async fn attempt_soft_delete<F>(
     op: &F,
 ) -> Result<Result<Vec<DomainEvent>, DomainError>, sqlx::Error>
 where
-    F: Fn(&mut Transaction, bool) -> Result<Vec<DomainEvent>, DomainError>,
+    F: Fn(&mut Transaction, &MutationTargetState) -> Result<Vec<DomainEvent>, DomainError>,
 {
     let mut tx = pool.begin().await?;
     let result = run_soft_delete(&mut tx, family_id, target_id, op).await;
@@ -686,13 +722,34 @@ async fn run_soft_delete<F>(
     op: &F,
 ) -> Result<Vec<DomainEvent>, TxFailure>
 where
-    F: Fn(&mut Transaction, bool) -> Result<Vec<DomainEvent>, DomainError>,
+    F: Fn(&mut Transaction, &MutationTargetState) -> Result<Vec<DomainEvent>, DomainError>,
 {
     let mut tx_entity = lock_target_transaction(conn, family_id, target_id).await?;
-    let is_already_amended = has_active_amendment(conn, family_id, target_id).await?;
-    let events = op(&mut tx_entity, is_already_amended)?;
+    let state = load_mutation_target_state(conn, &tx_entity).await?;
+    let events = op(&mut tx_entity, &state)?;
     update_transaction_deleted_at(conn, family_id, target_id, tx_entity.deleted_at()).await?;
     Ok(events)
+}
+
+/// Locks the accounts the target touches (`FOR KEY SHARE`, same id ordering as
+/// `load_and_lock_context`, soft-deleted included) and checks for an active amendment
+/// (`LD-15`, `LD-16`, `LD-21`).
+async fn load_mutation_target_state(
+    conn: &mut PgConnection,
+    target: &Transaction,
+) -> Result<MutationTargetState, TxFailure> {
+    let (source, destination) = lock_accounts_in_order(
+        conn,
+        target.family_id(),
+        target.source_account_id(),
+        target.destination_account_id(),
+    )
+    .await?;
+    let is_already_amended = has_active_amendment(conn, target.family_id(), target.id()).await?;
+    Ok(MutationTargetState {
+        is_already_amended,
+        touched_accounts: source.into_iter().chain(destination).collect(),
+    })
 }
 
 async fn finish_soft_delete_tx(
@@ -925,6 +982,56 @@ fn reconstitute_account_access(row: AccountAccessRow) -> Result<AccountAccess, D
         kind,
         currency,
         is_deleted: row.deleted_at.is_some(),
+    })
+}
+
+fn reconstitute_listed_transaction(
+    row: ListedTransactionRow,
+) -> Result<ListedTransaction, DomainError> {
+    let legs = [
+        joined_account_row(
+            row.src_id,
+            row.src_owner_member_id,
+            row.src_kind,
+            row.src_currency,
+            row.src_deleted_at,
+        ),
+        joined_account_row(
+            row.dst_id,
+            row.dst_owner_member_id,
+            row.dst_kind,
+            row.dst_currency,
+            row.dst_deleted_at,
+        ),
+    ];
+    let touched_accounts = legs
+        .into_iter()
+        .flatten()
+        .map(reconstitute_account_access)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ListedTransaction {
+        transaction: reconstitute_transaction(row.tx)?,
+        state: MutationTargetState {
+            is_already_amended: row.is_amended,
+            touched_accounts,
+        },
+    })
+}
+
+/// A `LEFT JOIN`ed leg is present only when every account column is non-NULL.
+fn joined_account_row(
+    id: Option<Uuid>,
+    owner_member_id: Option<Uuid>,
+    kind: Option<String>,
+    currency: Option<String>,
+    deleted_at: Option<DateTime<Utc>>,
+) -> Option<AccountAccessRow> {
+    Some(AccountAccessRow {
+        id: id?,
+        owner_member_id: owner_member_id?,
+        kind: kind?,
+        currency: currency?,
+        deleted_at,
     })
 }
 

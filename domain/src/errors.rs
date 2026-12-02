@@ -153,6 +153,10 @@ pub enum DomainError {
     #[error("Cannot amend or delete a reversal transaction")]
     CannotAmendReversal,
 
+    /// Loan payments are owned by the Debt & Loans context and change only through it (`LD-27`).
+    #[error("Cannot amend or delete a loan payment transaction")]
+    CannotMutateLoanPayment,
+
     #[error("Source and destination accounts must be distinct: {account_id}")]
     SameAccountTransfer { account_id: AccountId },
 

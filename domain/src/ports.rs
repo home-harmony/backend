@@ -221,6 +221,23 @@ pub struct AccountAccess {
     pub is_deleted: bool,
 }
 
+/// Facts about an existing transaction that decide whether it may be amended or deleted
+/// (`LD-15`–`LD-17`, `LD-21`, `LD-25`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationTargetState {
+    /// An active (`deleted_at IS NULL`) row has `amendment_of_id == target.id`.
+    pub is_already_amended: bool,
+    /// Accounts the target touches (source/destination), soft-deleted ones included.
+    pub touched_accounts: Vec<AccountAccess>,
+}
+
+/// One row of a ledger listing plus the facts needed to compute caller capabilities (`LD-25`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedTransaction {
+    pub transaction: Transaction,
+    pub state: MutationTargetState,
+}
+
 /// Read-only active ledger movement projection consumed by `accounts_service` to derive balances.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerMovement {
@@ -364,12 +381,13 @@ pub trait TransactionRepository: Send + Sync {
     ) -> impl Future<Output = Result<Option<Transaction>, DomainError>> + Send;
 
     /// Lists transactions in `family_id` ordered by `(occurred_at DESC, id DESC)` using keyset
-    /// pagination and optional filters in `filter`.
+    /// pagination and optional filters in `filter`. Each row carries its [`MutationTargetState`]
+    /// so callers can project per-caller capabilities (`LD-25`).
     fn list_keyset(
         &self,
         family_id: FamilyId,
         filter: &TransactionListFilter,
-    ) -> impl Future<Output = Result<Vec<Transaction>, DomainError>> + Send;
+    ) -> impl Future<Output = Result<Vec<ListedTransaction>, DomainError>> + Send;
 
     /// Atomically verifies idempotency, locks and loads referenced accounts/category, invokes
     /// `build`, and inserts the new [`Transaction`] inside an OCC-retried transaction.
@@ -392,9 +410,10 @@ pub trait TransactionRepository: Send + Sync {
             + Send
             + Sync;
 
-    /// Atomically verifies idempotency, locks the target transaction (`FOR UPDATE`) and
-    /// referenced accounts/category (`FOR KEY SHARE`), invokes `build`, and inserts both the
-    /// `Reversal` and `Corrected` rows inside an OCC-retried transaction.
+    /// Atomically verifies idempotency, locks the target transaction (`FOR UPDATE`), the accounts
+    /// the original touches and the corrected entry's accounts/category (`FOR KEY SHARE`),
+    /// invokes `build(original, state, ctx)`, and inserts both the `Reversal` and `Corrected` rows
+    /// inside an OCC-retried transaction.
     ///
     /// Returns [`DomainError::TransactionNotFound`] when `target_id` does not exist in `family_id`.
     /// `build` may execute more than once on OCC retry, so it must be pure with respect to
@@ -414,15 +433,15 @@ pub trait TransactionRepository: Send + Sync {
     where
         F: Fn(
                 &Transaction,
-                bool,
+                &MutationTargetState,
                 &RecordTransactionContext,
             ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError>
             + Send
             + Sync;
 
-    /// Atomically locks the target transaction (`FOR UPDATE`), checks whether it has already been
-    /// amended, invokes `op(&mut tx, is_already_amended)`, and persists `deleted_at` inside an
-    /// OCC-retried transaction.
+    /// Atomically locks the target transaction (`FOR UPDATE`) and the accounts it touches
+    /// (`FOR KEY SHARE`, soft-deleted included), checks whether it has already been amended,
+    /// invokes `op(&mut tx, &state)`, and persists `deleted_at` inside an OCC-retried transaction.
     ///
     /// Returns [`DomainError::TransactionNotFound`] when `target_id` does not exist in `family_id`.
     /// `op` may execute more than once on OCC retry, so it must be pure with respect to external
@@ -434,5 +453,7 @@ pub trait TransactionRepository: Send + Sync {
         op: F,
     ) -> impl Future<Output = Result<Vec<DomainEvent>, DomainError>> + Send
     where
-        F: Fn(&mut Transaction, bool) -> Result<Vec<DomainEvent>, DomainError> + Send + Sync;
+        F: Fn(&mut Transaction, &MutationTargetState) -> Result<Vec<DomainEvent>, DomainError>
+            + Send
+            + Sync;
 }
