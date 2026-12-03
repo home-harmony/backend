@@ -211,22 +211,28 @@ where
         .tx_repo
         .list_keyset(claims.family_id, &parsed.filter)
         .await?;
+    // Truncate the `limit + 1` sentinel row before FX enrichment, so it never costs a rate lookup.
     let txs: Vec<Transaction> = rows.iter().map(|row| row.transaction.clone()).collect();
+    let raw_page = Page::from_limited_query_result(txs, parsed.limit, |tx| {
+        (tx.occurred_at(), tx.id().into_inner())
+    });
     let enriched = enrich_transactions(
         &*state.membership_reader,
         &*state.rate_reader,
         claims.family_id,
-        &txs,
+        &raw_page.items,
     )
     .await?;
-    let items: Vec<TransactionListItem> = rows
+    let items = rows
         .iter()
         .zip(enriched)
         .map(|(row, transaction)| to_list_item(claims, row, transaction))
         .collect();
-    Ok(Page::from_limited_query_result(items, parsed.limit, |item| {
-        (item.transaction.occurred_at, item.transaction.id.into_inner())
-    }))
+    Ok(Page {
+        items,
+        next_cursor: raw_page.next_cursor,
+        has_more: raw_page.has_more,
+    })
 }
 
 /// Projects the mutation guard for the verified caller onto one listed row (`LD-25`).

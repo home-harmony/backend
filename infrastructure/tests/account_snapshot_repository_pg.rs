@@ -696,11 +696,12 @@ async fn amend_expense(
             Some(source_id),
             None,
             Some(cat_id),
-            move |original, is_already_amended, ctx| {
+            move |original, state, ctx| {
                 Transaction::amend_at(
                     AmendTransactionParams {
                         original,
-                        is_already_amended,
+                        is_already_amended: state.is_already_amended,
+                        original_accounts: &state.touched_accounts,
                         caller_member_id: owner,
                         caller_role: Role::Owner,
                         caller_permissions: &[],
@@ -733,8 +734,15 @@ async fn soft_delete_tx(
     now: DateTime<Utc>,
 ) -> Result<()> {
     let owner = fam.owner_member_id;
-    repo.soft_delete(fam.family_id, target_id, move |tx, is_already_amended| {
-        tx.soft_delete_at(owner, Role::Owner, &[], is_already_amended, now)
+    repo.soft_delete(fam.family_id, target_id, move |tx, state| {
+        tx.soft_delete_at(
+            owner,
+            Role::Owner,
+            &[],
+            state.is_already_amended,
+            &state.touched_accounts,
+            now,
+        )
     })
     .await?;
     Ok(())

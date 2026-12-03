@@ -37,8 +37,8 @@ use domain::{
     events::DomainEvent,
     ports::{
         AccountAccess, AmendOutcome, CategoryRepository, ExchangeRateReader, FamilyCurrencyReader,
-        MemberAccess, MembershipReader, RecordOutcome, RecordTransactionContext,
-        TransactionListFilter, TransactionRepository, Updated,
+        ListedTransaction, MemberAccess, MembershipReader, MutationTargetState, RecordOutcome,
+        RecordTransactionContext, TransactionListFilter, TransactionRepository, Updated,
     },
     value_objects::{
         AccountId, AccountKind, CategoryIcon, CategoryId, CategoryKind, CategoryName, CurrencyCode,
@@ -342,6 +342,33 @@ impl InMemoryTransactionRepo {
             .ok_or(DomainError::CategoryNotFound { category_id: id })
     }
 
+    /// Mirrors the PG adapter: the original's source/destination accounts, soft-deleted
+    /// ones included. Unknown ids are skipped, so the domain guard fails closed.
+    async fn touched_accounts(&self, tx: &Transaction) -> Vec<AccountAccess> {
+        let accounts = self.accounts.lock().await;
+        [tx.source_account_id(), tx.destination_account_id()]
+            .into_iter()
+            .flatten()
+            .filter_map(|id| {
+                accounts
+                    .iter()
+                    .find(|(fid, acc)| *fid == tx.family_id() && acc.account_id == id)
+                    .map(|(_, acc)| acc.clone())
+            })
+            .collect()
+    }
+
+    async fn mutation_target_state(
+        &self,
+        txs: &[Transaction],
+        target: &Transaction,
+    ) -> MutationTargetState {
+        MutationTargetState {
+            is_already_amended: has_active_amendment(txs, target),
+            touched_accounts: self.touched_accounts(target).await,
+        }
+    }
+
     async fn owned_account_ids(&self, family_id: FamilyId, member_id: MemberId) -> HashSet<AccountId> {
         self.accounts
             .lock()
@@ -373,13 +400,13 @@ impl TransactionRepository for InMemoryTransactionRepo {
         &self,
         family_id: FamilyId,
         filter: &TransactionListFilter,
-    ) -> Result<Vec<Transaction>, DomainError> {
+    ) -> Result<Vec<ListedTransaction>, DomainError> {
         self.check_fail_all()?;
         let owned_accounts = match filter.scoped_to_member_id {
             Some(mid) => self.owned_account_ids(family_id, mid).await,
             None => HashSet::new(),
         };
-        let txs = self.transactions.lock().await;
+        let txs = self.transactions.lock().await.clone();
         let superseded: HashSet<TransactionId> = txs
             .iter()
             .filter(|t| t.family_id() == family_id && !t.is_deleted())
@@ -397,7 +424,12 @@ impl TransactionRepository for InMemoryTransactionRepo {
         });
         let limit = filter.fetch_limit.clamp(1, 51) as usize;
         matched.truncate(limit);
-        Ok(matched)
+        let mut listed = Vec::with_capacity(matched.len());
+        for transaction in matched {
+            let state = self.mutation_target_state(&txs, &transaction).await;
+            listed.push(ListedTransaction { transaction, state });
+        }
+        Ok(listed)
     }
 
     async fn record<F>(
@@ -456,7 +488,7 @@ impl TransactionRepository for InMemoryTransactionRepo {
     where
         F: Fn(
                 &Transaction,
-                bool,
+                &MutationTargetState,
                 &RecordTransactionContext,
             ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError>
             + Send
@@ -500,12 +532,12 @@ impl TransactionRepository for InMemoryTransactionRepo {
                 .ok_or(DomainError::TransactionNotFound {
                     transaction_id: target_id,
                 })?;
-            let is_already_amended = guard.iter().any(|t| {
-                t.family_id() == family_id
-                    && t.amendment_of_id() == Some(target_id)
-                    && !t.is_deleted()
-            });
+            let is_already_amended = has_active_amendment(&guard, &original);
             (original, is_already_amended)
+        };
+        let state = MutationTargetState {
+            is_already_amended,
+            touched_accounts: self.touched_accounts(&original).await,
         };
 
         let source_account = self.load_account(family_id, source_account_id).await?;
@@ -516,7 +548,7 @@ impl TransactionRepository for InMemoryTransactionRepo {
             destination_account,
             category,
         };
-        let (pair, events) = build(&original, is_already_amended, &ctx)?;
+        let (pair, events) = build(&original, &state, &ctx)?;
         self.check_fail_write()?;
         let mut guard = self.transactions.lock().await;
         guard.push(pair.reversal.clone());
@@ -531,7 +563,9 @@ impl TransactionRepository for InMemoryTransactionRepo {
         op: F,
     ) -> Result<Vec<DomainEvent>, DomainError>
     where
-        F: Fn(&mut Transaction, bool) -> Result<Vec<DomainEvent>, DomainError> + Send + Sync,
+        F: Fn(&mut Transaction, &MutationTargetState) -> Result<Vec<DomainEvent>, DomainError>
+            + Send
+            + Sync,
     {
         self.check_fail_all()?;
         let mut guard = self.transactions.lock().await;
@@ -541,11 +575,9 @@ impl TransactionRepository for InMemoryTransactionRepo {
             .ok_or(DomainError::TransactionNotFound {
                 transaction_id: target_id,
             })?;
-        let is_already_amended = guard.iter().any(|t| {
-            t.family_id() == family_id && t.amendment_of_id() == Some(target_id) && !t.is_deleted()
-        });
         let mut working = guard[idx].clone();
-        let events = op(&mut working, is_already_amended)?;
+        let state = self.mutation_target_state(&guard, &working).await;
+        let events = op(&mut working, &state)?;
         self.check_fail_write()?;
         guard[idx] = working;
         Ok(events)
@@ -988,6 +1020,15 @@ fn matches_list_filter(
         }
     }
     true
+}
+
+/// Same predicate as the PG adapter's `EXISTS_ACTIVE_AMENDMENT_SQL`.
+fn has_active_amendment(txs: &[Transaction], target: &Transaction) -> bool {
+    txs.iter().any(|t| {
+        t.family_id() == target.family_id()
+            && t.amendment_of_id() == Some(target.id())
+            && !t.is_deleted()
+    })
 }
 
 fn is_visible_category(category: &Category, family_id: FamilyId) -> bool {

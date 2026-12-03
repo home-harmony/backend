@@ -16,6 +16,11 @@
 //! - Amendments leave the original active (`deleted_at == None`) and produce an atomic
 //!   `(Reversal, Corrected)` pair with deterministic `Reversal.id < Corrected.id` (`LD-13`–`LD-15`, `LD-17`).
 //! - Soft-deletion sets `deleted_at` on active un-amended non-reversal rows (`LD-16`, `LD-17`).
+//! - Callers without `RecordAnyTransaction` may amend or soft-delete only rows they recorded
+//!   whose every touched account they own, soft-deleted accounts included (`LD-21`).
+//! - `LoanPayment` originals are never amended or soft-deleted here; the Debt & Loans context
+//!   owns them (`LD-27`).
+//! - `capabilities_for` is a read-only projection of the same original-row guard (`LD-25`, `LD-26`).
 //! - Idempotent replay verifies exact normalized payload equality (`LD-18`).
 
 use std::collections::BTreeMap;

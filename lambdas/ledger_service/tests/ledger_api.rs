@@ -2243,7 +2243,13 @@ async fn post_amend_enforces_error_paths_400_404_409_410_422_and_500() {
     )
     .unwrap();
     deleted_tx
-        .soft_delete(fx.owner.member_id, fx.owner.role, &fx.owner.permissions, false)
+        .soft_delete(
+            fx.owner.member_id,
+            fx.owner.role,
+            &fx.owner.permissions,
+            false,
+            std::slice::from_ref(&bank),
+        )
         .unwrap();
     let other_family_tx = seed_expense_tx(
         TransactionId::now_v7(),
@@ -2911,6 +2917,192 @@ async fn delete_transaction_soft_deletes_emits_event_and_enforces_guards_and_rba
 
     // Events emitted: 1 (owner delete) + 2 (amend) + 4 (RBAC deletes) = 7
     assert_eq!(spy.events().await.len(), 7);
+}
+
+// ─── Transactions: caller capabilities on GET, LD-21 & LD-27 on mutations ────
+
+/// Rows seeded for the capability tests; every row is in `fx.family_id`, currency `USD`.
+struct CapabilityFixture {
+    fx: RoleMatrixFixture,
+    owner_acc: domain::ports::AccountAccess,
+    child_acc: domain::ports::AccountAccess,
+    exp_cat: domain::entities::Category,
+    owner_tx: Transaction,
+    amended_original: Transaction,
+    reversal: Transaction,
+    loan_payment: Transaction,
+    child_own: Transaction,
+    child_on_deleted_own: Transaction,
+    child_on_parent_acc: Transaction,
+    tx_repo: Arc<InMemoryTransactionRepo>,
+    app: axum::Router,
+}
+
+impl CapabilityFixture {
+    async fn new() -> Result<Self> {
+        let fx = RoleMatrixFixture::new();
+        let owner_acc = seed_account_access(&fx.owner, AccountKind::BankAccount, "USD", false)?;
+        let child_acc = seed_account_access(&fx.child, AccountKind::Cash, "USD", false)?;
+        let child_deleted_acc = seed_account_access(&fx.child, AccountKind::Cash, "USD", true)?;
+        let exp_cat = seed_system_category("Snacks", CategoryKind::Expense)?;
+        let (fid, cat_id) = (fx.family_id, exp_cat.id());
+        let at = |hour| ts(2026, 11, 30, hour, 0, 0);
+
+        let owner_tx = seed_expense_tx(TransactionId::now_v7(), fid, fx.owner.member_id, owner_acc.account_id, cat_id, dec!(10), "USD", at(8)?)?;
+        let amended_original = seed_expense_tx(TransactionId::now_v7(), fid, fx.owner.member_id, owner_acc.account_id, cat_id, dec!(11), "USD", at(9)?)?;
+        let reversal = seed_row(fid, fx.owner.member_id, TransactionKind::Reversal, (None, Some(owner_acc.account_id)), Some(amended_original.id()), at(9)?)?;
+        let loan_payment = seed_row(fid, fx.owner.member_id, TransactionKind::LoanPayment, (Some(owner_acc.account_id), None), None, at(10)?)?;
+        let child_own = seed_expense_tx(TransactionId::now_v7(), fid, fx.child.member_id, child_acc.account_id, cat_id, dec!(3), "USD", at(11)?)?;
+        let child_on_deleted_own = seed_expense_tx(TransactionId::now_v7(), fid, fx.child.member_id, child_deleted_acc.account_id, cat_id, dec!(4), "USD", at(12)?)?;
+        let child_on_parent_acc = seed_expense_tx(TransactionId::now_v7(), fid, fx.child.member_id, owner_acc.account_id, cat_id, dec!(5), "USD", at(13)?)?;
+
+        let cat_repo = Arc::new(InMemoryCategoryRepo::with_categories(vec![exp_cat.clone()]));
+        let tx_repo = Arc::new(InMemoryTransactionRepo::new(
+            vec![(fid, owner_acc.clone()), (fid, child_acc.clone()), (fid, child_deleted_acc)],
+            cat_repo.shared_store(),
+        ));
+        tx_repo
+            .seed_transactions(vec![
+                owner_tx.clone(),
+                amended_original.clone(),
+                reversal.clone(),
+                loan_payment.clone(),
+                child_own.clone(),
+                child_on_deleted_own.clone(),
+                child_on_parent_acc.clone(),
+            ])
+            .await;
+        let app = test_app(
+            cat_repo,
+            Arc::clone(&tx_repo),
+            Arc::new(InMemoryMembershipReader::from_fixture(&fx)),
+            Arc::new(SpyPublisher::new()),
+        );
+        Ok(Self { fx, owner_acc, child_acc, exp_cat, owner_tx, amended_original, reversal, loan_payment, child_own, child_on_deleted_own, child_on_parent_acc, tx_repo, app })
+    }
+
+    async fn list_as(&self, actor: &TestActor, uri: &str) -> Result<Value> {
+        let req = get_req(uri, Some(actor.user_id), Some(&self.fx.family_header()))?;
+        let (status, _, body) = send_json(self.app.clone(), req).await?;
+        anyhow::ensure!(status == StatusCode::OK, "GET {uri} returned {status}");
+        Ok(body)
+    }
+}
+
+#[tokio::test]
+async fn get_transactions_items_carry_caller_specific_capability_flags() {
+    let cf = CapabilityFixture::new().await.unwrap();
+
+    // Owner (RecordAnyTransaction) with the audit view: only the guards on the row itself apply.
+    let body = cf.list_as(&cf.fx.owner, "/transactions?include_audit=true").await.unwrap();
+    let item = item_by_id(&body, cf.owner_tx.id()).unwrap();
+    assert!(item.get("id").is_some() && item.get("amount").is_some(), "flattened TransactionResponse");
+    for (tx, expected) in [
+        (&cf.owner_tx, (false, true, true)),
+        (&cf.child_on_parent_acc, (false, true, true)),
+        (&cf.amended_original, (true, false, false)),
+        (&cf.reversal, (false, false, false)),
+        (&cf.loan_payment, (false, false, false)),
+    ] {
+        assert_flags(&body, tx.id(), expected).unwrap();
+    }
+
+    // Child (RecordOwnTransactions): own rows on own accounts, deleted own account included (LD-21).
+    let body = cf.list_as(&cf.fx.child, "/transactions").await.unwrap();
+    assert_flags(&body, cf.child_own.id(), (false, true, true)).unwrap();
+    assert_flags(&body, cf.child_on_deleted_own.id(), (false, true, true)).unwrap();
+    assert_flags(&body, cf.child_on_parent_acc.id(), (false, false, false)).unwrap();
+
+    // Guest([ViewAllTransactions]) sees rows but may not mutate any of them.
+    let body = cf.list_as(&cf.fx.guest_view, "/transactions?include_audit=true").await.unwrap();
+    for tx in [&cf.owner_tx, &cf.child_own, &cf.loan_payment] {
+        assert_flags(&body, tx.id(), (false, false, false)).unwrap();
+    }
+    assert_flags(&body, cf.amended_original.id(), (true, false, false)).unwrap();
+}
+
+#[tokio::test]
+async fn mutations_enforce_ld21_own_accounts_and_ld27_loan_payment_guard() {
+    let cf = CapabilityFixture::new().await.unwrap();
+    let family = cf.fx.family_header();
+
+    // LD-21: Child recorded the row but it touches the owner's account -> 403 on amend and delete.
+    let uri = format!("/transactions/{}", cf.child_on_parent_acc.id());
+    let req = delete_req(&uri, cf.fx.child.user_id, &family).unwrap();
+    assert_problem(cf.app.clone(), req, StatusCode::FORBIDDEN, "INSUFFICIENT_ROLE").await.unwrap();
+    let payload = expense_payload(cf.child_acc.account_id, cf.exp_cat.id(), "6.00").to_string();
+    let req = post_req(&format!("{uri}/amend"), cf.fx.child.user_id, &family, &payload).unwrap();
+    assert_problem(cf.app.clone(), req, StatusCode::FORBIDDEN, "INSUFFICIENT_ROLE").await.unwrap();
+    assert!(!cf.tx_repo.stored_transaction(cf.child_on_parent_acc.id()).await.unwrap().is_deleted());
+
+    // LD-21: a soft-deleted own account still counts as owned.
+    let uri = format!("/transactions/{}", cf.child_on_deleted_own.id());
+    let req = delete_req(&uri, cf.fx.child.user_id, &family).unwrap();
+    assert_eq!(send(cf.app.clone(), req).await.unwrap().status, StatusCode::NO_CONTENT);
+
+    // LD-27: even the Owner cannot amend or delete a LoanPayment row here.
+    let uri = format!("/transactions/{}", cf.loan_payment.id());
+    let req = delete_req(&uri, cf.fx.owner.user_id, &family).unwrap();
+    assert_problem(cf.app.clone(), req, StatusCode::UNPROCESSABLE_ENTITY, "CANNOT_MUTATE_LOAN_PAYMENT").await.unwrap();
+    let payload = expense_payload(cf.owner_acc.account_id, cf.exp_cat.id(), "12.00").to_string();
+    let req = post_req(&format!("{uri}/amend"), cf.fx.owner.user_id, &family, &payload).unwrap();
+    assert_problem(cf.app.clone(), req, StatusCode::UNPROCESSABLE_ENTITY, "CANNOT_MUTATE_LOAN_PAYMENT").await.unwrap();
+    assert!(!cf.tx_repo.stored_transaction(cf.loan_payment.id()).await.unwrap().is_deleted());
+}
+
+fn item_by_id(body: &Value, id: TransactionId) -> Result<&Value> {
+    let wanted = id.to_string();
+    body["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["id"].as_str() == Some(wanted.as_str()))
+        .ok_or_else(|| anyhow::anyhow!("transaction {wanted} not in listing"))
+}
+
+/// Asserts `(is_amended, can_amend, can_delete)` of one listed row.
+fn assert_flags(body: &Value, id: TransactionId, expected: (bool, bool, bool)) -> Result<()> {
+    let item = item_by_id(body, id)?;
+    let actual = (
+        item["is_amended"].as_bool(),
+        item["can_amend"].as_bool(),
+        item["can_delete"].as_bool(),
+    );
+    let (is_amended, can_amend, can_delete) = expected;
+    anyhow::ensure!(
+        actual == (Some(is_amended), Some(can_amend), Some(can_delete)),
+        "row {id}: expected (is_amended, can_amend, can_delete) = {expected:?}, got {actual:?}"
+    );
+    Ok(())
+}
+
+/// Seeds a category-less row of any kind; `accounts` is `(source, destination)`.
+fn seed_row(
+    family_id: FamilyId,
+    recorded_by: MemberId,
+    kind: TransactionKind,
+    accounts: (Option<AccountId>, Option<AccountId>),
+    amendment_of_id: Option<TransactionId>,
+    occurred_at: DateTime<Utc>,
+) -> Result<Transaction> {
+    Ok(Transaction::reconstitute(TransactionParams {
+        id: TransactionId::now_v7(),
+        family_id,
+        recorded_by,
+        kind,
+        amount: PositiveMoney::new(dec!(11), CurrencyCode::try_new("USD")?)?,
+        destination_amount: None,
+        source_account_id: accounts.0,
+        destination_account_id: accounts.1,
+        category_id: None,
+        amendment_of_id,
+        tags: vec![],
+        description: None,
+        occurred_at,
+        created_at: occurred_at,
+        idempotency_key: Uuid::new_v4(),
+        deleted_at: None,
+    }))
 }
 
 fn assert_fx_spread(value: &Value, expected_amount: Decimal, expected_currency: &str) -> Result<()> {

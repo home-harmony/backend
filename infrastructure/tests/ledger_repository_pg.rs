@@ -25,8 +25,8 @@ use domain::{
     events::DomainEvent,
     ports::{
         AccountAccessReader, AmendOutcome, CategoryRepository, ExchangeRateReader,
-        FamilyCurrencyReader, FamilyRepository, PaymentAccountRepository, RecordOutcome,
-        TransactionListFilter, TransactionRepository,
+        FamilyCurrencyReader, FamilyRepository, ListedTransaction, PaymentAccountRepository,
+        RecordOutcome, TransactionListFilter, TransactionRepository,
     },
     value_objects::{
         AccountId, AccountKind, AccountName, CategoryIcon, CategoryId, CategoryKind, CategoryName,
@@ -401,12 +401,72 @@ async fn list_keyset_member_scope_includes_own_records_and_inbound_allowance_tra
     let member_exp = record_expense_as(&repos.transactions, group.family.family_id, group.member_id, Role::Member, member_acct.id(), groceries_id, Decimal::new(3500, 2), t0 + Duration::minutes(3), Uuid::new_v4()).await?;
 
     let scoped = repos.transactions.list_keyset(group.family.family_id, &TransactionListFilter { fetch_limit: 20, scoped_to_member_id: Some(group.child_id), ..Default::default() }).await?;
-    let scoped_ids: Vec<TransactionId> = scoped.iter().map(Transaction::id).collect();
-    assert_eq!(scoped_ids, vec![allowance.id(), child_exp.id()]);
+    assert_eq!(ids(&scoped), vec![allowance.id(), child_exp.id()]);
 
     let unscoped = repos.transactions.list_keyset(group.family.family_id, &TransactionListFilter { fetch_limit: 20, ..Default::default() }).await?;
-    let unscoped_ids: Vec<TransactionId> = unscoped.iter().map(Transaction::id).collect();
-    assert_eq!(unscoped_ids, vec![member_exp.id(), owner_to_member.id(), allowance.id(), child_exp.id()]);
+    assert_eq!(ids(&unscoped), vec![member_exp.id(), owner_to_member.id(), allowance.id(), child_exp.id()]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn list_keyset_projects_is_amended_and_touched_accounts_including_deleted_and_both_legs() -> Result<()> {
+    let (_container, repos) = start_repos().await?;
+    let group = seed_multi_member_family(&repos.families, "Capability Home").await?;
+    let fam = &group.family;
+    let t0 = Utc::now().trunc_subsecs(6);
+    let t1 = t0 + Duration::minutes(5);
+    let groceries_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+
+    let owner_acct = register_account_for(&repos.accounts, fam, fam.owner_member_id, "Owner Card", AccountKind::DebitCard, "USD", t0).await?;
+    let child_acct = register_account_for(&repos.accounts, fam, group.child_id, "Child Wallet", AccountKind::Cash, "USD", t0).await?;
+
+    let plain = record_expense(&repos.transactions, fam, owner_acct.id(), groceries_id, Decimal::new(1000, 2), t0, Uuid::new_v4()).await?;
+    let amended = record_expense(&repos.transactions, fam, owner_acct.id(), groceries_id, Decimal::new(2000, 2), t0, Uuid::new_v4()).await?;
+    let pair = amend_expense(&repos.transactions, fam, amended.id(), owner_acct.id(), groceries_id, Decimal::new(2100, 2), t1, Uuid::new_v4()).await?;
+    let allowance = record_transfer(&repos.transactions, fam, owner_acct.id(), child_acct.id(), None, Decimal::new(500, 2), t0, Uuid::new_v4()).await?;
+    soft_delete_account(&repos.accounts, fam, child_acct.id(), t1).await?;
+
+    let rows = repos.transactions.list_keyset(fam.family_id, &TransactionListFilter { fetch_limit: 20, include_audit: true, ..Default::default() }).await?;
+    let row = |id: TransactionId| rows.iter().find(|r| r.transaction.id() == id).context("row missing from listing");
+
+    // is_amended uses the EXISTS_ACTIVE_AMENDMENT_SQL predicate.
+    assert!(row(amended.id())?.state.is_already_amended);
+    for id in [plain.id(), pair.reversal.id(), pair.corrected.id(), allowance.id()] {
+        assert!(!row(id)?.state.is_already_amended, "{id} must not be amended");
+    }
+
+    // Both legs are projected, the soft-deleted child account included, with their real owners.
+    let legs: Vec<(AccountId, MemberId, bool)> = row(allowance.id())?
+        .state
+        .touched_accounts
+        .iter()
+        .map(|a| (a.account_id, a.owner_member_id, a.is_deleted))
+        .collect();
+    assert_eq!(legs, vec![(owner_acct.id(), fam.owner_member_id, false), (child_acct.id(), group.child_id, true)]);
+    let single: Vec<AccountId> = row(plain.id())?.state.touched_accounts.iter().map(|a| a.account_id).collect();
+    assert_eq!(single, vec![owner_acct.id()]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn soft_delete_loads_original_accounts_for_ld21_including_deleted_own_account() -> Result<()> {
+    let (_container, repos) = start_repos().await?;
+    let group = seed_multi_member_family(&repos.families, "LD-21 Home").await?;
+    let fam = &group.family;
+    let t0 = Utc::now().trunc_subsecs(6);
+    let groceries_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+
+    let owner_acct = register_account_for(&repos.accounts, fam, fam.owner_member_id, "Owner Card", AccountKind::DebitCard, "USD", t0).await?;
+    let child_acct = register_account_for(&repos.accounts, fam, group.child_id, "Child Wallet", AccountKind::Cash, "USD", t0).await?;
+    let child_exp = record_expense_as(&repos.transactions, fam.family_id, group.child_id, Role::Child, child_acct.id(), groceries_id, Decimal::new(300, 2), t0, Uuid::new_v4()).await?;
+    let allowance = record_transfer(&repos.transactions, fam, owner_acct.id(), child_acct.id(), None, Decimal::new(500, 2), t0, Uuid::new_v4()).await?;
+    soft_delete_account(&repos.accounts, fam, child_acct.id(), t0 + Duration::minutes(1)).await?;
+
+    let child_delete = |id| soft_delete_as(&repos.transactions, fam.family_id, group.child_id, Role::Child, id, t0 + Duration::minutes(2));
+    assert_eq!(child_delete(allowance.id()).await, Err(DomainError::InsufficientRole { role: Role::Child }));
+    assert_eq!(child_delete(child_exp.id()).await.map(|events| events.len()), Ok(1));
     Ok(())
 }
 
@@ -550,7 +610,7 @@ async fn soft_delete_hides_transaction_and_rejects_double_delete_amended_and_rev
     let reloaded = repos.transactions.find_by_id(fam.family_id, tx_del.id()).await?.context("soft-deleted row should still load by id")?;
     assert!(reloaded.is_deleted());
     let visible = repos.transactions.list_keyset(fam.family_id, &TransactionListFilter { fetch_limit: 20, include_audit: true, ..Default::default() }).await?;
-    assert!(visible.iter().all(|tx| tx.id() != tx_del.id()));
+    assert!(visible.iter().all(|row| row.transaction.id() != tx_del.id()));
 
     assert_eq!(soft_delete_tx(&repos.transactions, &fam, tx_del.id(), t1).await, Err(DomainError::TransactionDeleted { transaction_id: tx_del.id() }));
     assert_eq!(amend_expense_raw(&repos.transactions, &fam, tx_del.id(), acct.id(), groceries, Decimal::new(1800, 2), t1, Uuid::new_v4()).await, Err(DomainError::TransactionDeleted { transaction_id: tx_del.id() }));
@@ -1101,6 +1161,7 @@ async fn collect_all_keyset_pages(
                 },
             )
             .await?;
+        let rows: Vec<Transaction> = rows.into_iter().map(|row| row.transaction).collect();
         let page = Page::from_limited_query_result(rows, limit, |tx| {
             (tx.occurred_at(), tx.id().into_inner())
         });
@@ -1152,8 +1213,8 @@ async fn assert_list_filters(
     Ok(())
 }
 
-fn ids(rows: &[Transaction]) -> Vec<TransactionId> {
-    rows.iter().map(Transaction::id).collect()
+fn ids(rows: &[ListedTransaction]) -> Vec<TransactionId> {
+    rows.iter().map(|row| row.transaction.id()).collect()
 }
 
 async fn insert_reversal_row(
@@ -1371,11 +1432,12 @@ async fn amend_expense_raw(
         Some(source_id),
         None,
         Some(cat_id),
-        move |original, is_already_amended, ctx| {
+        move |original, state, ctx| {
             Transaction::amend_at(
                 AmendTransactionParams {
                     original,
-                    is_already_amended,
+                    is_already_amended: state.is_already_amended,
+                    original_accounts: &state.touched_accounts,
                     caller_member_id: owner,
                     caller_role: Role::Owner,
                     caller_permissions: &[],
@@ -1433,11 +1495,12 @@ async fn amend_fx_transfer(
             Some(source_id),
             Some(dest_id),
             None,
-            move |original, is_already_amended, ctx| {
+            move |original, state, ctx| {
                 Transaction::amend_at(
                     AmendTransactionParams {
                         original,
-                        is_already_amended,
+                        is_already_amended: state.is_already_amended,
+                        original_accounts: &state.touched_accounts,
                         caller_member_id: owner,
                         caller_role: Role::Owner,
                         caller_permissions: &[],
@@ -1471,8 +1534,36 @@ async fn soft_delete_tx(
     now: DateTime<Utc>,
 ) -> Result<Vec<DomainEvent>, DomainError> {
     let owner = fam.owner_member_id;
-    repo.soft_delete(fam.family_id, target_id, move |tx, is_already_amended| {
-        tx.soft_delete_at(owner, Role::Owner, &[], is_already_amended, now)
+    repo.soft_delete(fam.family_id, target_id, move |tx, state| {
+        tx.soft_delete_at(
+            owner,
+            Role::Owner,
+            &[],
+            state.is_already_amended,
+            &state.touched_accounts,
+            now,
+        )
+    })
+    .await
+}
+
+async fn soft_delete_as(
+    repo: &DsqlTransactionRepository,
+    family_id: FamilyId,
+    caller_member_id: MemberId,
+    caller_role: Role,
+    target_id: TransactionId,
+    now: DateTime<Utc>,
+) -> Result<Vec<DomainEvent>, DomainError> {
+    repo.soft_delete(family_id, target_id, move |tx, state| {
+        tx.soft_delete_at(
+            caller_member_id,
+            caller_role,
+            &[],
+            state.is_already_amended,
+            &state.touched_accounts,
+            now,
+        )
     })
     .await
 }
