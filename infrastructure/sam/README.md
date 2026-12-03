@@ -48,13 +48,13 @@ sam validate -t data-stream-template.yaml --lint
 sam deploy --template-file data-stream-template.yaml --config-file samconfig-data.toml --capabilities CAPABILITY_NAMED_IAM --no-confirm-changeset
 
 # 3. Invoke the migration runner against Aurora DSQL & verify report
-aws lambda invoke --function-name familyledger-migrate-dev --region us-east-1 --log-type Tail --cli-binary-format raw-in-base64-out --payload '{}' target\migrate-response.json
-Get-Content target\migrate-response.json
-Remove-Item target\migrate-response.json -Force
+aws lambda invoke --function-name familyledger-migrate-dev --region us-east-1 --log-type Tail --cli-binary-format raw-in-base64-out --payload '{}' target/migrate-response.json
+Get-Content target/migrate-response.json
+Remove-Item target/migrate-response.json -Force
 ```
 
 > [!NOTE]
-> **Runtime Database Role (`DSQL_USER`)**: Services running under `FamilyLedgerServiceRole` (`dsql:DbConnect` without `dsql:DbConnectAdmin`) must set `DSQL_USER` to an IAM-mapped non-admin DSQL role (see [`aws-deployment-and-teardown.md`](../../../documentation/architecture/aws-deployment-and-teardown.md)). On Sprint 3 upgrades (and fresh bootstraps), ensure `familyledger_app` has `GRANT UPDATE ON TABLE account_balance_snapshots TO familyledger_app;` (in addition to `SELECT, INSERT`) so monthly balance snapshot upserts succeed.
+> **Runtime Database Role (`DSQL_USER`)**: Services running under `FamilyLedgerServiceRole` (`dsql:DbConnect` without `dsql:DbConnectAdmin`) must set `DSQL_USER` to an IAM-mapped non-admin DSQL role (see [`aws-deployment-and-teardown.md`](../../../documentation/deployment/aws-deployment-and-teardown.md)). On Sprint 3 upgrades (and fresh bootstraps), ensure `familyledger_app` has `GRANT UPDATE ON TABLE account_balance_snapshots TO familyledger_app;` (in addition to `SELECT, INSERT`) so monthly balance snapshot upserts succeed.
 
 ### Delete the Services & Data Stacks
 *(Always delete `familyledger-services-dev` before `familyledger-data-dev` and `familyledger-core-dev` because `services` imports CloudFormation exports from both.)*
@@ -91,6 +91,7 @@ sam deploy --template-file services-template.yaml --config-file samconfig-servic
 
 ## 4. AWS Deployment & Teardown Runbooks
 
-- **Sprint 3 Upgrade, Bootstrap & Live Verification Guide (`dev`)**: [`documentation/roadmap/sprint-3/aws-deployment-guide.md`](../../../documentation/roadmap/sprint-3/aws-deployment-guide.md) — step-by-step upgrade from Sprint 2 (`43` migrations, `'other' -> 'guest'` normalization, `16` system categories, `GRANT UPDATE ON TABLE account_balance_snapshots`), fresh Sprint 3 bootstrap, and live smoke tests across `family_service`, `accounts_service`, and `ledger_service`.
-- **Sprint 2 Upgrade & Live Verification Guide (`dev`)**: [`documentation/roadmap/sprint-2/aws-deployment-guide.md`](../../../documentation/roadmap/sprint-2/aws-deployment-guide.md) — historical Sprint 1 $\rightarrow$ Sprint 2 upgrade reference.
-- **Overall Product AWS Deployment, Operations & Teardown Guide**: [`documentation/architecture/aws-deployment-and-teardown.md`](../../../documentation/architecture/aws-deployment-and-teardown.md) — full Option B2 bootstrap across environments, day-2 operations, clean recreation, and complete teardown.
+> **Start at the [Deployment Hub](../../../documentation/deployment/README.md)** (in the sibling `documentation/` repository) — it explains which runbook to follow and in what order. The links below assume the three repositories are cloned side by side (`backend/`, `documentation/`, `frontend-web/`; see ADR-0004).
+
+- **Live Smoke Tests**: [`documentation/deployment/smoke-tests.md`](../../../documentation/deployment/smoke-tests.md) — Cognito test users, API verification script (PowerShell and Bash) and browser checklist. Upgrading from Sprint 2 is covered in [§4.4 of the main runbook](../../../documentation/deployment/aws-deployment-and-teardown.md#44-upgrading-an-existing-sprint-2-environment-to-sprint-3).
+- **Overall Product AWS Deployment, Operations & Teardown Guide**: [`documentation/deployment/aws-deployment-and-teardown.md`](../../../documentation/deployment/aws-deployment-and-teardown.md) — full Option B2 bootstrap across environments, day-2 operations, clean recreation, and complete teardown.
