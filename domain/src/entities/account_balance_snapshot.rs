@@ -1,18 +1,20 @@
-//! `AccountBalanceSnapshot` entity and pure derived balance / month-end snapshot calculators.
+//! `AccountBalanceSnapshot` entity and the pure watermarked balance / snapshot calculators.
 //!
-//! # Invariants enforced (`ADR-0006`, `ADR-0012`, `ADR-0015`):
-//! - Every snapshot carries a time-ordered UUID v7 [`SnapshotId`] and microsecond-normalized
-//!   `computed_at` timestamp (`trunc_subsecs(6)`) matching PostgreSQL/Aurora DSQL `TIMESTAMPTZ`.
-//! - Balance derivation folds active [`LedgerMovement`]s on top of either the latest snapshot's
-//!   `closing_balance` (skipping movements `<= snapshot.year_month().end_of_month_utc()`) or the
-//!   account's `opening_balance` when no snapshot exists.
-//! - Outflows subtract `movement.amount`; inflows add `movement.destination_amount` when present
-//!   (cross-currency transfers and reversals) or `movement.amount` otherwise.
-//! - Snapshot derivation verifies matching `account_id`, `family_id`, currency, and strict
-//!   chronological ordering (`prior.year_month() < target_month`) while excluding movements after
-//!   `target_month.end_of_month_utc()`.
+//! # Invariants enforced (`ADR-0006` rev. 2026-12-02, `ADR-0012`, `ADR-0015`):
+//! - **SNAP-W**: a snapshot of month `M` taken at watermark `as_of` equals
+//!   `opening_balance + Σ legs of rows dated <= EOM(M) that were visible at as_of`, where a row is
+//!   visible at `w` if `created_at <= w AND (deleted_at IS NULL OR deleted_at > w)`. A snapshot is
+//!   never wrong, only possibly behind.
+//! - The current balance is exact whether or not snapshots are up to date:
+//!   `S.closing + (a) active rows dated > EOM + (b) active rows dated <= EOM created after as_of
+//!   − (c) rows dated <= EOM created by as_of and deleted after as_of` (`AC-12`, `AC-15`–`AC-17`).
+//! - Snapshots are rebuilt from the full ledger, never by applying deltas, so a rebuild is
+//!   deterministic, order-independent and idempotent (`AC-18`, `AC-20`).
+//! - A month is snapshotted only once `EOM(M) + WATERMARK_LAG < now` (`AC-19`).
+//! - Outflows subtract `amount`; inflows add `destination_amount` when present (cross-currency
+//!   legs and reversals) or `amount` otherwise, always in the account's native currency (`AC-21`).
 
-use chrono::{DateTime, SubsecRound, Utc};
+use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -22,6 +24,12 @@ use crate::{
     ports::LedgerMovement,
     value_objects::{AccountId, CurrencyCode, FamilyId, SignedMoney, SnapshotId, YearMonth},
 };
+
+/// Minimum distance between a month end and `now` before that month may be snapshotted, and
+/// between `as_of` and `now` for any snapshot. Covers Aurora DSQL's 5-minute maximum transaction
+/// duration plus one minute of clock skew, so every row with `created_at <= as_of` has either
+/// committed or failed (ADR-0006, `D2`).
+pub const WATERMARK_LAG: TimeDelta = TimeDelta::minutes(6);
 
 const TIMESTAMPTZ_SUBSEC_DIGITS: u16 = 6;
 
@@ -33,10 +41,12 @@ pub struct AccountBalanceSnapshotParams {
     pub family_id: FamilyId,
     pub year_month: YearMonth,
     pub closing_balance: SignedMoney,
+    pub as_of: DateTime<Utc>,
     pub computed_at: DateTime<Utc>,
 }
 
-/// Immutable month-end closing balance snapshot for a [`PaymentAccount`].
+/// Watermarked month-end closing balance of a [`PaymentAccount`]: a cache of the ledger as it
+/// stood at `as_of`, not a period close.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountBalanceSnapshot {
     /// UUID v7 — time-ordered PK for sequential Aurora DSQL writes.
@@ -45,6 +55,7 @@ pub struct AccountBalanceSnapshot {
     family_id: FamilyId,
     year_month: YearMonth,
     closing_balance: SignedMoney,
+    as_of: DateTime<Utc>,
     computed_at: DateTime<Utc>,
 }
 
@@ -58,6 +69,7 @@ impl AccountBalanceSnapshot {
             family_id: params.family_id,
             year_month: params.year_month,
             closing_balance: params.closing_balance,
+            as_of: normalize_timestamp(params.as_of),
             computed_at: normalize_timestamp(params.computed_at),
         }
     }
@@ -87,74 +99,147 @@ impl AccountBalanceSnapshot {
         &self.closing_balance
     }
 
+    /// Watermark: the snapshot includes exactly the rows visible at this instant (SNAP-W).
+    #[must_use]
+    pub fn as_of(&self) -> DateTime<Utc> {
+        self.as_of
+    }
+
     #[must_use]
     pub fn computed_at(&self) -> DateTime<Utc> {
         self.computed_at
     }
+
+    /// The `AccountBalanceSnapshotted` event describing this (persisted) snapshot (`R6`).
+    #[must_use]
+    pub fn snapshotted_event(&self) -> DomainEvent {
+        DomainEvent::AccountBalanceSnapshotted {
+            family_id: self.family_id,
+            account_id: self.account_id,
+            snapshot_id: self.id,
+            year_month: self.year_month,
+            closing_balance: self.closing_balance.clone(),
+            as_of: self.as_of,
+            occurred_at: self.computed_at,
+        }
+    }
 }
 
-/// Derives the current [`SignedMoney`] balance of `account` from `latest_snapshot` (or
-/// `account.opening_balance()` if `None`) plus all active `movements` strictly after the snapshot
-/// month-end cutoff (`AC-09`–`AC-13`).
+/// Derives the exact current [`SignedMoney`] balance of `account` with the watermark formula
+/// (ADR-0006): from `account.opening_balance()` plus every active movement when no snapshot
+/// exists, otherwise from `latest_snapshot` plus terms (a) and (b) minus term (c).
 pub fn derive_current_balance(
     account: &PaymentAccount,
     latest_snapshot: Option<&AccountBalanceSnapshot>,
     movements: &[LedgerMovement],
 ) -> Result<SignedMoney, DomainError> {
-    let (initial_balance, after_exclusive) =
-        resolve_starting_balance(account, latest_snapshot, None)?;
-    fold_movements(
-        account.id(),
-        initial_balance,
-        after_exclusive,
-        None,
-        movements,
-    )
-}
-
-/// Computes an immutable month-end [`AccountBalanceSnapshot`] for `target_month` together with its
-/// [`DomainEvent::AccountBalanceSnapshotted`] event (`AC-14`).
-pub fn compute_month_end_snapshot(
-    account: &PaymentAccount,
-    prior_snapshot: Option<&AccountBalanceSnapshot>,
-    target_month: YearMonth,
-    movements: &[LedgerMovement],
-    now: DateTime<Utc>,
-) -> Result<(AccountBalanceSnapshot, Vec<DomainEvent>), DomainError> {
-    let (initial_balance, after_exclusive) =
-        resolve_starting_balance(account, prior_snapshot, Some(target_month))?;
-    let through_inclusive = Some(target_month.end_of_month_utc());
-    let closing_balance = fold_movements(
-        account.id(),
-        initial_balance,
-        after_exclusive,
-        through_inclusive,
-        movements,
-    )?;
-    let computed_at = normalize_timestamp(now);
-    let snapshot = build_snapshot(account, target_month, closing_balance.clone(), computed_at);
-    let event = build_snapshotted_event(account, target_month, closing_balance, computed_at);
-    Ok((snapshot, vec![event]))
-}
-
-fn resolve_starting_balance(
-    account: &PaymentAccount,
-    snapshot: Option<&AccountBalanceSnapshot>,
-    target_month: Option<YearMonth>,
-) -> Result<(SignedMoney, Option<DateTime<Utc>>), DomainError> {
-    let Some(snap) = snapshot else {
+    let Some(snapshot) = latest_snapshot else {
         validate_currency(account.currency(), account.opening_balance().currency())?;
-        return Ok((account.opening_balance().clone(), None));
+        let active = movements.iter().filter(|m| m.deleted_at.is_none());
+        return fold_legs(account.id(), account.opening_balance().clone(), active);
     };
-    validate_snapshot_owner(account, snap)?;
-    if let Some(target) = target_month {
-        validate_prior_month(snap.year_month(), target)?;
+    validate_snapshot_owner(account, snapshot)?;
+    validate_currency(account.currency(), snapshot.closing_balance().currency())?;
+    let cutoff = snapshot.year_month().end_of_month_utc();
+    let as_of = snapshot.as_of();
+    let added = movements
+        .iter()
+        .filter(|m| is_added_after_snapshot(m, cutoff, as_of));
+    let balance = fold_legs(account.id(), snapshot.closing_balance().clone(), added)?;
+    let removed = movements
+        .iter()
+        .filter(|m| is_removed_after_snapshot(m, cutoff, as_of));
+    let removed_sum = fold_legs(
+        account.id(),
+        SignedMoney::zero(account.currency().clone()),
+        removed,
+    )?;
+    balance.sub(&removed_sum)
+}
+
+/// Computes one watermarked [`AccountBalanceSnapshot`] per month from `from_month` through
+/// `through_month` from the full ledger (`D4`), plus one `AccountBalanceSnapshotted` event each.
+///
+/// `movements` may arrive in any order and may include rows that are not visible at `as_of`;
+/// those are ignored. Fails with [`DomainError::MonthNotClosed`] unless
+/// `EOM(through_month) + WATERMARK_LAG < now` (`AC-19`).
+pub fn compute_snapshots_forward(
+    account: &PaymentAccount,
+    from_month: YearMonth,
+    through_month: YearMonth,
+    movements: &[LedgerMovement],
+    as_of: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<(Vec<AccountBalanceSnapshot>, Vec<DomainEvent>), DomainError> {
+    ensure_month_closed(through_month, now)?;
+    validate_month_range(from_month, through_month)?;
+    validate_currency(account.currency(), account.opening_balance().currency())?;
+    let as_of = normalize_timestamp(as_of);
+    let computed_at = normalize_timestamp(now);
+    let visible: Vec<&LedgerMovement> = movements
+        .iter()
+        .filter(|m| is_visible_at(m, as_of))
+        .collect();
+    let mut snapshots = Vec::new();
+    for month in months_inclusive(from_month, through_month) {
+        let cutoff = month.end_of_month_utc();
+        let in_month = visible.iter().copied().filter(|m| m.occurred_at <= cutoff);
+        let closing = fold_legs(account.id(), account.opening_balance().clone(), in_month)?;
+        snapshots.push(build_snapshot(account, month, closing, as_of, computed_at));
     }
-    validate_currency(account.currency(), snap.closing_balance().currency())?;
-    Ok((
-        snap.closing_balance().clone(),
-        Some(snap.year_month().end_of_month_utc()),
-    ))
+    let events = snapshots
+        .iter()
+        .map(AccountBalanceSnapshot::snapshotted_event)
+        .collect();
+    Ok((snapshots, events))
+}
+
+/// Fails with [`DomainError::MonthNotClosed`] unless `EOM(month) + WATERMARK_LAG < now` (`D7`).
+pub fn ensure_month_closed(month: YearMonth, now: DateTime<Utc>) -> Result<(), DomainError> {
+    if month.end_of_month_utc() + WATERMARK_LAG < now {
+        return Ok(());
+    }
+    Err(DomainError::MonthNotClosed { year_month: month })
+}
+
+/// Term (a): active and dated after the snapshot month; term (b): active, dated inside it, and
+/// created after the watermark (backdated, not yet folded in).
+fn is_added_after_snapshot(
+    movement: &LedgerMovement,
+    cutoff: DateTime<Utc>,
+    as_of: DateTime<Utc>,
+) -> bool {
+    movement.deleted_at.is_none() && (movement.occurred_at > cutoff || movement.created_at > as_of)
+}
+
+/// Term (c): dated inside the snapshot month, folded in (`created_at <= as_of`), deleted since.
+fn is_removed_after_snapshot(
+    movement: &LedgerMovement,
+    cutoff: DateTime<Utc>,
+    as_of: DateTime<Utc>,
+) -> bool {
+    movement.occurred_at <= cutoff
+        && movement.created_at <= as_of
+        && movement.deleted_at.is_some_and(|deleted| deleted > as_of)
+}
+
+fn is_visible_at(movement: &LedgerMovement, as_of: DateTime<Utc>) -> bool {
+    movement.created_at <= as_of && movement.deleted_at.is_none_or(|deleted| deleted > as_of)
+}
+
+fn months_inclusive(from: YearMonth, through: YearMonth) -> impl Iterator<Item = YearMonth> {
+    std::iter::successors(Some(from), move |month| {
+        month.next().filter(|next| *next <= through)
+    })
+}
+
+fn validate_month_range(from: YearMonth, through: YearMonth) -> Result<(), DomainError> {
+    if from > through {
+        return Err(DomainError::InvariantViolation {
+            message: format!("Snapshot range start ({from}) is after its end ({through})"),
+        });
+    }
+    Ok(())
 }
 
 fn validate_snapshot_owner(
@@ -170,15 +255,6 @@ fn validate_snapshot_owner(
     Ok(())
 }
 
-fn validate_prior_month(prior: YearMonth, target: YearMonth) -> Result<(), DomainError> {
-    if prior >= target {
-        return Err(DomainError::InvariantViolation {
-            message: format!("Prior snapshot month ({prior}) must precede target month ({target})"),
-        });
-    }
-    Ok(())
-}
-
 fn validate_currency(expected: &CurrencyCode, actual: &CurrencyCode) -> Result<(), DomainError> {
     if actual != expected {
         return Err(DomainError::CurrencyMismatch {
@@ -189,31 +265,16 @@ fn validate_currency(expected: &CurrencyCode, actual: &CurrencyCode) -> Result<(
     Ok(())
 }
 
-fn fold_movements(
+fn fold_legs<'a>(
     account_id: AccountId,
     initial_balance: SignedMoney,
-    after_exclusive: Option<DateTime<Utc>>,
-    through_inclusive: Option<DateTime<Utc>>,
-    movements: &[LedgerMovement],
+    movements: impl Iterator<Item = &'a LedgerMovement>,
 ) -> Result<SignedMoney, DomainError> {
     let mut balance = initial_balance;
     for movement in movements {
-        if is_outside_window(movement.occurred_at, after_exclusive, through_inclusive) {
-            continue;
-        }
         balance = apply_movement(account_id, balance, movement)?;
     }
     Ok(balance)
-}
-
-fn is_outside_window(
-    occurred_at: DateTime<Utc>,
-    after_exclusive: Option<DateTime<Utc>>,
-    through_inclusive: Option<DateTime<Utc>>,
-) -> bool {
-    let before_or_at_start = after_exclusive.is_some_and(|cutoff| occurred_at <= cutoff);
-    let after_end = through_inclusive.is_some_and(|cutoff| occurred_at > cutoff);
-    before_or_at_start || after_end
 }
 
 fn apply_movement(
@@ -241,6 +302,7 @@ fn build_snapshot(
     account: &PaymentAccount,
     year_month: YearMonth,
     closing_balance: SignedMoney,
+    as_of: DateTime<Utc>,
     computed_at: DateTime<Utc>,
 ) -> AccountBalanceSnapshot {
     AccountBalanceSnapshot {
@@ -249,22 +311,8 @@ fn build_snapshot(
         family_id: account.family_id(),
         year_month,
         closing_balance,
+        as_of,
         computed_at,
-    }
-}
-
-fn build_snapshotted_event(
-    account: &PaymentAccount,
-    year_month: YearMonth,
-    closing_balance: SignedMoney,
-    occurred_at: DateTime<Utc>,
-) -> DomainEvent {
-    DomainEvent::AccountBalanceSnapshotted {
-        family_id: account.family_id(),
-        account_id: account.id(),
-        year_month,
-        closing_balance,
-        occurred_at,
     }
 }
 
@@ -288,6 +336,10 @@ mod tests {
         CurrencyCode::try_new(code).unwrap()
     }
 
+    fn ts(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, m, d, h, min, 0).unwrap()
+    }
+
     fn sample_account(
         family_id: FamilyId,
         account_id: AccountId,
@@ -308,7 +360,7 @@ mod tests {
             bank_name: None,
             color: None,
             included_in_budget: true,
-            created_at: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            created_at: ts(2026, 1, 1, 0, 0),
             deleted_at: None,
         })
     }
@@ -326,28 +378,37 @@ mod tests {
             family_id,
             year_month: YearMonth::try_new(ym).unwrap(),
             closing_balance: SignedMoney::new(closing, currency(code)),
-            computed_at: Utc.with_ymd_and_hms(2026, 11, 1, 0, 5, 0).unwrap(),
+            as_of: ts(2026, 11, 1, 0, 4),
+            computed_at: ts(2026, 11, 1, 0, 10),
         })
     }
 
+    fn movement(account_id: AccountId, at: DateTime<Utc>, amount: Decimal) -> LedgerMovement {
+        LedgerMovement {
+            occurred_at: at,
+            created_at: at,
+            deleted_at: None,
+            source_account_id: None,
+            destination_account_id: Some(account_id),
+            amount: PositiveMoney::new(amount, currency("USD")).unwrap(),
+            destination_amount: None,
+        }
+    }
+
     #[test]
-    fn reconstitute_truncates_computed_at_to_microseconds() {
-        let family_id = FamilyId::new_v4();
-        let account_id = AccountId::new_v4();
-        let ts_with_nanos = Utc
-            .with_ymd_and_hms(2026, 11, 1, 0, 5, 0)
-            .unwrap()
-            .checked_add_signed(chrono::Duration::nanoseconds(123_456_789))
-            .unwrap();
+    fn reconstitute_truncates_timestamps_to_microseconds() {
+        let base = ts(2026, 11, 1, 0, 5) + chrono::Duration::nanoseconds(123_456_789);
         let snap = AccountBalanceSnapshot::reconstitute(AccountBalanceSnapshotParams {
             id: SnapshotId::now_v7(),
-            account_id,
-            family_id,
+            account_id: AccountId::new_v4(),
+            family_id: FamilyId::new_v4(),
             year_month: YearMonth::from_ym(2026, 10).unwrap(),
             closing_balance: SignedMoney::new(dec!(100.00), currency("USD")),
-            computed_at: ts_with_nanos,
+            as_of: base,
+            computed_at: base,
         });
         assert_eq!(snap.computed_at().timestamp_subsec_nanos(), 123_456_000);
+        assert_eq!(snap.as_of().timestamp_subsec_nanos(), 123_456_000);
     }
 
     #[test]
@@ -383,13 +444,8 @@ mod tests {
             Err(DomainError::CurrencyMismatch { .. })
         ));
 
-        let eur_expense = LedgerMovement {
-            occurred_at: Utc.with_ymd_and_hms(2026, 11, 2, 12, 0, 0).unwrap(),
-            source_account_id: Some(account_id),
-            destination_account_id: None,
-            amount: PositiveMoney::new(dec!(10.00), currency("EUR")).unwrap(),
-            destination_amount: None,
-        };
+        let mut eur_expense = movement(account_id, ts(2026, 11, 2, 12, 0), dec!(10.00));
+        eur_expense.amount = PositiveMoney::new(dec!(10.00), currency("EUR")).unwrap();
         assert!(matches!(
             derive_current_balance(&account, None, &[eur_expense]),
             Err(DomainError::CurrencyMismatch { .. })
@@ -398,16 +454,9 @@ mod tests {
 
     #[test]
     fn derive_propagates_arithmetic_overflow() {
-        let family_id = FamilyId::new_v4();
         let account_id = AccountId::new_v4();
-        let account = sample_account(family_id, account_id, "USD", Decimal::MAX);
-        let inflow = LedgerMovement {
-            occurred_at: Utc.with_ymd_and_hms(2026, 11, 2, 12, 0, 0).unwrap(),
-            source_account_id: None,
-            destination_account_id: Some(account_id),
-            amount: PositiveMoney::new(dec!(1.00), currency("USD")).unwrap(),
-            destination_amount: None,
-        };
+        let account = sample_account(FamilyId::new_v4(), account_id, "USD", Decimal::MAX);
+        let inflow = movement(account_id, ts(2026, 11, 2, 12, 0), dec!(1.00));
         assert!(matches!(
             derive_current_balance(&account, None, &[inflow]),
             Err(DomainError::ArithmeticOverflow { .. })
@@ -415,22 +464,41 @@ mod tests {
     }
 
     #[test]
-    fn compute_snapshot_rejects_non_preceding_prior_month() {
-        let family_id = FamilyId::new_v4();
-        let account_id = AccountId::new_v4();
-        let account = sample_account(family_id, account_id, "USD", dec!(100.00));
-        let same_month = sample_snapshot(family_id, account_id, "2026-11", dec!(100.00), "USD");
-        let later_month = sample_snapshot(family_id, account_id, "2026-12", dec!(100.00), "USD");
-        let target = YearMonth::from_ym(2026, 11).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    fn compute_forward_rejects_reversed_month_range() {
+        let account = sample_account(FamilyId::new_v4(), AccountId::new_v4(), "USD", dec!(0));
+        let result = compute_snapshots_forward(
+            &account,
+            YearMonth::from_ym(2026, 11).unwrap(),
+            YearMonth::from_ym(2026, 10).unwrap(),
+            &[],
+            ts(2026, 12, 1, 0, 4),
+            ts(2026, 12, 1, 0, 10),
+        );
+        assert!(matches!(
+            result,
+            Err(DomainError::InvariantViolation { .. })
+        ));
+    }
 
-        assert!(matches!(
-            compute_month_end_snapshot(&account, Some(&same_month), target, &[], now),
-            Err(DomainError::InvariantViolation { .. })
-        ));
-        assert!(matches!(
-            compute_month_end_snapshot(&account, Some(&later_month), target, &[], now),
-            Err(DomainError::InvariantViolation { .. })
-        ));
+    #[test]
+    fn compute_forward_spans_year_boundary_with_running_totals() {
+        let account_id = AccountId::new_v4();
+        let account = sample_account(FamilyId::new_v4(), account_id, "USD", dec!(10));
+        let movements = [
+            movement(account_id, ts(2026, 12, 15, 0, 0), dec!(5)),
+            movement(account_id, ts(2027, 1, 15, 0, 0), dec!(7)),
+        ];
+        let (snaps, events) = compute_snapshots_forward(
+            &account,
+            YearMonth::from_ym(2026, 12).unwrap(),
+            YearMonth::from_ym(2027, 1).unwrap(),
+            &movements,
+            ts(2027, 2, 1, 0, 0),
+            ts(2027, 2, 1, 0, 10),
+        )
+        .unwrap();
+        let closings: Vec<Decimal> = snaps.iter().map(|s| s.closing_balance().amount()).collect();
+        assert_eq!(closings, vec![dec!(15), dec!(22)]);
+        assert_eq!(events.len(), 2);
     }
 }

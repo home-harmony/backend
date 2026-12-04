@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::value_objects::{
     AccountId, AccountKind, CategoryId, CurrencyCode, FamilyId, MemberId, Role, TransactionId,
-    UserId,
+    UserId, YearMonth,
     account_fields::{AccountNameError, BankNameError, LastFourError},
     currency_code::CurrencyCodeError,
     email::EmailError,
@@ -112,6 +112,10 @@ pub enum DomainError {
 
     #[error("Credit limit is only allowed for credit card accounts, not '{kind}'")]
     CreditLimitNotAllowed { kind: AccountKind },
+
+    /// A snapshot was requested for a month that has not ended plus `WATERMARK_LAG` (`AC-19`).
+    #[error("Month {year_month} has not closed yet")]
+    MonthNotClosed { year_month: YearMonth },
 
     // ── Ledger & Categories ──────────────────────────────────────────────────────
     #[error("Invalid category name: {reason}")]

@@ -11,8 +11,7 @@ use infrastructure::{
     db::pool::create_service_pool,
     events::EventBridgePublisher,
     repositories::{
-        DsqlAccountLedgerDeltaReader, DsqlAccountSnapshotRepository, DsqlFamilyRepository,
-        DsqlPaymentAccountRepository,
+        DsqlAccountSnapshotRepository, DsqlFamilyRepository, DsqlPaymentAccountRepository,
     },
 };
 
@@ -28,7 +27,6 @@ async fn main() -> Result<(), lambda_http::Error> {
     let pool = create_service_pool().await?;
     let repo = Arc::new(DsqlPaymentAccountRepository::new(pool.clone()));
     let snapshot_repo = Arc::new(DsqlAccountSnapshotRepository::new(pool.clone()));
-    let delta_reader = Arc::new(DsqlAccountLedgerDeltaReader::new(pool.clone()));
     let membership_reader = Arc::new(DsqlFamilyRepository::new(pool));
     let publisher = Arc::new(EventBridgePublisher::from_env(EVENT_SOURCE).await?);
     let app = ServiceBuilder::new()
@@ -36,7 +34,6 @@ async fn main() -> Result<(), lambda_http::Error> {
         .service(build_router(AppState::new(
             repo,
             snapshot_repo,
-            delta_reader,
             membership_reader,
             publisher,
         )));

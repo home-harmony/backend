@@ -8,6 +8,7 @@ members = [
     "lambdas/accounts_service",
     "lambdas/ledger_service",
     "lambdas/cognito_pre_signup",
+    "lambdas/snapshot_worker",
 ]
 resolver = "2"
 

@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::errors::DomainError;
@@ -66,6 +66,23 @@ impl YearMonth {
             .and_then(|d| d.and_hms_opt(0, 0, 0))
             .map(|dt| dt.and_utc() - Duration::microseconds(1))
             .unwrap_or(DateTime::UNIX_EPOCH)
+    }
+
+    /// Returns the UTC calendar month containing `ts` — the only month-bucketing function
+    /// (ADR-0006). Fails only outside `1970-01 ..= 9999-12`.
+    pub fn from_utc(ts: DateTime<Utc>) -> Result<Self, DomainError> {
+        Self::from_ym(ts.year(), ts.month())
+    }
+
+    /// Returns the following calendar month, or `None` after `9999-12`.
+    #[must_use]
+    pub fn next(self) -> Option<Self> {
+        let (year, month) = if self.month == 12 {
+            (self.year + 1, 1)
+        } else {
+            (self.year, self.month + 1)
+        };
+        Self::from_ym(year, month).ok()
     }
 }
 

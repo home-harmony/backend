@@ -720,6 +720,7 @@ dependencies = [
  "query_map",
  "serde",
  "serde_json",
+ "serde_with",
 ]
 
 [[package]]
@@ -3729,6 +3730,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "snapshot_worker"
+version = "0.1.0"
+dependencies = [
+ "accounts_service",
+ "aws_lambda_events",
+ "chrono",
+ "domain",
+ "infrastructure",
+ "lambda_runtime",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

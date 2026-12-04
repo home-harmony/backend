@@ -1,7 +1,6 @@
-//! Layer 2a cross-context PostgreSQL 16 integration tests for
-//! [`DsqlAccountLedgerDeltaReader`] and [`DsqlAccountSnapshotRepository`]
-//! combined with [`DsqlPaymentAccountRepository`], [`DsqlTransactionRepository`],
-//! [`derive_current_balance`], and [`compute_month_end_snapshot`].
+//! Layer 2a cross-context PostgreSQL 16 integration tests for the watermarked
+//! [`DsqlAccountSnapshotRepository`] (ADR-0006) combined with [`DsqlPaymentAccountRepository`],
+//! [`DsqlTransactionRepository`], [`derive_current_balance`], and [`compute_snapshots_forward`].
 //!
 //! Run with Docker active:
 //! `cargo test -p infrastructure -- --ignored`
@@ -19,14 +18,13 @@ use domain::{
     entities::{
         AccountBalanceSnapshot, AmendTransactionParams, AmendedPair, Family, PaymentAccount,
         RecordExpenseParams, RecordIncomeParams, RecordTransferParams, RegisterAccountParams,
-        Transaction, TransactionIdempotencyPayload, compute_month_end_snapshot,
+        Transaction, TransactionIdempotencyPayload, compute_snapshots_forward,
         derive_current_balance,
     },
     errors::DomainError,
-    events::DomainEvent,
     ports::{
-        AccountLedgerDeltaReader, AccountSnapshotRepository, AmendOutcome, FamilyRepository,
-        PaymentAccountRepository, RecordOutcome, TransactionRepository,
+        AccountSnapshotRepository, AmendOutcome, FamilyRepository, PaymentAccountRepository,
+        RebuildScope, RecordOutcome, TransactionRepository,
     },
     value_objects::{
         AccountId, AccountKind, AccountName, CategoryId, CurrencyCode, FamilyId, FamilyName,
@@ -40,8 +38,8 @@ use infrastructure::{
         seed::{SYSTEM_CATEGORIES, seed_system_categories},
     },
     repositories::{
-        DsqlAccountLedgerDeltaReader, DsqlAccountSnapshotRepository, DsqlFamilyRepository,
-        DsqlPaymentAccountRepository, DsqlTransactionRepository,
+        DsqlAccountSnapshotRepository, DsqlFamilyRepository, DsqlPaymentAccountRepository,
+        DsqlTransactionRepository,
     },
 };
 
@@ -49,7 +47,6 @@ struct CrossContextRepos {
     families: DsqlFamilyRepository,
     accounts: DsqlPaymentAccountRepository,
     transactions: DsqlTransactionRepository,
-    deltas: DsqlAccountLedgerDeltaReader,
     snapshots: DsqlAccountSnapshotRepository,
 }
 
@@ -118,6 +115,7 @@ async fn derived_balance_reflects_cross_currency_transfers_amendments_and_soft_d
         groceries_id,
         PositiveMoney::new(Decimal::new(35000, 2), CurrencyCode::try_new("MDL")?)?,
         utc(2026, 10, 7, 15, 0, 0)?,
+        utc(2026, 10, 7, 15, 0, 0)?,
     )
     .await?;
 
@@ -148,17 +146,8 @@ async fn derived_balance_reflects_cross_currency_transfers_amendments_and_soft_d
     )
     .await?;
 
-    let mdl_movements = repos
-        .deltas
-        .list_active_movements_after(fam.family_id, mdl_acct.id(), None, None)
-        .await?;
-    let eur_movements = repos
-        .deltas
-        .list_active_movements_after(fam.family_id, eur_acct.id(), None, None)
-        .await?;
-
-    let mdl_balance = derive_current_balance(&mdl_acct, None, &mdl_movements)?;
-    let eur_balance = derive_current_balance(&eur_acct, None, &eur_movements)?;
+    let mdl_balance = current_balance(&repos, &mdl_acct).await?;
+    let eur_balance = current_balance(&repos, &eur_acct).await?;
 
     assert_eq!(mdl_balance.amount(), Decimal::new(585000, 2));
     assert_eq!(mdl_balance.currency().as_str(), "MDL");
@@ -167,13 +156,14 @@ async fn derived_balance_reflects_cross_currency_transfers_amendments_and_soft_d
     Ok(())
 }
 
+/// T1/T2/T15: month-end close, backdated amendment (formula (b)), folded-then-deleted row
+/// (formula (c)), sweep detection, forward rebuild keeping persisted ids, and `D7`.
 #[tokio::test]
 #[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
-async fn month_end_snapshots_upsert_idempotently_chain_months_and_handle_ac13_amendment()
--> Result<()> {
+async fn watermarked_snapshots_stay_exact_across_backdated_writes_and_rebuilds() -> Result<()> {
     let (_container, repos) = start_repos().await?;
-    let fam = seed_family(&repos.families, "Snapshot Chain Home").await?;
-    let usd_acct = register_account(
+    let fam = seed_family(&repos.families, "Snapshot Watermark Home").await?;
+    let acct = register_account(
         &repos.accounts,
         &fam,
         "Primary Checking",
@@ -183,130 +173,176 @@ async fn month_end_snapshots_upsert_idempotently_chain_months_and_handle_ac13_am
         utc(2026, 10, 1, 0, 0, 0)?,
     )
     .await?;
+    let (income, oct_expense) = seed_october_activity(&repos, &fam, &acct).await?;
 
-    let salary_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[0].id);
+    let oct_snap = assert_october_close_is_idempotent(&repos, &acct).await?;
+
     let groceries_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
-
-    record_income(
-        &repos.transactions,
-        &fam,
-        usd_acct.id(),
-        salary_id,
-        PositiveMoney::new(Decimal::new(50000, 2), CurrencyCode::try_new("USD")?)?,
-        utc(2026, 10, 5, 10, 0, 0)?,
-    )
-    .await?;
-    let oct_expense = record_expense(
-        &repos.transactions,
-        &fam,
-        usd_acct.id(),
-        groceries_id,
-        PositiveMoney::new(Decimal::new(20000, 2), CurrencyCode::try_new("USD")?)?,
-        utc(2026, 10, 15, 10, 0, 0)?,
-    )
-    .await?;
-
-    let oct = YearMonth::from_ym(2026, 10)?;
-    let nov = YearMonth::from_ym(2026, 11)?;
-
-    let oct_snap = compute_and_upsert_snapshot(
-        &repos,
-        &usd_acct,
-        oct,
-        utc(2026, 11, 1, 0, 5, 0)?,
-    )
-    .await?;
-    assert_eq!(oct_snap.id().as_uuid().get_version_num(), 7);
-    assert_eq!(oct_snap.closing_balance().amount(), Decimal::new(130000, 2));
-
-    let recomputed_at = utc(2026, 11, 1, 1, 0, 0)?;
-    let _recomputed = compute_and_upsert_snapshot(&repos, &usd_acct, oct, recomputed_at).await?;
-    let after_upsert = repos
-        .snapshots
-        .list_for_account(fam.family_id, usd_acct.id(), None, 10)
-        .await?;
-    assert_eq!(after_upsert.len(), 1);
-    assert_eq!(after_upsert[0].id(), oct_snap.id());
-    assert_eq!(after_upsert[0].computed_at(), recomputed_at);
-    assert_eq!(
-        after_upsert[0].closing_balance().amount(),
-        Decimal::new(130000, 2)
-    );
-
-    // AC-13: Post-snapshot amendment in November targeting October's expense (+200 - 250 = -50).
-    let _ac13_pair = amend_expense(
+    let oct_15 = utc(2026, 10, 15, 10, 0, 0)?;
+    amend_expense(
         &repos.transactions,
         &fam,
         oct_expense.id(),
-        usd_acct.id(),
+        acct.id(),
         groceries_id,
-        PositiveMoney::new(Decimal::new(25000, 2), CurrencyCode::try_new("USD")?)?,
+        usd(25000)?,
+        oct_15,
         utc(2026, 11, 5, 10, 0, 0)?,
     )
     .await?;
     record_expense(
         &repos.transactions,
         &fam,
-        usd_acct.id(),
+        acct.id(),
         groceries_id,
-        PositiveMoney::new(Decimal::new(10000, 2), CurrencyCode::try_new("USD")?)?,
+        usd(10000)?,
         utc(2026, 11, 10, 10, 0, 0)?,
     )
     .await?;
-
-    let closed_oct = repos
-        .snapshots
-        .find_latest(fam.family_id, usd_acct.id())
-        .await?
-        .context("closed October snapshot must still exist")?;
-    assert_eq!(closed_oct.year_month(), oct);
     assert_eq!(
-        closed_oct.closing_balance().amount(),
-        Decimal::new(130000, 2)
+        current_balance(&repos, &acct).await?.amount(),
+        Decimal::new(115000, 2)
     );
 
-    let nov_deltas = repos
-        .deltas
-        .list_active_movements_after(
-            fam.family_id,
-            usd_acct.id(),
-            Some(closed_oct.year_month().end_of_month_utc()),
-            None,
-        )
-        .await?;
-    let live_nov_balance = derive_current_balance(&usd_acct, Some(&closed_oct), &nov_deltas)?;
-    assert_eq!(live_nov_balance.amount(), Decimal::new(115000, 2));
-
-    let nov_snap = compute_and_upsert_snapshot(
-        &repos,
-        &usd_acct,
-        nov,
-        utc(2026, 12, 1, 0, 5, 0)?,
+    soft_delete_tx(
+        &repos.transactions,
+        &fam,
+        income.id(),
+        utc(2026, 11, 12, 9, 0, 0)?,
     )
     .await?;
-    assert_eq!(nov_snap.year_month(), nov);
-    assert_eq!(nov_snap.closing_balance().amount(), Decimal::new(115000, 2));
+    assert_eq!(
+        current_balance(&repos, &acct).await?.amount(),
+        Decimal::new(65000, 2)
+    );
 
-    let latest = repos
+    let stale = repos
         .snapshots
-        .find_latest(fam.family_id, usd_acct.id())
-        .await?
-        .context("latest snapshot should be November")?;
-    assert_eq!(latest.year_month(), nov);
+        .find_stale_accounts(utc(2026, 11, 20, 0, 0, 0)?)
+        .await?;
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].account_id, acct.id());
+    assert_eq!(stale[0].from_month, YearMonth::from_ym(2026, 10)?);
 
-    let prior = repos
-        .snapshots
-        .find_latest_before(fam.family_id, usd_acct.id(), nov)
-        .await?
-        .context("prior snapshot before November should be October")?;
-    assert_eq!(prior.year_month(), oct);
+    let oct = YearMonth::from_ym(2026, 10)?;
+    let rebuilt = rebuild(
+        &repos,
+        &acct,
+        RebuildScope::FromMonth(oct),
+        utc(2026, 11, 20, 0, 0, 0)?,
+    )
+    .await?;
+    assert_eq!(rebuilt.len(), 1);
+    assert_eq!(rebuilt[0].id(), oct_snap.id(), "R6: persisted id kept");
+    assert_eq!(
+        rebuilt[0].closing_balance().amount(),
+        Decimal::new(75000, 2)
+    );
+    assert_eq!(
+        current_balance(&repos, &acct).await?.amount(),
+        Decimal::new(65000, 2)
+    );
     assert!(
         repos
             .snapshots
-            .find_latest_before(fam.family_id, usd_acct.id(), oct)
+            .find_stale_accounts(utc(2026, 11, 20, 0, 0, 0)?)
             .await?
-            .is_none()
+            .is_empty()
     );
+
+    assert_november_close_and_month_not_closed(&repos, &fam, &acct).await
+}
+
+async fn seed_october_activity(
+    repos: &CrossContextRepos,
+    fam: &FamilyFixture,
+    acct: &PaymentAccount,
+) -> Result<(Transaction, Transaction)> {
+    let salary_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[0].id);
+    let groceries_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let income = record_income(
+        &repos.transactions,
+        fam,
+        acct.id(),
+        salary_id,
+        usd(50000)?,
+        utc(2026, 10, 5, 10, 0, 0)?,
+    )
+    .await?;
+    let expense = record_expense(
+        &repos.transactions,
+        fam,
+        acct.id(),
+        groceries_id,
+        usd(20000)?,
+        utc(2026, 10, 15, 10, 0, 0)?,
+    )
+    .await?;
+    Ok((income, expense))
+}
+
+async fn assert_october_close_is_idempotent(
+    repos: &CrossContextRepos,
+    acct: &PaymentAccount,
+) -> Result<AccountBalanceSnapshot> {
+    let oct = YearMonth::from_ym(2026, 10)?;
+    let first = rebuild(
+        repos,
+        acct,
+        RebuildScope::CloseMonth(oct),
+        utc(2026, 11, 1, 0, 10, 0)?,
+    )
+    .await?;
+    assert_eq!(first.len(), 1);
+    let snap = first[0].clone();
+    assert_eq!(snap.id().as_uuid().get_version_num(), 7);
+    assert_eq!(snap.closing_balance().amount(), Decimal::new(130000, 2));
+    assert_eq!(snap.as_of(), utc(2026, 11, 1, 0, 4, 0)?);
+
+    let rerun_at = utc(2026, 11, 1, 1, 0, 0)?;
+    let second = rebuild(repos, acct, RebuildScope::CloseMonth(oct), rerun_at).await?;
+    assert_eq!(second.len(), 1);
+    assert_eq!(
+        second[0].id(),
+        snap.id(),
+        "R6: upsert keeps the persisted id"
+    );
+    assert_eq!(second[0].computed_at(), rerun_at);
+    assert_eq!(second[0].closing_balance(), snap.closing_balance());
+    Ok(snap)
+}
+
+async fn assert_november_close_and_month_not_closed(
+    repos: &CrossContextRepos,
+    fam: &FamilyFixture,
+    acct: &PaymentAccount,
+) -> Result<()> {
+    let nov = YearMonth::from_ym(2026, 11)?;
+    let dec = YearMonth::from_ym(2026, 12)?;
+    let close_at = utc(2026, 12, 1, 0, 10, 0)?;
+    let nov_snaps = rebuild(repos, acct, RebuildScope::CloseMonth(nov), close_at).await?;
+    assert_eq!(year_months(&nov_snaps), vec!["2026-11"]);
+    assert_eq!(
+        nov_snaps[0].closing_balance().amount(),
+        Decimal::new(65000, 2)
+    );
+
+    let not_closed = rebuild(repos, acct, RebuildScope::CloseMonth(dec), close_at).await;
+    let err = not_closed
+        .err()
+        .context("December must not close on 2026-12-01")?;
+    assert_eq!(
+        err.downcast_ref::<DomainError>(),
+        Some(&DomainError::MonthNotClosed { year_month: dec })
+    );
+
+    let all = repos
+        .snapshots
+        .list_for_account(fam.family_id, acct.id(), None, 10)
+        .await?;
+    assert_eq!(year_months(&all), vec!["2026-11", "2026-10"]);
+    let keys = repos.snapshots.list_active_account_keys().await?;
+    assert!(keys.contains(&(fam.family_id, acct.id())));
     Ok(())
 }
 
@@ -338,15 +374,10 @@ async fn snapshot_keyset_pagination_and_cross_tenant_isolation() -> Result<()> {
     )
     .await?;
 
-    for (month, computed_month) in [(7, 8), (8, 9), (9, 10), (10, 11)] {
+    for (month, close_month) in [(7, 8), (8, 9), (9, 10), (10, 11)] {
         let ym = YearMonth::from_ym(2026, month)?;
-        compute_and_upsert_snapshot(
-            &repos,
-            &acct_a,
-            ym,
-            utc(2026, computed_month, 1, 0, 5, 0)?,
-        )
-        .await?;
+        let close_at = utc(2026, close_month, 1, 0, 10, 0)?;
+        rebuild(&repos, &acct_a, RebuildScope::CloseMonth(ym), close_at).await?;
     }
 
     let page1 = repos
@@ -367,20 +398,12 @@ async fn snapshot_keyset_pagination_and_cross_tenant_isolation() -> Result<()> {
         .await?;
     assert!(page3.is_empty());
 
-    assert!(
-        repos
-            .snapshots
-            .find_latest(fam_b.family_id, acct_a.id())
-            .await?
-            .is_none()
-    );
-    assert!(
-        repos
-            .snapshots
-            .find_latest_before(fam_b.family_id, acct_a.id(), YearMonth::from_ym(2026, 12)?)
-            .await?
-            .is_none()
-    );
+    let foreign = repos
+        .snapshots
+        .read_balance_inputs(fam_b.family_id, acct_a.id())
+        .await?;
+    assert!(foreign.latest_snapshot.is_none());
+    assert!(foreign.movements.is_empty());
     assert!(
         repos
             .snapshots
@@ -388,13 +411,21 @@ async fn snapshot_keyset_pagination_and_cross_tenant_isolation() -> Result<()> {
             .await?
             .is_empty()
     );
-    assert!(
-        repos
-            .deltas
-            .list_active_movements_after(fam_b.family_id, acct_a.id(), None, None)
-            .await?
-            .is_empty()
-    );
+    let foreign_rebuild = repos
+        .snapshots
+        .rebuild_forward(
+            fam_b.family_id,
+            acct_a.id(),
+            RebuildScope::FromMonth(YearMonth::from_ym(2026, 7)?),
+            utc(2026, 12, 1, 0, 10, 0)?,
+            |_| {
+                Err(DomainError::Internal {
+                    message: "must not be called".to_owned(),
+                })
+            },
+        )
+        .await?;
+    assert!(foreign_rebuild.is_empty());
     Ok(())
 }
 
@@ -405,7 +436,6 @@ async fn start_repos() -> Result<(ContainerAsync<Postgres>, CrossContextRepos)> 
         families: DsqlFamilyRepository::new(pool.clone()),
         accounts: DsqlPaymentAccountRepository::new(pool.clone()),
         transactions: DsqlTransactionRepository::new(pool.clone()),
-        deltas: DsqlAccountLedgerDeltaReader::new(pool.clone()),
         snapshots: DsqlAccountSnapshotRepository::new(pool),
     };
     Ok((container, repos))
@@ -475,34 +505,51 @@ async fn register_account(
     Ok(account)
 }
 
-async fn compute_and_upsert_snapshot(
+/// Runs `rebuild_forward` with the pure `compute_snapshots_forward` builder.
+async fn rebuild(
     repos: &CrossContextRepos,
     account: &PaymentAccount,
-    target_month: YearMonth,
+    scope: RebuildScope,
     now: DateTime<Utc>,
-) -> Result<AccountBalanceSnapshot> {
-    let prior = repos
+) -> Result<Vec<AccountBalanceSnapshot>> {
+    let snapshots = repos
         .snapshots
-        .find_latest_before(account.family_id(), account.id(), target_month)
+        .rebuild_forward(account.family_id(), account.id(), scope, now, |inputs| {
+            compute_snapshots_forward(
+                account,
+                inputs.from_month,
+                inputs.through_month,
+                &inputs.movements,
+                inputs.as_of,
+                now,
+            )
+            .map(|(snapshots, _)| snapshots)
+        })
         .await?;
-    let after = prior.as_ref().map(|s| s.year_month().end_of_month_utc());
-    let movements = repos
-        .deltas
-        .list_active_movements_after(
-            account.family_id(),
-            account.id(),
-            after,
-            Some(target_month.end_of_month_utc()),
-        )
+    Ok(snapshots)
+}
+
+/// The balance read path used by `GET /accounts/{id}`: one read transaction, then the pure formula.
+async fn current_balance(
+    repos: &CrossContextRepos,
+    account: &PaymentAccount,
+) -> Result<SignedMoney> {
+    let inputs = repos
+        .snapshots
+        .read_balance_inputs(account.family_id(), account.id())
         .await?;
-    let (snapshot, events) =
-        compute_month_end_snapshot(account, prior.as_ref(), target_month, &movements, now)?;
-    assert!(matches!(
-        events.as_slice(),
-        [DomainEvent::AccountBalanceSnapshotted { .. }]
-    ));
-    repos.snapshots.upsert(&snapshot).await?;
-    Ok(snapshot)
+    Ok(derive_current_balance(
+        account,
+        inputs.latest_snapshot.as_ref(),
+        &inputs.movements,
+    )?)
+}
+
+fn usd(cents: i64) -> Result<PositiveMoney> {
+    Ok(PositiveMoney::new(
+        Decimal::new(cents, 2),
+        CurrencyCode::try_new("USD")?,
+    )?)
 }
 
 async fn record_income(
@@ -515,6 +562,7 @@ async fn record_income(
 ) -> Result<Transaction> {
     let key = Uuid::new_v4();
     let expected = TransactionIdempotencyPayload {
+        recorded_by: fam.owner_member_id,
         kind: TransactionKind::Income,
         amount: amount.clone(),
         destination_amount: None,
@@ -527,28 +575,38 @@ async fn record_income(
     };
     let (owner, family_id) = (fam.owner_member_id, fam.family_id);
     let (outcome, _) = repo
-        .record(family_id, key, &expected, None, Some(dest_id), Some(cat_id), move |ctx| {
-            let dst = ctx
-                .destination_account
-                .as_ref()
-                .ok_or(DomainError::AccountNotFound { account_id: dest_id })?;
-            Transaction::record_income_at(
-                RecordIncomeParams {
-                    family_id,
-                    caller_member_id: owner,
-                    caller_role: Role::Owner,
-                    caller_permissions: &[],
-                    destination_account: dst,
-                    category: ctx.category.as_ref(),
-                    amount: amount.clone(),
-                    tags: vec![],
-                    description: None,
+        .record(
+            family_id,
+            key,
+            &expected,
+            None,
+            Some(dest_id),
+            Some(cat_id),
+            move |ctx| {
+                let dst = ctx
+                    .destination_account
+                    .as_ref()
+                    .ok_or(DomainError::AccountNotFound {
+                        account_id: dest_id,
+                    })?;
+                Transaction::record_income_at(
+                    RecordIncomeParams {
+                        family_id,
+                        caller_member_id: owner,
+                        caller_role: Role::Owner,
+                        caller_permissions: &[],
+                        destination_account: dst,
+                        category: ctx.category.as_ref(),
+                        amount: amount.clone(),
+                        tags: vec![],
+                        description: None,
+                        occurred_at,
+                        idempotency_key: key,
+                    },
                     occurred_at,
-                    idempotency_key: key,
-                },
-                occurred_at,
-            )
-        })
+                )
+            },
+        )
         .await?;
     match outcome {
         RecordOutcome::Created(tx) => Ok(tx),
@@ -566,6 +624,7 @@ async fn record_expense(
 ) -> Result<Transaction> {
     let key = Uuid::new_v4();
     let expected = TransactionIdempotencyPayload {
+        recorded_by: fam.owner_member_id,
         kind: TransactionKind::Expense,
         amount: amount.clone(),
         destination_amount: None,
@@ -578,28 +637,38 @@ async fn record_expense(
     };
     let (owner, family_id) = (fam.owner_member_id, fam.family_id);
     let (outcome, _) = repo
-        .record(family_id, key, &expected, Some(source_id), None, Some(cat_id), move |ctx| {
-            let src = ctx
-                .source_account
-                .as_ref()
-                .ok_or(DomainError::AccountNotFound { account_id: source_id })?;
-            Transaction::record_expense_at(
-                RecordExpenseParams {
-                    family_id,
-                    caller_member_id: owner,
-                    caller_role: Role::Owner,
-                    caller_permissions: &[],
-                    source_account: src,
-                    category: ctx.category.as_ref(),
-                    amount: amount.clone(),
-                    tags: vec![],
-                    description: None,
+        .record(
+            family_id,
+            key,
+            &expected,
+            Some(source_id),
+            None,
+            Some(cat_id),
+            move |ctx| {
+                let src = ctx
+                    .source_account
+                    .as_ref()
+                    .ok_or(DomainError::AccountNotFound {
+                        account_id: source_id,
+                    })?;
+                Transaction::record_expense_at(
+                    RecordExpenseParams {
+                        family_id,
+                        caller_member_id: owner,
+                        caller_role: Role::Owner,
+                        caller_permissions: &[],
+                        source_account: src,
+                        category: ctx.category.as_ref(),
+                        amount: amount.clone(),
+                        tags: vec![],
+                        description: None,
+                        occurred_at,
+                        idempotency_key: key,
+                    },
                     occurred_at,
-                    idempotency_key: key,
-                },
-                occurred_at,
-            )
-        })
+                )
+            },
+        )
         .await?;
     match outcome {
         RecordOutcome::Created(tx) => Ok(tx),
@@ -618,6 +687,7 @@ async fn record_fx_transfer(
 ) -> Result<Transaction> {
     let key = Uuid::new_v4();
     let expected = TransactionIdempotencyPayload {
+        recorded_by: fam.owner_member_id,
         kind: TransactionKind::Transfer,
         amount: amount.clone(),
         destination_amount: Some(destination_amount.clone()),
@@ -630,34 +700,46 @@ async fn record_fx_transfer(
     };
     let (owner, family_id) = (fam.owner_member_id, fam.family_id);
     let (outcome, _) = repo
-        .record(family_id, key, &expected, Some(source_id), Some(dest_id), None, move |ctx| {
-            let src = ctx
-                .source_account
-                .as_ref()
-                .ok_or(DomainError::AccountNotFound { account_id: source_id })?;
-            let dst = ctx
-                .destination_account
-                .as_ref()
-                .ok_or(DomainError::AccountNotFound { account_id: dest_id })?;
-            Transaction::record_transfer_at(
-                RecordTransferParams {
-                    family_id,
-                    caller_member_id: owner,
-                    caller_role: Role::Owner,
-                    caller_permissions: &[],
-                    source_account: src,
-                    destination_account: dst,
-                    category: ctx.category.as_ref(),
-                    amount: amount.clone(),
-                    destination_amount: Some(destination_amount.clone()),
-                    tags: vec![],
-                    description: None,
+        .record(
+            family_id,
+            key,
+            &expected,
+            Some(source_id),
+            Some(dest_id),
+            None,
+            move |ctx| {
+                let src = ctx
+                    .source_account
+                    .as_ref()
+                    .ok_or(DomainError::AccountNotFound {
+                        account_id: source_id,
+                    })?;
+                let dst = ctx
+                    .destination_account
+                    .as_ref()
+                    .ok_or(DomainError::AccountNotFound {
+                        account_id: dest_id,
+                    })?;
+                Transaction::record_transfer_at(
+                    RecordTransferParams {
+                        family_id,
+                        caller_member_id: owner,
+                        caller_role: Role::Owner,
+                        caller_permissions: &[],
+                        source_account: src,
+                        destination_account: dst,
+                        category: ctx.category.as_ref(),
+                        amount: amount.clone(),
+                        destination_amount: Some(destination_amount.clone()),
+                        tags: vec![],
+                        description: None,
+                        occurred_at,
+                        idempotency_key: key,
+                    },
                     occurred_at,
-                    idempotency_key: key,
-                },
-                occurred_at,
-            )
-        })
+                )
+            },
+        )
         .await?;
     match outcome {
         RecordOutcome::Created(tx) => Ok(tx),
@@ -665,6 +747,7 @@ async fn record_fx_transfer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn amend_expense(
     repo: &DsqlTransactionRepository,
     fam: &FamilyFixture,
@@ -673,9 +756,11 @@ async fn amend_expense(
     cat_id: CategoryId,
     amount: PositiveMoney,
     occurred_at: DateTime<Utc>,
+    now: DateTime<Utc>,
 ) -> Result<AmendedPair> {
     let key = Uuid::new_v4();
     let expected = TransactionIdempotencyPayload {
+        recorded_by: fam.owner_member_id,
         kind: TransactionKind::Expense,
         amount: amount.clone(),
         destination_amount: None,
@@ -716,7 +801,7 @@ async fn amend_expense(
                         occurred_at,
                         idempotency_key: key,
                     },
-                    occurred_at,
+                    now,
                 )
             },
         )

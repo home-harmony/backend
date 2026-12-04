@@ -10,8 +10,8 @@ pub mod payment_account;
 pub mod transaction;
 
 pub use account_balance_snapshot::{
-    compute_month_end_snapshot, derive_current_balance, AccountBalanceSnapshot,
-    AccountBalanceSnapshotParams,
+    AccountBalanceSnapshot, AccountBalanceSnapshotParams, WATERMARK_LAG, compute_snapshots_forward,
+    derive_current_balance, ensure_month_closed,
 };
 pub use category::{Category, CategoryParams, CreateCategoryParams, UpdateCategoryParams};
 pub use family::{
@@ -22,7 +22,7 @@ pub use payment_account::{
     PaymentAccount, PaymentAccountParams, RegisterAccountParams, UpdateAccountParams,
 };
 pub use transaction::{
-    derive_reversal_idempotency_key, AmendTransactionParams, AmendedPair,
-    RecordCashWithdrawalParams, RecordExpenseParams, RecordIncomeParams, RecordTransferParams,
-    Transaction, TransactionCapabilities, TransactionIdempotencyPayload, TransactionParams,
+    AmendTransactionParams, AmendedPair, RecordCashWithdrawalParams, RecordExpenseParams,
+    RecordIncomeParams, RecordTransferParams, Transaction, TransactionCapabilities,
+    TransactionIdempotencyPayload, TransactionParams, derive_reversal_idempotency_key,
 };

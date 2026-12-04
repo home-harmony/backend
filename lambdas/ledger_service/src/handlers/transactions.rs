@@ -29,7 +29,7 @@ use domain::{
         TransactionListFilter, TransactionRepository,
     },
     value_objects::{
-        AccountId, CategoryId, CurrencyCode, FamilyId, Permission, PositiveMoney, Tag,
+        AccountId, CategoryId, CurrencyCode, FamilyId, MemberId, Permission, PositiveMoney, Tag,
         TransactionDescription, TransactionId, TransactionKind, validate_tags,
     },
 };
@@ -81,8 +81,10 @@ enum AmendHttpResult {
 }
 
 impl ParsedTransactionInput {
-    fn to_idempotency_payload(&self) -> TransactionIdempotencyPayload {
+    /// `recorded_by` is the verified caller: a replay by another member conflicts (`LD-22`).
+    fn to_idempotency_payload(&self, recorded_by: MemberId) -> TransactionIdempotencyPayload {
         TransactionIdempotencyPayload {
+            recorded_by,
             kind: self.kind,
             amount: self.amount.clone(),
             destination_amount: self.destination_amount.clone(),
@@ -268,7 +270,7 @@ where
     P: EventPublisher,
 {
     let input = parse_transaction_input(req)?;
-    let expected = input.to_idempotency_payload();
+    let expected = input.to_idempotency_payload(claims.member_id);
     let (outcome, events) = state
         .tx_repo
         .record(
@@ -298,15 +300,23 @@ where
     match outcome {
         RecordOutcome::Created(tx) => {
             publish_best_effort(&*state.publisher, events).await;
-            let resp =
-                enrich_transaction(&*state.membership_reader, &*state.rate_reader, family_id, &tx)
-                    .await?;
+            let resp = enrich_transaction(
+                &*state.membership_reader,
+                &*state.rate_reader,
+                family_id,
+                &tx,
+            )
+            .await?;
             Ok(RecordHttpResult::Created(resp))
         }
         RecordOutcome::Replayed(tx) => {
-            let resp =
-                enrich_transaction(&*state.membership_reader, &*state.rate_reader, family_id, &tx)
-                    .await?;
+            let resp = enrich_transaction(
+                &*state.membership_reader,
+                &*state.rate_reader,
+                family_id,
+                &tx,
+            )
+            .await?;
             Ok(RecordHttpResult::Replayed(resp))
         }
     }
@@ -325,7 +335,7 @@ where
     P: EventPublisher,
 {
     let input = parse_transaction_input(req)?;
-    let expected = input.to_idempotency_payload();
+    let expected = input.to_idempotency_payload(claims.member_id);
     let (outcome, events) = state
         .tx_repo
         .amend(
@@ -497,10 +507,7 @@ fn parse_kind_param(raw: &str) -> Result<TransactionKind, ApiError> {
         .map_err(|_| bad_query("Invalid 'kind' query parameter; unknown transaction kind"))
 }
 
-fn parse_date_range(
-    raw_from: Option<&str>,
-    raw_to: Option<&str>,
-) -> Result<DateRange, ApiError> {
+fn parse_date_range(raw_from: Option<&str>, raw_to: Option<&str>) -> Result<DateRange, ApiError> {
     let from = raw_from.map(|s| parse_rfc3339(s, "from")).transpose()?;
     let to = raw_to.map(|s| parse_rfc3339(s, "to")).transpose()?;
     if let (Some(start), Some(end)) = (from, to)
@@ -669,8 +676,10 @@ fn build_income(
     input: &ParsedTransactionInput,
     ctx: &RecordTransactionContext,
 ) -> Result<(Transaction, Vec<DomainEvent>), DomainError> {
-    let destination_account =
-        require_loaded_account(input.destination_account_id, ctx.destination_account.as_ref())?;
+    let destination_account = require_loaded_account(
+        input.destination_account_id,
+        ctx.destination_account.as_ref(),
+    )?;
     let category = resolve_loaded_category(input.category_id, ctx.category.as_ref())?;
     Transaction::record_income(RecordIncomeParams {
         family_id: claims.family_id,
@@ -718,8 +727,10 @@ fn build_two_account(
 ) -> Result<(Transaction, Vec<DomainEvent>), DomainError> {
     let source_account =
         require_loaded_account(input.source_account_id, ctx.source_account.as_ref())?;
-    let destination_account =
-        require_loaded_account(input.destination_account_id, ctx.destination_account.as_ref())?;
+    let destination_account = require_loaded_account(
+        input.destination_account_id,
+        ctx.destination_account.as_ref(),
+    )?;
     let category = resolve_loaded_category(input.category_id, ctx.category.as_ref())?;
     let params = RecordTransferParams {
         family_id: claims.family_id,
@@ -752,8 +763,10 @@ fn build_amendment(
 ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError> {
     let source_account =
         resolve_optional_account(input.source_account_id, ctx.source_account.as_ref())?;
-    let destination_account =
-        resolve_optional_account(input.destination_account_id, ctx.destination_account.as_ref())?;
+    let destination_account = resolve_optional_account(
+        input.destination_account_id,
+        ctx.destination_account.as_ref(),
+    )?;
     let category = resolve_loaded_category(input.category_id, ctx.category.as_ref())?;
     Transaction::amend(AmendTransactionParams {
         original,

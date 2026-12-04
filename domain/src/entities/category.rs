@@ -101,7 +101,10 @@ impl Category {
     }
 
     /// Updates mutable metadata (`name`, `icon`, `color`) on an active custom category.
-    pub fn update(&mut self, params: UpdateCategoryParams) -> Result<Vec<DomainEvent>, DomainError> {
+    pub fn update(
+        &mut self,
+        params: UpdateCategoryParams,
+    ) -> Result<Vec<DomainEvent>, DomainError> {
         self.ensure_custom()?;
         authorize_category_mutation(params.caller_role, &params.caller_permissions)?;
         self.ensure_active()?;

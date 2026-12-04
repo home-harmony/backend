@@ -277,6 +277,143 @@ Resources:
             Path: /transactions/{id}
             Method: DELETE
 
+  # ─── Snapshot Worker (ADR-0006 §A6) ─────────────────────────────────────────
+  # Keeps watermarked AccountBalanceSnapshots close to the ledger. Balances are exact without
+  # it (the read adds the watermark delta); the worker only shrinks that delta.
+  SnapshotEventsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "familyledger-snapshot-events-dlq-${Environment}"
+      MessageRetentionPeriod: 1209600 # 14 days
+      SqsManagedSseEnabled: true
+
+  SnapshotEventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "familyledger-snapshot-events-${Environment}"
+      VisibilityTimeout: 720 # 6 x worker timeout (120 s)
+      MessageRetentionPeriod: 345600 # 4 days
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt SnapshotEventsDeadLetterQueue.Arn
+        maxReceiveCount: 5
+
+  SnapshotLedgerEventsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "familyledger-snapshot-ledger-events-${Environment}"
+      Description: "Routes ledger writes that can change past balances to the snapshot worker queue"
+      EventBusName:
+        Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
+      EventPattern:
+        source: [familyledger.ledger_service]
+        detail-type: [TransactionRecorded, TransactionReversed, TransactionDeleted]
+      Targets:
+        - Id: SnapshotEventsQueue
+          Arn: !GetAtt SnapshotEventsQueue.Arn
+
+  SnapshotEventsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref SnapshotEventsQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowSnapshotLedgerEventsRule
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt SnapshotEventsQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt SnapshotLedgerEventsRule.Arn
+
+  # The worker reuses the shared service role (already IAM-mapped to DSQL_USER in Aurora DSQL),
+  # so it only needs SQS consume rights added here.
+  SnapshotWorkerQueueConsumePolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub "familyledger-snapshot-worker-sqs-${Environment}"
+      Roles:
+        - !Sub "familyledger-service-role-${Environment}"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowSnapshotQueueConsume
+            Effect: Allow
+            Action:
+              - sqs:ReceiveMessage
+              - sqs:DeleteMessage
+              - sqs:GetQueueAttributes
+              - sqs:ChangeMessageVisibility
+            Resource: !GetAtt SnapshotEventsQueue.Arn
+
+  FamilyLedgerSnapshotWorkerFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: SnapshotWorkerQueueConsumePolicy
+    Properties:
+      FunctionName: !Sub "familyledger-snapshot-worker-${Environment}"
+      Description: "Watermarked AccountBalanceSnapshot rebuilds (ledger events, nightly sweep, month-end close)"
+      CodeUri: ../../target/lambda/snapshot_worker/
+      Handler: bootstrap
+      Timeout: 120
+      Role:
+        Fn::ImportValue: !Sub "${DataStackName}-ServiceRoleArn"
+      Environment:
+        Variables:
+          DSQL_ENDPOINT: !Sub "${DsqlClusterIdentifier}.dsql.${AWS::Region}.on.aws"
+          DSQL_USER: !Ref DsqlUser
+          EVENT_BUS_NAME:
+            Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
+      Events:
+        LedgerEvents:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt SnapshotEventsQueue.Arn
+            BatchSize: 10
+            MaximumBatchingWindowInSeconds: 5
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            ScalingConfig:
+              MaximumConcurrency: 2
+        NightlySweep:
+          Type: ScheduleV2
+          Properties:
+            Name: !Sub "familyledger-snapshot-sweep-${Environment}"
+            Description: "Repairs snapshots with rows created/deleted after their as_of"
+            ScheduleExpression: "cron(30 2 * * ? *)"
+            ScheduleExpressionTimezone: UTC
+            Input: '{"job":"nightly_sweep"}'
+            RetryPolicy:
+              MaximumRetryAttempts: 2
+        MonthEndClose:
+          Type: ScheduleV2
+          Properties:
+            Name: !Sub "familyledger-snapshot-month-close-${Environment}"
+            Description: "Closes the previous UTC month (runs after WATERMARK_LAG = 6 min)"
+            ScheduleExpression: "cron(10 0 1 * ? *)"
+            ScheduleExpressionTimezone: UTC
+            Input: '{"job":"month_end_close"}'
+            RetryPolicy:
+              MaximumRetryAttempts: 2
+
+  SnapshotEventsDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "familyledger-snapshot-events-dlq-${Environment}"
+      AlarmDescription: "Snapshot worker messages reached the DLQ; the nightly sweep will repair, but investigate"
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt SnapshotEventsDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
 Outputs:
   ApiGatewayUrl:
     Value: !Sub "https://${FamilyLedgerApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}"
@@ -294,3 +431,11 @@ Outputs:
     Value: !Ref FamilyLedgerLedgerServiceFunction
   LedgerServiceFunctionArn:
     Value: !GetAtt FamilyLedgerLedgerServiceFunction.Arn
+  SnapshotWorkerFunctionName:
+    Value: !Ref FamilyLedgerSnapshotWorkerFunction
+  SnapshotWorkerFunctionArn:
+    Value: !GetAtt FamilyLedgerSnapshotWorkerFunction.Arn
+  SnapshotEventsQueueUrl:
+    Value: !Ref SnapshotEventsQueue
+  SnapshotEventsDeadLetterQueueUrl:
+    Value: !Ref SnapshotEventsDeadLetterQueue

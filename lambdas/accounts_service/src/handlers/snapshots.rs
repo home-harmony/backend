@@ -33,8 +33,8 @@ struct ParsedSnapshotsQuery {
 }
 
 /// `GET /accounts/{id}/snapshots` — returns keyset-paginated monthly closing balance snapshots.
-pub async fn get_account_snapshots<R, S, L, M, P>(
-    State(state): State<AppState<R, S, L, M, P>>,
+pub async fn get_account_snapshots<R, S, M, P>(
+    State(state): State<AppState<R, S, M, P>>,
     claims: AuthClaims,
     Path(raw_id): Path<String>,
     query: Result<Query<ListSnapshotsQuery>, QueryRejection>,
@@ -42,7 +42,6 @@ pub async fn get_account_snapshots<R, S, L, M, P>(
 where
     R: PaymentAccountRepository + Send + Sync + 'static,
     S: AccountSnapshotRepository + Send + Sync + 'static,
-    L: Send + Sync + 'static,
     M: Send + Sync + 'static,
     P: Send + Sync + 'static,
 {
@@ -60,8 +59,8 @@ where
     }
 }
 
-async fn list_snapshots_workflow<R, S, L, M, P>(
-    state: &AppState<R, S, L, M, P>,
+async fn list_snapshots_workflow<R, S, M, P>(
+    state: &AppState<R, S, M, P>,
     claims: &AuthClaims,
     account_id: AccountId,
     parsed: ParsedSnapshotsQuery,
@@ -82,7 +81,12 @@ where
     let fetch_limit = u32::try_from(parsed.limit.query_limit_plus_one()).unwrap_or(51);
     let rows = state
         .snapshot_repo
-        .list_for_account(claims.family_id, account_id, parsed.before_month, fetch_limit)
+        .list_for_account(
+            claims.family_id,
+            account_id,
+            parsed.before_month,
+            fetch_limit,
+        )
         .await?;
     Ok(build_snapshot_page(rows, parsed.limit))
 }
@@ -110,7 +114,11 @@ fn parse_snapshots_query(
     query: Result<Query<ListSnapshotsQuery>, QueryRejection>,
 ) -> Result<ParsedSnapshotsQuery, ApiError> {
     let Query(raw) = query.map_err(|err| {
-        ApiError::problem(StatusCode::BAD_REQUEST, "INVALID_QUERY_PARAM", err.body_text())
+        ApiError::problem(
+            StatusCode::BAD_REQUEST,
+            "INVALID_QUERY_PARAM",
+            err.body_text(),
+        )
     })?;
     let before_month = raw
         .cursor

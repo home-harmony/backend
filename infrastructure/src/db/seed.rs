@@ -148,11 +148,10 @@ pub async fn normalize_legacy_other_roles(pool: &PgPool) -> Result<u64> {
     let occ = OCCRetryConfig::default();
     retry_on_occ(&occ, || async {
         let mut tx = pool.begin().await?;
-        let members =
-            sqlx::query("UPDATE family_members SET role = 'guest' WHERE role = 'other'")
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
+        let members = sqlx::query("UPDATE family_members SET role = 'guest' WHERE role = 'other'")
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
         let invites =
             sqlx::query("UPDATE family_invite_tokens SET role = 'guest' WHERE role = 'other'")
                 .execute(&mut *tx)

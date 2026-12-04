@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::value_objects::{
     AccountId, AccountKind, CategoryId, CurrencyCode, FamilyId, FamilyName, InviteId,
-    InviteTokenHash, MemberId, Permission, PositiveMoney, Role, SignedMoney, TransactionId,
-    TransactionKind, UserId, YearMonth,
+    InviteTokenHash, MemberId, Permission, PositiveMoney, Role, SignedMoney, SnapshotId,
+    TransactionId, TransactionKind, UserId, YearMonth,
 };
 
 /// All domain events emitted across all bounded contexts.
@@ -70,8 +70,12 @@ pub enum DomainEvent {
     AccountBalanceSnapshotted {
         family_id: FamilyId,
         account_id: AccountId,
+        /// Persisted snapshot row id (`R6`).
+        snapshot_id: SnapshotId,
         year_month: YearMonth,
         closing_balance: SignedMoney,
+        /// Watermark: the snapshot reflects ledger rows visible at this instant (ADR-0006).
+        as_of: DateTime<Utc>,
         occurred_at: DateTime<Utc>,
     },
 
@@ -89,27 +93,37 @@ pub enum DomainEvent {
         amendment_of_id: Option<TransactionId>,
         occurred_at: DateTime<Utc>,
     },
+    /// `occurred_at` is the Reversal's business date, equal to `original_occurred_at` (`LD-19`).
     TransactionReversed {
         family_id: FamilyId,
         reversal_transaction_id: TransactionId,
         corrected_transaction_id: TransactionId,
         amendment_of_id: TransactionId,
+        original_kind: TransactionKind,
+        category_id: Option<CategoryId>,
         source_account_id: Option<AccountId>,
         destination_account_id: Option<AccountId>,
         amount: PositiveMoney,
         destination_amount: Option<PositiveMoney>,
+        original_occurred_at: DateTime<Utc>,
+        corrected_occurred_at: DateTime<Utc>,
         reversed_by: MemberId,
         occurred_at: DateTime<Utc>,
     },
+    /// `occurred_at` is the deletion time; `original_occurred_at` is the row's business date.
     TransactionDeleted {
         family_id: FamilyId,
         transaction_id: TransactionId,
+        kind: TransactionKind,
+        amount: PositiveMoney,
+        destination_amount: Option<PositiveMoney>,
+        category_id: Option<CategoryId>,
         source_account_id: Option<AccountId>,
         destination_account_id: Option<AccountId>,
+        original_occurred_at: DateTime<Utc>,
         deleted_by: MemberId,
         occurred_at: DateTime<Utc>,
     },
-
     // ── TODO: Sprint 4 — Debt Planner Context ────────────────────────────────────
     // - LoanRegistered { family_id, loan_id, name, loan_kind_id, principal, occurred_at }
     // - LoanKindCreated { family_id, loan_kind_id, code, name, occurred_at }
@@ -339,8 +353,10 @@ mod tests {
                 DomainEvent::AccountBalanceSnapshotted {
                     family_id,
                     account_id,
+                    snapshot_id: SnapshotId::now_v7(),
                     year_month: YearMonth::from_ym(2026, 11).unwrap(),
                     closing_balance: SignedMoney::zero(usd),
+                    as_of: occurred_at,
                     occurred_at,
                 },
                 "AccountBalanceSnapshotted",
@@ -379,10 +395,14 @@ mod tests {
                     reversal_transaction_id: TransactionId::now_v7(),
                     corrected_transaction_id: TransactionId::now_v7(),
                     amendment_of_id: tx_id,
+                    original_kind: TransactionKind::Expense,
+                    category_id: None,
                     source_account_id: None,
                     destination_account_id: Some(AccountId::new_v4()),
-                    amount,
+                    amount: amount.clone(),
                     destination_amount: None,
+                    original_occurred_at: occurred_at,
+                    corrected_occurred_at: occurred_at,
                     reversed_by: member_id,
                     occurred_at,
                 },
@@ -392,8 +412,13 @@ mod tests {
                 DomainEvent::TransactionDeleted {
                     family_id,
                     transaction_id: tx_id,
+                    kind: TransactionKind::Expense,
+                    amount,
+                    destination_amount: None,
+                    category_id: None,
                     source_account_id: Some(AccountId::new_v4()),
                     destination_account_id: None,
+                    original_occurred_at: occurred_at,
                     deleted_by: member_id,
                     occurred_at,
                 },

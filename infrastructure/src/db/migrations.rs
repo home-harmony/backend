@@ -340,7 +340,7 @@ mod tests {
     fn dsql_migrator_disables_advisory_locking_and_validates_invariants() {
         let migrator = dsql_migrator();
         assert!(!migrator.locking);
-        assert_eq!(migrator.iter().len(), 43);
+        assert_eq!(migrator.iter().len(), 47);
         assert!(validate_dsql_invariants(&migrator).is_ok());
     }
 
@@ -374,7 +374,8 @@ mod tests {
             "CREATE UNIQUE INDEX idx_b ON tbl (col);"
         );
 
-        let alter = "ALTER TABLE ASYNC family_members VALIDATE CONSTRAINT family_members_role_check;";
+        let alter =
+            "ALTER TABLE ASYNC family_members VALIDATE CONSTRAINT family_members_role_check;";
         assert_eq!(
             rewrite_sql_for_postgres(alter),
             "ALTER TABLE family_members VALIDATE CONSTRAINT family_members_role_check;"

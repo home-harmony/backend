@@ -97,7 +97,7 @@ const INSERT_TX_SQL: &str = "\
 const SOFT_DELETE_TX_SQL: &str = "\
     UPDATE ledger_transactions \
     SET deleted_at = $3 \
-    WHERE family_id = $1 AND id = $2";
+    WHERE family_id = $1 AND id = $2 AND deleted_at IS NULL";
 
 /// Aurora DSQL read-only implementation of [`AccountAccessReader`].
 #[derive(Debug, Clone)]
@@ -303,7 +303,9 @@ impl TransactionRepository for DsqlTransactionRepository {
             .await
             .map_err(|err| internal_err("Failed to commit read-only transaction list tx", err))?;
 
-        rows.into_iter().map(reconstitute_listed_transaction).collect()
+        rows.into_iter()
+            .map(reconstitute_listed_transaction)
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -443,10 +445,7 @@ fn push_list_filters(qb: &mut QueryBuilder<Postgres>, filter: &TransactionListFi
     }
 }
 
-fn push_audit_and_member_scope(
-    qb: &mut QueryBuilder<Postgres>,
-    filter: &TransactionListFilter,
-) {
+fn push_audit_and_member_scope(qb: &mut QueryBuilder<Postgres>, filter: &TransactionListFilter) {
     if !filter.include_audit {
         qb.push(
             " AND t.kind <> 'reversal' \
@@ -816,18 +815,25 @@ async fn has_active_amendment(
         .await
 }
 
+/// Single-shot soft delete (`A4`, W2): only an active row is updated, so a racing second
+/// delete can never overwrite `deleted_at`.
 async fn update_transaction_deleted_at(
     conn: &mut PgConnection,
     family_id: FamilyId,
     target_id: TransactionId,
     deleted_at: Option<DateTime<Utc>>,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(SOFT_DELETE_TX_SQL)
+) -> Result<(), TxFailure> {
+    let result = sqlx::query(SOFT_DELETE_TX_SQL)
         .bind(family_id.into_inner())
         .bind(target_id.into_inner())
         .bind(deleted_at)
         .execute(conn)
         .await?;
+    if result.rows_affected() != 1 {
+        return Err(TxFailure::Domain(DomainError::TransactionDeleted {
+            transaction_id: target_id,
+        }));
+    }
     Ok(())
 }
 

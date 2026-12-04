@@ -97,6 +97,8 @@ pub struct AccountSnapshotResponse {
     pub year_month: YearMonth,
     pub closing_balance: SignedMoney,
     pub computed_at: DateTime<Utc>,
+    /// Watermark: ledger rows visible at `as_of` are folded into `closing_balance` (ADR-0006).
+    pub as_of: DateTime<Utc>,
 }
 
 impl AccountResponse {
@@ -137,6 +139,7 @@ impl From<&AccountBalanceSnapshot> for AccountSnapshotResponse {
             year_month: snapshot.year_month(),
             closing_balance: snapshot.closing_balance().clone(),
             computed_at: snapshot.computed_at(),
+            as_of: snapshot.as_of(),
         }
     }
 }

@@ -25,13 +25,13 @@ use chrono::{DateTime, Utc};
 use domain::{
     entities::{
         AccountBalanceSnapshot, AccountBalanceSnapshotParams, PaymentAccount,
-        RegisterAccountParams,
+        RegisterAccountParams, WATERMARK_LAG,
     },
     errors::DomainError,
     events::DomainEvent,
     ports::{
-        AccountLedgerDeltaReader, AccountSnapshotRepository, LedgerMovement, MemberAccess,
-        MembershipReader, PaymentAccountRepository, Updated,
+        AccountSnapshotRepository, BalanceInputs, LedgerMovement, MemberAccess, MembershipReader,
+        PaymentAccountRepository, RebuildInputs, RebuildScope, StaleSnapshotAccount, Updated,
     },
     value_objects::{
         AccountId, AccountKind, AccountName, BankName, CurrencyCode, FamilyId, HexColor, LastFour,
@@ -88,16 +88,11 @@ pub struct InMemoryMembershipReader {
     fail_all: Option<String>,
 }
 
-/// In-memory [`AccountSnapshotRepository`] fake for Layer 2b Axum and snapshot service tests.
+/// In-memory watermarked [`AccountSnapshotRepository`] fake (snapshots + ledger movements) for
+/// Layer 2b Axum and snapshot service tests.
 #[derive(Default)]
 pub struct InMemorySnapshotRepo {
     snapshots: Mutex<Vec<AccountBalanceSnapshot>>,
-    fail_all: Option<String>,
-}
-
-/// In-memory [`AccountLedgerDeltaReader`] fake for Layer 2b Axum and snapshot service tests.
-#[derive(Default)]
-pub struct InMemoryLedgerDeltaReader {
     movements: Mutex<Vec<(FamilyId, LedgerMovement)>>,
     fail_all: Option<String>,
 }
@@ -314,8 +309,20 @@ impl RoleMatrixFixture {
 
 impl InMemorySnapshotRepo {
     pub fn with_snapshots(snapshots: Vec<AccountBalanceSnapshot>) -> Self {
+        Self::with_snapshots_and_movements(snapshots, Vec::new())
+    }
+
+    pub fn with_movements(movements: Vec<(FamilyId, LedgerMovement)>) -> Self {
+        Self::with_snapshots_and_movements(Vec::new(), movements)
+    }
+
+    pub fn with_snapshots_and_movements(
+        snapshots: Vec<AccountBalanceSnapshot>,
+        movements: Vec<(FamilyId, LedgerMovement)>,
+    ) -> Self {
         Self {
             snapshots: Mutex::new(snapshots),
+            movements: Mutex::new(movements),
             fail_all: None,
         }
     }
@@ -323,12 +330,79 @@ impl InMemorySnapshotRepo {
     pub fn failing(message: impl Into<String>) -> Self {
         Self {
             snapshots: Mutex::new(Vec::new()),
+            movements: Mutex::new(Vec::new()),
             fail_all: Some(message.into()),
         }
     }
 
     pub async fn all_snapshots(&self) -> Vec<AccountBalanceSnapshot> {
         self.snapshots.lock().await.clone()
+    }
+
+    /// Appends a ledger movement (e.g. a backdated write recorded after a snapshot).
+    pub async fn push_movement(&self, family_id: FamilyId, movement: LedgerMovement) {
+        self.movements.lock().await.push((family_id, movement));
+    }
+
+    async fn account_movements(
+        &self,
+        family_id: FamilyId,
+        account_id: AccountId,
+    ) -> Vec<LedgerMovement> {
+        self.movements
+            .lock()
+            .await
+            .iter()
+            .filter(|(fam, m)| {
+                *fam == family_id
+                    && (m.source_account_id == Some(account_id)
+                        || m.destination_account_id == Some(account_id))
+            })
+            .map(|(_, m)| m.clone())
+            .collect()
+    }
+
+    async fn snapshot_months(&self, family_id: FamilyId, account_id: AccountId) -> Vec<YearMonth> {
+        let mut months: Vec<YearMonth> = self
+            .snapshots
+            .lock()
+            .await
+            .iter()
+            .filter(|s| s.family_id() == family_id && s.account_id() == account_id)
+            .map(AccountBalanceSnapshot::year_month)
+            .collect();
+        months.sort();
+        months
+    }
+
+    /// Upserts keeping the existing row id for `(account_id, year_month)` (`R6`).
+    async fn upsert_keep_id(
+        &self,
+        snapshot: &AccountBalanceSnapshot,
+    ) -> Result<AccountBalanceSnapshot, DomainError> {
+        let mut guard = self.snapshots.lock().await;
+        let existing = guard.iter_mut().find(|s| {
+            s.account_id() == snapshot.account_id() && s.year_month() == snapshot.year_month()
+        });
+        let Some(existing) = existing else {
+            guard.push(snapshot.clone());
+            return Ok(snapshot.clone());
+        };
+        if existing.family_id() != snapshot.family_id() {
+            return Err(DomainError::Internal {
+                message: "Cross-tenant snapshot upsert rejected".to_owned(),
+            });
+        }
+        *existing = AccountBalanceSnapshot::reconstitute(AccountBalanceSnapshotParams {
+            id: existing.id(),
+            account_id: snapshot.account_id(),
+            family_id: snapshot.family_id(),
+            year_month: snapshot.year_month(),
+            closing_balance: snapshot.closing_balance().clone(),
+            computed_at: snapshot.computed_at(),
+            as_of: snapshot.as_of(),
+        });
+        Ok(existing.clone())
     }
 
     fn check_fail(&self) -> Result<(), DomainError> {
@@ -342,41 +416,25 @@ impl InMemorySnapshotRepo {
 }
 
 impl AccountSnapshotRepository for InMemorySnapshotRepo {
-    async fn find_latest(
+    async fn read_balance_inputs(
         &self,
         family_id: FamilyId,
         account_id: AccountId,
-    ) -> Result<Option<AccountBalanceSnapshot>, DomainError> {
+    ) -> Result<BalanceInputs, DomainError> {
         self.check_fail()?;
-        Ok(self
+        let latest_snapshot = self
             .snapshots
             .lock()
             .await
             .iter()
             .filter(|s| s.family_id() == family_id && s.account_id() == account_id)
             .max_by_key(|s| s.year_month())
-            .cloned())
-    }
-
-    async fn find_latest_before(
-        &self,
-        family_id: FamilyId,
-        account_id: AccountId,
-        before_month: YearMonth,
-    ) -> Result<Option<AccountBalanceSnapshot>, DomainError> {
-        self.check_fail()?;
-        Ok(self
-            .snapshots
-            .lock()
-            .await
-            .iter()
-            .filter(|s| {
-                s.family_id() == family_id
-                    && s.account_id() == account_id
-                    && s.year_month() < before_month
-            })
-            .max_by_key(|s| s.year_month())
-            .cloned())
+            .cloned();
+        let movements = self.account_movements(family_id, account_id).await;
+        Ok(BalanceInputs {
+            latest_snapshot,
+            movements,
+        })
     }
 
     async fn list_for_account(
@@ -404,68 +462,112 @@ impl AccountSnapshotRepository for InMemorySnapshotRepo {
         Ok(rows)
     }
 
-    async fn upsert(&self, snapshot: &AccountBalanceSnapshot) -> Result<(), DomainError> {
-        self.check_fail()?;
-        let mut guard = self.snapshots.lock().await;
-        if let Some(existing) = guard.iter_mut().find(|s| {
-            s.account_id() == snapshot.account_id() && s.year_month() == snapshot.year_month()
-        }) {
-            if existing.family_id() != snapshot.family_id() {
-                return Err(DomainError::InvariantViolation {
-                    message: "Cross-tenant snapshot upsert rejected".to_owned(),
-                });
-            }
-            *existing = snapshot.clone();
-        } else {
-            guard.push(snapshot.clone());
-        }
-        Ok(())
-    }
-}
-
-impl InMemoryLedgerDeltaReader {
-    pub fn with_movements(movements: Vec<(FamilyId, LedgerMovement)>) -> Self {
-        Self {
-            movements: Mutex::new(movements),
-            fail_all: None,
-        }
-    }
-
-    pub fn failing(message: impl Into<String>) -> Self {
-        Self {
-            movements: Mutex::new(Vec::new()),
-            fail_all: Some(message.into()),
-        }
-    }
-}
-
-impl AccountLedgerDeltaReader for InMemoryLedgerDeltaReader {
-    async fn list_active_movements_after(
+    async fn rebuild_forward<F>(
         &self,
         family_id: FamilyId,
         account_id: AccountId,
-        after_exclusive: Option<DateTime<Utc>>,
-        through_inclusive: Option<DateTime<Utc>>,
-    ) -> Result<Vec<LedgerMovement>, DomainError> {
-        if let Some(message) = &self.fail_all {
-            return Err(DomainError::Internal {
-                message: message.clone(),
-            });
+        scope: RebuildScope,
+        now: DateTime<Utc>,
+        build: F,
+    ) -> Result<Vec<AccountBalanceSnapshot>, DomainError>
+    where
+        F: Fn(&RebuildInputs) -> Result<Vec<AccountBalanceSnapshot>, DomainError> + Send + Sync,
+    {
+        self.check_fail()?;
+        let months = self.snapshot_months(family_id, account_id).await;
+        let Some((from_month, through_month)) = fake_target_range(scope, &months) else {
+            return Ok(Vec::new());
+        };
+        let as_of = now - WATERMARK_LAG;
+        let through = through_month.end_of_month_utc();
+        let movements = self
+            .account_movements(family_id, account_id)
+            .await
+            .into_iter()
+            .filter(|m| {
+                m.occurred_at <= through
+                    && m.created_at <= as_of
+                    && m.deleted_at.is_none_or(|d| d > as_of)
+            })
+            .collect();
+        let built = build(&RebuildInputs {
+            from_month,
+            through_month,
+            movements,
+            as_of,
+        })?;
+        let mut persisted = Vec::with_capacity(built.len());
+        for snapshot in &built {
+            persisted.push(self.upsert_keep_id(snapshot).await?);
         }
-        Ok(self
-            .movements
+        Ok(persisted)
+    }
+
+    async fn find_stale_accounts(
+        &self,
+        _now: DateTime<Utc>,
+    ) -> Result<Vec<StaleSnapshotAccount>, DomainError> {
+        self.check_fail()?;
+        let snapshots = self.snapshots.lock().await.clone();
+        let mut stale = Vec::new();
+        for snap in snapshots.iter().filter(|s| is_latest(s, &snapshots)) {
+            let cutoff = snap.year_month().end_of_month_utc();
+            let as_of = snap.as_of();
+            let earliest = self
+                .account_movements(snap.family_id(), snap.account_id())
+                .await
+                .into_iter()
+                .filter(|m| m.occurred_at <= cutoff)
+                .filter(|m| m.created_at > as_of || m.deleted_at.is_some_and(|d| d > as_of))
+                .map(|m| m.occurred_at)
+                .min();
+            if let Some(occurred_at) = earliest {
+                stale.push(StaleSnapshotAccount {
+                    family_id: snap.family_id(),
+                    account_id: snap.account_id(),
+                    from_month: YearMonth::from_utc(occurred_at)?,
+                });
+            }
+        }
+        Ok(stale)
+    }
+
+    async fn list_active_account_keys(&self) -> Result<Vec<(FamilyId, AccountId)>, DomainError> {
+        self.check_fail()?;
+        let mut keys: Vec<(FamilyId, AccountId)> = self
+            .snapshots
             .lock()
             .await
             .iter()
-            .filter(|(fam, m)| {
-                *fam == family_id
-                    && (m.source_account_id == Some(account_id)
-                        || m.destination_account_id == Some(account_id))
-                    && after_exclusive.is_none_or(|c| m.occurred_at > c)
-                    && through_inclusive.is_none_or(|c| m.occurred_at <= c)
-            })
-            .map(|(_, m)| m.clone())
-            .collect())
+            .map(|s| (s.family_id(), s.account_id()))
+            .collect();
+        keys.sort_by_key(|(f, a)| (f.into_inner(), a.into_inner()));
+        keys.dedup();
+        Ok(keys)
+    }
+}
+
+fn is_latest(snap: &AccountBalanceSnapshot, all: &[AccountBalanceSnapshot]) -> bool {
+    !all.iter().any(|other| {
+        other.family_id() == snap.family_id()
+            && other.account_id() == snap.account_id()
+            && other.year_month() > snap.year_month()
+    })
+}
+
+/// Mirrors the repository's `D6` month selection.
+fn fake_target_range(
+    scope: RebuildScope,
+    existing: &[YearMonth],
+) -> Option<(YearMonth, YearMonth)> {
+    let latest = existing.last().copied();
+    match scope {
+        RebuildScope::CloseMonth(month) => Some((month, latest.map_or(month, |l| l.max(month)))),
+        RebuildScope::FromMonth(month) => {
+            let from = month.max(*existing.first()?);
+            let latest = latest?;
+            (from <= latest).then_some((from, latest))
+        }
     }
 }
 
@@ -477,7 +579,6 @@ pub fn test_app(
     test_app_with_ledger(
         repo,
         Arc::new(InMemorySnapshotRepo::default()),
-        Arc::new(InMemoryLedgerDeltaReader::default()),
         membership,
         spy,
     )
@@ -486,19 +587,13 @@ pub fn test_app(
 pub fn test_app_with_ledger(
     repo: Arc<InMemoryAccountRepo>,
     snapshot_repo: Arc<InMemorySnapshotRepo>,
-    delta_reader: Arc<InMemoryLedgerDeltaReader>,
     membership: Arc<InMemoryMembershipReader>,
     spy: Arc<SpyPublisher>,
 ) -> Router {
-    build_router(AppState::new(
-        repo,
-        snapshot_repo,
-        delta_reader,
-        membership,
-        spy,
-    ))
+    build_router(AppState::new(repo, snapshot_repo, membership, spy))
 }
 
+/// Seeds a snapshot whose watermark `as_of` equals `computed_at`.
 pub fn seed_snapshot(
     family_id: FamilyId,
     account_id: AccountId,
@@ -516,6 +611,7 @@ pub fn seed_snapshot(
             year_month: YearMonth::try_new(ym)?,
             closing_balance: SignedMoney::new(closing, curr),
             computed_at,
+            as_of: computed_at,
         },
     ))
 }
@@ -533,6 +629,8 @@ pub fn seed_movement(
         .transpose()?;
     Ok(LedgerMovement {
         occurred_at,
+        created_at: occurred_at,
+        deleted_at: None,
         source_account_id,
         destination_account_id,
         amount: PositiveMoney::new(amount, CurrencyCode::try_new(currency)?)?,
@@ -577,20 +675,52 @@ pub fn soft_delete_seed(account: &mut PaymentAccount, owner: &TestActor) -> Resu
     Ok(())
 }
 
-pub fn get_req(uri: &str, user_id: Option<UserId>, family_header: Option<&str>) -> Result<Request<Body>> {
+pub fn get_req(
+    uri: &str,
+    user_id: Option<UserId>,
+    family_header: Option<&str>,
+) -> Result<Request<Body>> {
     request_with_auth(Method::GET, uri, user_id, family_header, None)
 }
 
-pub fn post_req(uri: &str, user_id: UserId, family_header: &str, body: &str) -> Result<Request<Body>> {
-    request_with_auth(Method::POST, uri, Some(user_id), Some(family_header), Some(body))
+pub fn post_req(
+    uri: &str,
+    user_id: UserId,
+    family_header: &str,
+    body: &str,
+) -> Result<Request<Body>> {
+    request_with_auth(
+        Method::POST,
+        uri,
+        Some(user_id),
+        Some(family_header),
+        Some(body),
+    )
 }
 
-pub fn put_req(uri: &str, user_id: UserId, family_header: &str, body: &str) -> Result<Request<Body>> {
-    request_with_auth(Method::PUT, uri, Some(user_id), Some(family_header), Some(body))
+pub fn put_req(
+    uri: &str,
+    user_id: UserId,
+    family_header: &str,
+    body: &str,
+) -> Result<Request<Body>> {
+    request_with_auth(
+        Method::PUT,
+        uri,
+        Some(user_id),
+        Some(family_header),
+        Some(body),
+    )
 }
 
 pub fn delete_req(uri: &str, user_id: UserId, family_header: &str) -> Result<Request<Body>> {
-    request_with_auth(Method::DELETE, uri, Some(user_id), Some(family_header), None)
+    request_with_auth(
+        Method::DELETE,
+        uri,
+        Some(user_id),
+        Some(family_header),
+        None,
+    )
 }
 
 pub fn request_with_auth(
@@ -672,8 +802,14 @@ pub fn assert_security_headers(headers: &HeaderMap) -> Result<()> {
     let cache = headers
         .get(header::CACHE_CONTROL)
         .and_then(|v| v.to_str().ok());
-    anyhow::ensure!(nosniff == Some("nosniff"), "missing nosniff header: {nosniff:?}");
-    anyhow::ensure!(cache == Some("no-store"), "missing no-store header: {cache:?}");
+    anyhow::ensure!(
+        nosniff == Some("nosniff"),
+        "missing nosniff header: {nosniff:?}"
+    );
+    anyhow::ensure!(
+        cache == Some("no-store"),
+        "missing no-store header: {cache:?}"
+    );
     Ok(())
 }
 

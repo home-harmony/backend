@@ -1,5 +1,5 @@
 //! Blind spec-backed conformance tests for `backend/specs/domain/ledger-immutability.md`
-//! (`LD-01`..`LD-18`, `LD-21`, `LD-25`, `LD-26`, `LD-27`).
+//! (`LD-01`..`LD-27`).
 
 use std::collections::BTreeMap;
 
@@ -435,6 +435,35 @@ fn ld_18_idempotent_replay_detection_conflicts_and_reversal_key_derivation() {
     assert_ld_18_expense_field_conflicts().unwrap();
     assert_ld_18_transfer_replay_and_conflicts().unwrap();
     assert_ld_18_derive_reversal_key_properties();
+}
+
+#[test]
+fn ld_19_amend_reversal_keeps_original_business_date_and_category() {
+    assert_ld_19_reversal_dates_and_category().unwrap();
+}
+
+#[test]
+fn ld_20_backdated_records_succeed_without_closed_period_check() {
+    assert_ld_20_backdated_records().unwrap();
+}
+
+#[test]
+fn ld_22_replay_by_different_member_conflicts() {
+    assert_ld_22_record_replay_by_other_member().unwrap();
+    assert_ld_22_amendment_replay_by_other_member().unwrap();
+}
+
+#[test]
+fn ld_23_deleted_and_reversed_events_carry_watermark_payload() {
+    assert_ld_23_deleted_event_payload().unwrap();
+    assert_ld_23_reversed_event_payload().unwrap();
+}
+
+#[test]
+fn ld_24_created_and_deleted_at_equal_now_truncated_to_microseconds() {
+    assert_ld_24_record_created_at().unwrap();
+    assert_ld_24_amend_created_at().unwrap();
+    assert_ld_24_soft_delete_deleted_at().unwrap();
 }
 
 #[test]
@@ -1768,6 +1797,7 @@ fn expense_category(family_id: FamilyId, use_system: bool) -> Result<Category, D
 
 fn payload_from_transaction(tx: &Transaction) -> TransactionIdempotencyPayload {
     TransactionIdempotencyPayload {
+        recorded_by: tx.recorded_by(),
         kind: tx.kind(),
         amount: tx.amount().clone(),
         destination_amount: tx.destination_amount().cloned(),
@@ -2005,7 +2035,7 @@ fn assert_ld_13_expense_reversal(
     assert_eq!(rev.destination_account_id(), Some(account_id), "LD-13");
     assert_eq!(rev.amount(), &positive_usd(5_000)?, "LD-13");
     assert_eq!(rev.destination_amount(), None, "LD-13");
-    assert_eq!(rev.category_id(), None, "LD-13");
+    assert_eq!(rev.category_id(), original.category_id(), "LD-13/LD-19");
     assert_eq!(rev.amendment_of_id(), Some(original.id()), "LD-13");
     assert_eq!(rev.idempotency_key(), expected_rev_key, "LD-13");
     assert_ne!(rev.idempotency_key(), key, "LD-13");
@@ -2114,7 +2144,7 @@ fn assert_ld_13_income_reversal(
     assert_eq!(rev.source_account_id(), Some(dest_id), "LD-13");
     assert_eq!(rev.destination_account_id(), None, "LD-13");
     assert_eq!(rev.amount(), original.amount(), "LD-13");
-    assert_eq!(rev.category_id(), None, "LD-13");
+    assert_eq!(rev.category_id(), original.category_id(), "LD-13/LD-19");
     assert_eq!(rev.amendment_of_id(), Some(original.id()), "LD-13");
     assert!(rev.id() < pair.corrected.id(), "LD-13");
     assert_amend_events(original, pair, member_id, events, "LD-13");
@@ -2251,7 +2281,7 @@ fn assert_ld_14_reversal(
         Some(&positive_money(195_000, "MDL")?),
         "LD-14"
     );
-    assert_eq!(rev.category_id(), None, "LD-14");
+    assert_eq!(rev.category_id(), original.category_id(), "LD-14/LD-19");
     assert_eq!(rev.amendment_of_id(), Some(original.id()), "LD-14");
     assert_eq!(
         rev.idempotency_key(),
@@ -2641,6 +2671,14 @@ fn assert_ld_17_record_any_succeeds_for_other_member(
 fn fixture_expense(
     cents: i64,
 ) -> Result<(MemberId, AccountAccess, Category, Transaction), DomainError> {
+    fixture_expense_at(cents, base_time(), base_time())
+}
+
+fn fixture_expense_at(
+    cents: i64,
+    occurred_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<(MemberId, AccountAccess, Category, Transaction), DomainError> {
     let family_id = FamilyId::new_v4();
     let member_id = MemberId::new_v4();
     let src = account_access(member_id, AccountKind::DebitCard, false)?;
@@ -2656,10 +2694,10 @@ fn fixture_expense(
             amount: positive_usd(cents)?,
             tags: sample_tags()?,
             description: sample_description()?,
-            occurred_at: base_time(),
+            occurred_at,
             idempotency_key: Uuid::new_v4(),
         },
-        base_time(),
+        now,
     )?;
     Ok((member_id, src, cat, tx))
 }
@@ -2767,13 +2805,278 @@ fn assert_deleted_event(
         &[DomainEvent::TransactionDeleted {
             family_id: tx.family_id(),
             transaction_id: tx.id(),
+            kind: tx.kind(),
+            amount: tx.amount().clone(),
+            destination_amount: tx.destination_amount().cloned(),
+            category_id: tx.category_id(),
             source_account_id: tx.source_account_id(),
             destination_account_id: tx.destination_account_id(),
+            original_occurred_at: tx.occurred_at(),
             deleted_by: caller_id,
             occurred_at: now,
         }],
         "{rule}: expected exact [DomainEvent::TransactionDeleted]"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// LD-19 / LD-20 / LD-22 / LD-23 / LD-24: backdating, watermark stamps and replay identity.
+// ---------------------------------------------------------------------------------------------
+
+fn utc(ts: &str) -> Result<DateTime<Utc>, DomainError> {
+    DateTime::parse_from_rfc3339(ts)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| DomainError::InvariantViolation {
+            message: e.to_string(),
+        })
+}
+
+/// Amends `original` (an Expense) with a corrected Expense of `65.00 USD` at `corrected_occurred_at`.
+fn amend_backdated(
+    original: &Transaction,
+    member_id: MemberId,
+    src: &AccountAccess,
+    cat: &Category,
+    corrected_occurred_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError> {
+    let mut params = amend_expense_params(
+        original,
+        false,
+        std::slice::from_ref(src),
+        member_id,
+        &MEMBER_CALLER,
+        src,
+        Some(cat),
+        positive_usd(6_500)?,
+        Uuid::new_v4(),
+    )?;
+    params.occurred_at = corrected_occurred_at;
+    Transaction::amend_at(params, now)
+}
+
+fn assert_ld_19_reversal_dates_and_category() -> Result<(), DomainError> {
+    let original_at = utc("2026-10-15T12:00:00Z")?;
+    let corrected_at = utc("2026-11-03T08:00:00Z")?;
+    let now = utc("2026-11-05T10:00:00Z")?;
+    let (member_id, src, cat, original) = fixture_expense_at(10_000, original_at, original_at)?;
+
+    let (pair, _) = amend_backdated(&original, member_id, &src, &cat, corrected_at, now)?;
+    assert_eq!(
+        pair.reversal.occurred_at(),
+        original_at,
+        "LD-19: Reversal business date"
+    );
+    assert_eq!(
+        pair.reversal.category_id(),
+        Some(cat.id()),
+        "LD-19: Reversal category"
+    );
+    assert_eq!(
+        pair.corrected.occurred_at(),
+        corrected_at,
+        "LD-19: Corrected business date"
+    );
+    assert_eq!(
+        pair.reversal.created_at(),
+        now,
+        "LD-19: Reversal created_at"
+    );
+    assert_eq!(
+        pair.corrected.created_at(),
+        now,
+        "LD-19: Corrected created_at"
+    );
+    Ok(())
+}
+
+fn assert_ld_20_backdated_records() -> Result<(), DomainError> {
+    let occurred_at = utc("2026-08-20T10:00:00Z")?;
+    let now = utc("2026-12-02T09:00:00Z")?;
+    let (_, _, _, expense) = fixture_expense_at(5_000, occurred_at, now)?;
+    assert_eq!(
+        expense.occurred_at(),
+        occurred_at,
+        "LD-20: expense occurred_at"
+    );
+    assert_eq!(expense.created_at(), now, "LD-20: expense created_at");
+
+    let member_id = MemberId::new_v4();
+    let bank = account_access(member_id, AccountKind::BankAccount, false)?;
+    let cash = account_access(member_id, AccountKind::Cash, false)?;
+    let mut params = transfer_params(
+        FamilyId::new_v4(),
+        member_id,
+        Role::Member,
+        &[],
+        &bank,
+        &cash,
+        None,
+    )?;
+    params.occurred_at = occurred_at;
+    let (transfer, _) = Transaction::record_transfer_at(params, now)?;
+    assert_eq!(
+        transfer.occurred_at(),
+        occurred_at,
+        "LD-20: transfer occurred_at"
+    );
+    assert_eq!(transfer.created_at(), now, "LD-20: transfer created_at");
+    Ok(())
+}
+
+fn assert_ld_22_record_replay_by_other_member() -> Result<(), DomainError> {
+    let (member_id, _, _, tx) = fixture_expense(5_000)?;
+    let own_replay = payload_from_transaction(&tx);
+    assert_eq!(own_replay.recorded_by, member_id, "LD-22: fixture recorder");
+    assert_eq!(
+        tx.verify_idempotent_replay(&own_replay),
+        Ok(()),
+        "LD-22: same member"
+    );
+
+    let mut other_replay = own_replay;
+    other_replay.recorded_by = MemberId::new_v4();
+    assert_eq!(
+        tx.verify_idempotent_replay(&other_replay),
+        Err(DomainError::IdempotencyConflict {
+            idempotency_key: tx.idempotency_key()
+        }),
+        "LD-22: different member"
+    );
+    Ok(())
+}
+
+fn assert_ld_22_amendment_replay_by_other_member() -> Result<(), DomainError> {
+    let (member_id, src, cat, original) = fixture_expense(5_000)?;
+    let now = base_time() + Duration::hours(1);
+    let (pair, _) = amend_backdated(&original, member_id, &src, &cat, base_time(), now)?;
+    let own_replay = payload_from_transaction(&pair.corrected);
+    assert_eq!(
+        pair.corrected
+            .verify_amendment_replay(original.id(), &own_replay),
+        Ok(()),
+        "LD-22: same member amendment replay"
+    );
+
+    let mut other_replay = own_replay;
+    other_replay.recorded_by = MemberId::new_v4();
+    assert_eq!(
+        pair.corrected
+            .verify_amendment_replay(original.id(), &other_replay),
+        Err(DomainError::IdempotencyConflict {
+            idempotency_key: pair.corrected.idempotency_key()
+        }),
+        "LD-22: different member amendment replay"
+    );
+    Ok(())
+}
+
+fn assert_ld_23_deleted_event_payload() -> Result<(), DomainError> {
+    let original_at = utc("2026-10-15T12:00:00Z")?;
+    let now = utc("2026-11-07T09:00:00Z")?;
+    let (member_id, src, cat, mut tx) = fixture_expense_at(10_000, original_at, original_at)?;
+
+    let events = tx.soft_delete_at(
+        member_id,
+        Role::Member,
+        &[],
+        false,
+        std::slice::from_ref(&src),
+        now,
+    )?;
+    assert_eq!(
+        events,
+        vec![DomainEvent::TransactionDeleted {
+            family_id: tx.family_id(),
+            transaction_id: tx.id(),
+            kind: TransactionKind::Expense,
+            amount: positive_usd(10_000)?,
+            destination_amount: None,
+            category_id: Some(cat.id()),
+            source_account_id: Some(src.account_id),
+            destination_account_id: None,
+            original_occurred_at: original_at,
+            deleted_by: member_id,
+            occurred_at: now,
+        }],
+        "LD-23: TransactionDeleted payload"
+    );
+    Ok(())
+}
+
+fn assert_ld_23_reversed_event_payload() -> Result<(), DomainError> {
+    let original_at = utc("2026-10-15T12:00:00Z")?;
+    let corrected_at = utc("2026-11-03T08:00:00Z")?;
+    let now = utc("2026-11-05T10:00:00Z")?;
+    let (member_id, src, cat, original) = fixture_expense_at(10_000, original_at, original_at)?;
+
+    let (pair, events) = amend_backdated(&original, member_id, &src, &cat, corrected_at, now)?;
+    let expected = DomainEvent::TransactionReversed {
+        family_id: original.family_id(),
+        reversal_transaction_id: pair.reversal.id(),
+        corrected_transaction_id: pair.corrected.id(),
+        amendment_of_id: original.id(),
+        original_kind: TransactionKind::Expense,
+        category_id: Some(cat.id()),
+        source_account_id: pair.reversal.source_account_id(),
+        destination_account_id: pair.reversal.destination_account_id(),
+        amount: pair.reversal.amount().clone(),
+        destination_amount: pair.reversal.destination_amount().cloned(),
+        original_occurred_at: original_at,
+        corrected_occurred_at: corrected_at,
+        reversed_by: member_id,
+        occurred_at: original_at,
+    };
+    assert_eq!(
+        events.first(),
+        Some(&expected),
+        "LD-23: TransactionReversed payload"
+    );
+    Ok(())
+}
+
+fn ld_24_now() -> Result<(DateTime<Utc>, DateTime<Utc>), DomainError> {
+    let raw = utc("2026-11-05T10:00:00.123456789Z")?;
+    let truncated = utc("2026-11-05T10:00:00.123456Z")?;
+    Ok((raw, truncated))
+}
+
+fn assert_ld_24_record_created_at() -> Result<(), DomainError> {
+    let (raw, truncated) = ld_24_now()?;
+    let occurred_at = utc("2026-01-10T08:00:00Z")?;
+    let (_, _, _, tx) = fixture_expense_at(5_000, occurred_at, raw)?;
+    assert_eq!(tx.created_at(), truncated, "LD-24: record created_at");
+    assert_eq!(
+        tx.occurred_at(),
+        occurred_at,
+        "LD-24: occurred_at independent"
+    );
+    Ok(())
+}
+
+fn assert_ld_24_amend_created_at() -> Result<(), DomainError> {
+    let (raw, truncated) = ld_24_now()?;
+    let (member_id, src, cat, original) = fixture_expense(5_000)?;
+    let (pair, _) = amend_backdated(&original, member_id, &src, &cat, base_time(), raw)?;
+    assert_eq!(
+        pair.reversal.created_at(),
+        truncated,
+        "LD-24: Reversal created_at"
+    );
+    assert_eq!(
+        pair.corrected.created_at(),
+        truncated,
+        "LD-24: Corrected created_at"
+    );
+    Ok(())
+}
+
+fn assert_ld_24_soft_delete_deleted_at() -> Result<(), DomainError> {
+    let (raw, truncated) = ld_24_now()?;
+    let (member_id, src, _, mut tx) = fixture_expense(5_000)?;
+    tx.soft_delete_at(member_id, Role::Member, &[], false, &[src], raw)?;
+    assert_eq!(tx.deleted_at(), Some(truncated), "LD-24: deleted_at");
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -1090,7 +1090,10 @@ fn fm_31_reconstituted_hashed_invite_verifies_presented_token() {
         .unwrap();
     assert_eq!(member.role(), Role::Guest);
     assert!(fam.invite_tokens().iter().all(InviteToken::is_used));
-    assert!(matches!(events.as_slice(), [DomainEvent::MemberJoined { .. }]));
+    assert!(matches!(
+        events.as_slice(),
+        [DomainEvent::MemberJoined { .. }]
+    ));
 }
 
 #[test]
@@ -1099,7 +1102,10 @@ fn fm_32_guest_role_rename_and_guest_only_custom_permissions() {
     assert!(Role::try_from("other").is_err());
     let serialized = serde_json::to_string(&Role::Guest).unwrap();
     assert_eq!(serialized, "\"guest\"");
-    assert_eq!(serde_json::from_str::<Role>(&serialized).unwrap(), Role::Guest);
+    assert_eq!(
+        serde_json::from_str::<Role>(&serialized).unwrap(),
+        Role::Guest
+    );
     assert!(serde_json::from_str::<Role>("\"other\"").is_err());
 
     let loans_only = [Permission::ViewLoans];

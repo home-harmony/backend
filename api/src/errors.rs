@@ -101,6 +101,7 @@ pub fn domain_error_response(err: DomainError) -> Response {
     ApiError::problem(status, code, err.to_string()).into_response()
 }
 
+/// Exhaustive lookup table (R8): adding a `DomainError` variant fails compilation until mapped.
 fn domain_error_status_and_code(err: &DomainError) -> (StatusCode, &'static str) {
     use DomainError as E;
     use StatusCode as S;
@@ -126,45 +127,46 @@ fn domain_error_status_and_code(err: &DomainError) -> (StatusCode, &'static str)
         E::TransactionAlreadyAmended { .. } => (S::CONFLICT, "TRANSACTION_ALREADY_AMENDED"),
         E::IdempotencyConflict { .. } => (S::CONFLICT, "IDEMPOTENCY_CONFLICT"),
         E::Internal { .. } => (S::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"),
-        _ => validation_error_code(err),
+        E::CurrencyMismatch { .. } => (S::UNPROCESSABLE_ENTITY, "CURRENCY_MISMATCH"),
+        E::NegativeAmount { .. } => (S::UNPROCESSABLE_ENTITY, "NEGATIVE_AMOUNT"),
+        E::NonPositiveAmount { .. } => (S::UNPROCESSABLE_ENTITY, "NON_POSITIVE_AMOUNT"),
+        E::ArithmeticOverflow { .. } => (S::UNPROCESSABLE_ENTITY, "ARITHMETIC_OVERFLOW"),
+        E::InvalidCurrencyCode { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_CURRENCY_CODE"),
+        E::InvalidYearMonth { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_YEAR_MONTH"),
+        E::InvalidHexColor { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_HEX_COLOR"),
+        E::InvalidFamilyName { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_FAMILY_NAME"),
+        E::InvalidDisplayName { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_DISPLAY_NAME"),
+        E::InvalidEmail { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_EMAIL"),
+        E::InvalidRelationship { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_RELATIONSHIP"),
+        E::InvalidInviteTtl { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_INVITE_TTL"),
+        E::InvalidAccountName { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_ACCOUNT_NAME"),
+        E::InvalidBankName { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_BANK_NAME"),
+        E::InvalidLastFour { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_LAST_FOUR"),
+        E::CreditLimitNotAllowed { .. } => (S::UNPROCESSABLE_ENTITY, "CREDIT_LIMIT_NOT_ALLOWED"),
+        E::MonthNotClosed { .. } => (S::UNPROCESSABLE_ENTITY, "MONTH_NOT_CLOSED"),
+        E::InvalidCategoryName { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_CATEGORY_NAME"),
+        E::InvalidCategoryIcon { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_CATEGORY_ICON"),
+        E::InvalidTag { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_TAG"),
+        E::TooManyTags { .. } => (S::UNPROCESSABLE_ENTITY, "TOO_MANY_TAGS"),
+        E::InvalidDescription { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_DESCRIPTION"),
+        E::CategoryKindMismatch { .. } => (S::UNPROCESSABLE_ENTITY, "CATEGORY_KIND_MISMATCH"),
+        E::CannotAmendReversal => (S::UNPROCESSABLE_ENTITY, "CANNOT_AMEND_REVERSAL"),
+        E::CannotMutateLoanPayment => (S::UNPROCESSABLE_ENTITY, "CANNOT_MUTATE_LOAN_PAYMENT"),
+        E::SameAccountTransfer { .. } => (S::UNPROCESSABLE_ENTITY, "SAME_ACCOUNT_TRANSFER"),
+        E::InvalidCashWithdrawalAccounts => {
+            (S::UNPROCESSABLE_ENTITY, "INVALID_CASH_WITHDRAWAL_ACCOUNTS")
+        }
+        E::CrossCurrencyDestinationRequired => (
+            S::UNPROCESSABLE_ENTITY,
+            "CROSS_CURRENCY_DESTINATION_REQUIRED",
+        ),
+        E::SameCurrencyDestinationForbidden => (
+            S::UNPROCESSABLE_ENTITY,
+            "SAME_CURRENCY_DESTINATION_FORBIDDEN",
+        ),
+        E::InvalidPaymentSplit { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_PAYMENT_SPLIT"),
+        E::InvariantViolation { .. } => (S::UNPROCESSABLE_ENTITY, "INVARIANT_VIOLATION"),
     }
-}
-
-fn validation_error_code(err: &DomainError) -> (StatusCode, &'static str) {
-    use DomainError as E;
-    let code = match err {
-        E::CurrencyMismatch { .. } => "CURRENCY_MISMATCH",
-        E::NegativeAmount { .. } => "NEGATIVE_AMOUNT",
-        E::NonPositiveAmount { .. } => "NON_POSITIVE_AMOUNT",
-        E::ArithmeticOverflow { .. } => "ARITHMETIC_OVERFLOW",
-        E::InvalidCurrencyCode { .. } => "INVALID_CURRENCY_CODE",
-        E::InvalidYearMonth { .. } => "INVALID_YEAR_MONTH",
-        E::InvalidHexColor { .. } => "INVALID_HEX_COLOR",
-        E::InvalidFamilyName { .. } => "INVALID_FAMILY_NAME",
-        E::InvalidDisplayName { .. } => "INVALID_DISPLAY_NAME",
-        E::InvalidEmail { .. } => "INVALID_EMAIL",
-        E::InvalidRelationship { .. } => "INVALID_RELATIONSHIP",
-        E::InvalidInviteTtl { .. } => "INVALID_INVITE_TTL",
-        E::InvalidAccountName { .. } => "INVALID_ACCOUNT_NAME",
-        E::InvalidBankName { .. } => "INVALID_BANK_NAME",
-        E::InvalidLastFour { .. } => "INVALID_LAST_FOUR",
-        E::CreditLimitNotAllowed { .. } => "CREDIT_LIMIT_NOT_ALLOWED",
-        E::InvalidCategoryName { .. } => "INVALID_CATEGORY_NAME",
-        E::InvalidCategoryIcon { .. } => "INVALID_CATEGORY_ICON",
-        E::InvalidTag { .. } => "INVALID_TAG",
-        E::TooManyTags { .. } => "TOO_MANY_TAGS",
-        E::InvalidDescription { .. } => "INVALID_DESCRIPTION",
-        E::CategoryKindMismatch { .. } => "CATEGORY_KIND_MISMATCH",
-        E::CannotAmendReversal => "CANNOT_AMEND_REVERSAL",
-        E::CannotMutateLoanPayment => "CANNOT_MUTATE_LOAN_PAYMENT",
-        E::SameAccountTransfer { .. } => "SAME_ACCOUNT_TRANSFER",
-        E::InvalidCashWithdrawalAccounts => "INVALID_CASH_WITHDRAWAL_ACCOUNTS",
-        E::CrossCurrencyDestinationRequired => "CROSS_CURRENCY_DESTINATION_REQUIRED",
-        E::SameCurrencyDestinationForbidden => "SAME_CURRENCY_DESTINATION_FORBIDDEN",
-        E::InvalidPaymentSplit { .. } => "INVALID_PAYMENT_SPLIT",
-        _ => "INVARIANT_VIOLATION",
-    };
-    (StatusCode::UNPROCESSABLE_ENTITY, code)
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
@@ -177,7 +179,7 @@ mod tests {
     };
     use domain::value_objects::{
         AccountId, AccountKind, CategoryId, CurrencyCode, FamilyId, MemberId, Money, Role,
-        TransactionId, UserId,
+        TransactionId, UserId, YearMonth,
     };
     use serde::Deserialize;
     use tower::ServiceExt;
@@ -320,10 +322,26 @@ mod tests {
         use StatusCode as S;
         let (aid, cid) = (AccountId::new_v4(), CategoryId::new_v4());
         vec![
-            (E::AccountNotFound { account_id: aid }, S::NOT_FOUND, "ACCOUNT_NOT_FOUND"),
-            (E::AccountDeleted { account_id: aid }, S::GONE, "ACCOUNT_DELETED"),
-            (E::CategoryNotFound { category_id: cid }, S::NOT_FOUND, "CATEGORY_NOT_FOUND"),
-            (E::CategoryDeleted { category_id: cid }, S::GONE, "CATEGORY_DELETED"),
+            (
+                E::AccountNotFound { account_id: aid },
+                S::NOT_FOUND,
+                "ACCOUNT_NOT_FOUND",
+            ),
+            (
+                E::AccountDeleted { account_id: aid },
+                S::GONE,
+                "ACCOUNT_DELETED",
+            ),
+            (
+                E::CategoryNotFound { category_id: cid },
+                S::NOT_FOUND,
+                "CATEGORY_NOT_FOUND",
+            ),
+            (
+                E::CategoryDeleted { category_id: cid },
+                S::GONE,
+                "CATEGORY_DELETED",
+            ),
             (
                 E::CannotModifySystemCategory { category_id: cid },
                 S::CONFLICT,
@@ -338,22 +356,30 @@ mod tests {
         let tid = TransactionId::now_v7();
         vec![
             (
-                E::TransactionNotFound { transaction_id: tid },
+                E::TransactionNotFound {
+                    transaction_id: tid,
+                },
                 S::NOT_FOUND,
                 "TRANSACTION_NOT_FOUND",
             ),
             (
-                E::TransactionDeleted { transaction_id: tid },
+                E::TransactionDeleted {
+                    transaction_id: tid,
+                },
                 S::GONE,
                 "TRANSACTION_DELETED",
             ),
             (
-                E::TransactionAlreadyAmended { transaction_id: tid },
+                E::TransactionAlreadyAmended {
+                    transaction_id: tid,
+                },
                 S::CONFLICT,
                 "TRANSACTION_ALREADY_AMENDED",
             ),
             (
-                E::IdempotencyConflict { idempotency_key: Uuid::new_v4() },
+                E::IdempotencyConflict {
+                    idempotency_key: Uuid::new_v4(),
+                },
                 S::CONFLICT,
                 "IDEMPOTENCY_CONFLICT",
             ),
@@ -374,7 +400,10 @@ mod tests {
         let neg = Money::from_str_parts("-1.00", "USD").unwrap_err();
         let r = |msg: &str| msg.to_owned();
         vec![
-            (E::CurrencyMismatch { expected, actual }, "CURRENCY_MISMATCH"),
+            (
+                E::CurrencyMismatch { expected, actual },
+                "CURRENCY_MISMATCH",
+            ),
             (neg, "NEGATIVE_AMOUNT"),
             (
                 E::NonPositiveAmount {
@@ -382,11 +411,27 @@ mod tests {
                 },
                 "NON_POSITIVE_AMOUNT",
             ),
-            (E::ArithmeticOverflow { operation: "money addition" }, "ARITHMETIC_OVERFLOW"),
-            (E::InvalidCurrencyCode { reason: r("3 chars") }, "INVALID_CURRENCY_CODE"),
+            (
+                E::ArithmeticOverflow {
+                    operation: "money addition",
+                },
+                "ARITHMETIC_OVERFLOW",
+            ),
+            (
+                E::InvalidCurrencyCode {
+                    reason: r("3 chars"),
+                },
+                "INVALID_CURRENCY_CODE",
+            ),
             (E::InvalidEmail { reason: r("bad") }, "INVALID_EMAIL"),
-            (E::InvalidRelationship { reason: r("empty") }, "INVALID_RELATIONSHIP"),
-            (E::InvalidInviteTtl { reason: r("<= 0") }, "INVALID_INVITE_TTL"),
+            (
+                E::InvalidRelationship { reason: r("empty") },
+                "INVALID_RELATIONSHIP",
+            ),
+            (
+                E::InvalidInviteTtl { reason: r("<= 0") },
+                "INVALID_INVITE_TTL",
+            ),
         ]
     }
 
@@ -394,14 +439,31 @@ mod tests {
         use DomainError as E;
         let r = |msg: &str| msg.to_owned();
         vec![
-            (E::InvalidYearMonth { reason: r("bad") }, "INVALID_YEAR_MONTH"),
+            (
+                E::InvalidYearMonth { reason: r("bad") },
+                "INVALID_YEAR_MONTH",
+            ),
             (E::InvalidHexColor { reason: r("bad") }, "INVALID_HEX_COLOR"),
-            (E::InvalidAccountName { reason: r("bad") }, "INVALID_ACCOUNT_NAME"),
+            (
+                E::InvalidAccountName { reason: r("bad") },
+                "INVALID_ACCOUNT_NAME",
+            ),
             (E::InvalidBankName { reason: r("bad") }, "INVALID_BANK_NAME"),
             (E::InvalidLastFour { reason: r("bad") }, "INVALID_LAST_FOUR"),
-            (E::CreditLimitNotAllowed { kind: AccountKind::Cash }, "CREDIT_LIMIT_NOT_ALLOWED"),
-            (E::InvalidCategoryName { reason: r("bad") }, "INVALID_CATEGORY_NAME"),
-            (E::InvalidCategoryIcon { reason: r("bad") }, "INVALID_CATEGORY_ICON"),
+            (
+                E::CreditLimitNotAllowed {
+                    kind: AccountKind::Cash,
+                },
+                "CREDIT_LIMIT_NOT_ALLOWED",
+            ),
+            (
+                E::InvalidCategoryName { reason: r("bad") },
+                "INVALID_CATEGORY_NAME",
+            ),
+            (
+                E::InvalidCategoryIcon { reason: r("bad") },
+                "INVALID_CATEGORY_ICON",
+            ),
         ]
     }
 
@@ -411,17 +473,47 @@ mod tests {
         vec![
             (E::InvalidTag { reason: r("bad") }, "INVALID_TAG"),
             (E::TooManyTags { max: 20 }, "TOO_MANY_TAGS"),
-            (E::InvalidDescription { reason: r("bad") }, "INVALID_DESCRIPTION"),
             (
-                E::CategoryKindMismatch { expected: "expense".into(), actual: "income".into() },
+                E::InvalidDescription { reason: r("bad") },
+                "INVALID_DESCRIPTION",
+            ),
+            (
+                E::CategoryKindMismatch {
+                    expected: "expense".into(),
+                    actual: "income".into(),
+                },
                 "CATEGORY_KIND_MISMATCH",
             ),
             (E::CannotAmendReversal, "CANNOT_AMEND_REVERSAL"),
             (E::CannotMutateLoanPayment, "CANNOT_MUTATE_LOAN_PAYMENT"),
-            (E::SameAccountTransfer { account_id: AccountId::new_v4() }, "SAME_ACCOUNT_TRANSFER"),
-            (E::InvalidCashWithdrawalAccounts, "INVALID_CASH_WITHDRAWAL_ACCOUNTS"),
-            (E::CrossCurrencyDestinationRequired, "CROSS_CURRENCY_DESTINATION_REQUIRED"),
-            (E::SameCurrencyDestinationForbidden, "SAME_CURRENCY_DESTINATION_FORBIDDEN"),
+            (
+                E::SameAccountTransfer {
+                    account_id: AccountId::new_v4(),
+                },
+                "SAME_ACCOUNT_TRANSFER",
+            ),
+            (
+                E::InvalidCashWithdrawalAccounts,
+                "INVALID_CASH_WITHDRAWAL_ACCOUNTS",
+            ),
+            (
+                E::CrossCurrencyDestinationRequired,
+                "CROSS_CURRENCY_DESTINATION_REQUIRED",
+            ),
+            (
+                E::SameCurrencyDestinationForbidden,
+                "SAME_CURRENCY_DESTINATION_FORBIDDEN",
+            ),
+            (
+                E::MonthNotClosed {
+                    year_month: YearMonth::try_new("2026-11").unwrap(),
+                },
+                "MONTH_NOT_CLOSED",
+            ),
+            (
+                E::InvariantViolation { message: r("bad") },
+                "INVARIANT_VIOLATION",
+            ),
         ]
     }
 

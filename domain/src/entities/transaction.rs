@@ -164,8 +164,12 @@ pub struct AmendedPair {
 }
 
 /// Normalized request payload fields compared during idempotent replay verification (`LD-18`).
+///
+/// `recorded_by` is the calling member: a replay of another member's key is a conflict, never
+/// a replay, so the response does not reveal the other member's transaction (`LD-22`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionIdempotencyPayload {
+    pub recorded_by: MemberId,
     pub kind: TransactionKind,
     pub amount: PositiveMoney,
     pub destination_amount: Option<PositiveMoney>,
@@ -269,7 +273,10 @@ impl Transaction {
         )?;
         ensure_account_active(params.destination_account)?;
         let category_id = validate_required_category(params.category, CategoryKind::Income)?;
-        validate_currency(&params.destination_account.currency, params.amount.currency())?;
+        validate_currency(
+            &params.destination_account.currency,
+            params.amount.currency(),
+        )?;
 
         Ok(build_recorded_transaction(RecordedSpec {
             family_id: params.family_id,
@@ -370,6 +377,11 @@ impl Transaction {
     /// Amends an active, un-amended non-reversal transaction at an explicit `now` timestamp,
     /// leaving `original` untouched and returning an atomic `(Reversal, Corrected)` pair
     /// (`LD-13`–`LD-15`, `LD-17`).
+    ///
+    /// Dating rule (`LD-19`, ADR-0012): the `Reversal` keeps `original.occurred_at` and
+    /// `original.category_id`, so original + Reversal cancel inside the original month; the
+    /// `Corrected` entry uses the client's `occurred_at` (any month). Both rows get
+    /// `created_at == now` (`LD-24`).
     pub fn amend_at(
         params: AmendTransactionParams<'_>,
         now: DateTime<Utc>,
@@ -389,17 +401,18 @@ impl Transaction {
         let occurred_at = normalize_timestamp(params.occurred_at);
         let created_at = normalize_timestamp(now);
         let original_id = params.original.id;
+        let original_kind = params.original.kind;
         let reversal = build_reversal_transaction(
             reversal_id,
             params.original,
             params.caller_member_id,
             params.idempotency_key,
-            occurred_at,
             created_at,
         );
         let (corrected, recorded_event) =
             build_corrected_transaction(corrected_id, params, validated, occurred_at, created_at);
-        let reversed_event = build_reversed_event(&reversal, corrected.id, original_id);
+        let reversed_event =
+            build_reversed_event(&reversal, &corrected, original_id, original_kind);
         Ok((
             AmendedPair {
                 reversal,
@@ -456,8 +469,13 @@ impl Transaction {
         Ok(vec![DomainEvent::TransactionDeleted {
             family_id: self.family_id,
             transaction_id: self.id,
+            kind: self.kind,
+            amount: self.amount.clone(),
+            destination_amount: self.destination_amount.clone(),
+            category_id: self.category_id,
             source_account_id: self.source_account_id,
             destination_account_id: self.destination_account_id,
+            original_occurred_at: self.occurred_at,
             deleted_by: caller_member_id,
             occurred_at: deleted_at,
         }])
@@ -632,7 +650,8 @@ impl Transaction {
     }
 
     fn matches_idempotency_payload(&self, candidate: &TransactionIdempotencyPayload) -> bool {
-        self.kind == candidate.kind
+        self.recorded_by == candidate.recorded_by
+            && self.kind == candidate.kind
             && self.amount == candidate.amount
             && self.destination_amount == candidate.destination_amount
             && self.source_account_id == candidate.source_account_id
@@ -760,7 +779,11 @@ fn authorize_transaction_mutation(
             .iter()
             .any(|acc| acc.account_id == account_id && acc.owner_member_id == caller.member_id)
     });
-    if owns_all_touched { Ok(()) } else { Err(denied) }
+    if owns_all_touched {
+        Ok(())
+    } else {
+        Err(denied)
+    }
 }
 
 fn touched_account_ids(tx: &Transaction) -> impl Iterator<Item = AccountId> {
@@ -1018,10 +1041,7 @@ fn validate_transfer_amounts(
     validate_currency(destination_currency, dest_amount.currency())
 }
 
-fn validate_currency(
-    expected: &CurrencyCode,
-    actual: &CurrencyCode,
-) -> Result<(), DomainError> {
+fn validate_currency(expected: &CurrencyCode, actual: &CurrencyCode) -> Result<(), DomainError> {
     if actual != expected {
         return Err(DomainError::CurrencyMismatch {
             expected: expected.clone(),
@@ -1049,7 +1069,6 @@ fn build_reversal_transaction(
     original: &Transaction,
     caller_member_id: MemberId,
     client_idempotency_key: Uuid,
-    occurred_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
 ) -> Transaction {
     let (amount, destination_amount) = invert_original_amounts(original);
@@ -1062,11 +1081,11 @@ fn build_reversal_transaction(
         destination_amount,
         source_account_id: original.destination_account_id,
         destination_account_id: original.source_account_id,
-        category_id: None,
+        category_id: original.category_id,
         amendment_of_id: Some(original.id),
         tags: Vec::new(),
         description: None,
-        occurred_at,
+        occurred_at: original.occurred_at,
         created_at,
         idempotency_key: derive_reversal_idempotency_key(
             original.family_id,
@@ -1111,18 +1130,23 @@ fn build_corrected_transaction(
 
 fn build_reversed_event(
     reversal: &Transaction,
-    corrected_transaction_id: TransactionId,
+    corrected: &Transaction,
     amendment_of_id: TransactionId,
+    original_kind: TransactionKind,
 ) -> DomainEvent {
     DomainEvent::TransactionReversed {
         family_id: reversal.family_id,
         reversal_transaction_id: reversal.id,
-        corrected_transaction_id,
+        corrected_transaction_id: corrected.id,
         amendment_of_id,
+        original_kind,
+        category_id: reversal.category_id,
         source_account_id: reversal.source_account_id,
         destination_account_id: reversal.destination_account_id,
         amount: reversal.amount.clone(),
         destination_amount: reversal.destination_amount.clone(),
+        original_occurred_at: reversal.occurred_at,
+        corrected_occurred_at: corrected.occurred_at,
         reversed_by: reversal.recorded_by,
         occurred_at: reversal.occurred_at,
     }
@@ -1385,8 +1409,10 @@ mod tests {
         let key = Uuid::new_v4();
         let now = Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap();
         let amount = positive(dec!(65.00), "USD");
+        let recorded_by = MemberId::new_v4();
 
         let payload = TransactionIdempotencyPayload {
+            recorded_by,
             kind: TransactionKind::Expense,
             amount: amount.clone(),
             destination_amount: None,
@@ -1401,7 +1427,7 @@ mod tests {
         let corrected = Transaction::reconstitute(TransactionParams {
             id: TransactionId::now_v7(),
             family_id: FamilyId::new_v4(),
-            recorded_by: MemberId::new_v4(),
+            recorded_by,
             kind: TransactionKind::Expense,
             amount,
             destination_amount: None,
@@ -1417,7 +1443,11 @@ mod tests {
             deleted_at: None,
         });
 
-        assert!(corrected.verify_amendment_replay(original_id, &payload).is_ok());
+        assert!(
+            corrected
+                .verify_amendment_replay(original_id, &payload)
+                .is_ok()
+        );
         assert_eq!(
             corrected.verify_amendment_replay(other_original_id, &payload),
             Err(DomainError::IdempotencyConflict {

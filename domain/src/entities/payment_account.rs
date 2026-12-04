@@ -122,7 +122,9 @@ impl PaymentAccount {
     }
 
     /// Registers a new `PaymentAccount` using `Utc::now()` as its creation timestamp.
-    pub fn register(params: RegisterAccountParams) -> Result<(Self, Vec<DomainEvent>), DomainError> {
+    pub fn register(
+        params: RegisterAccountParams,
+    ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
         Self::register_at(params, Utc::now())
     }
 
@@ -360,10 +362,7 @@ fn validate_credit_limit(
     validate_currency(expected_currency, limit.currency())
 }
 
-fn validate_currency(
-    expected: &CurrencyCode,
-    actual: &CurrencyCode,
-) -> Result<(), DomainError> {
+fn validate_currency(expected: &CurrencyCode, actual: &CurrencyCode) -> Result<(), DomainError> {
     if actual != expected {
         return Err(DomainError::CurrencyMismatch {
             expected: expected.clone(),
