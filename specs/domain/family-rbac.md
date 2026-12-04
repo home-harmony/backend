@@ -15,7 +15,7 @@
 | :--- | :--- | :--- |
 | `Role` | `domain::value_objects::Role` | `Owner`, `Member`, `Child`, `Guest` |
 | `Permission` | `domain::value_objects::Permission` | The 8 **ledger/view capability flags** (`RecordOwnTransactions`, `RecordAnyTransaction`, `ViewAllTransactions`, `ViewAllAccounts`, `ManageOwnAccounts`, `ViewLoans`, `ViewBudget`, `ViewReports`). Does **not** include family membership administration. |
-| `DomainAction` | `domain::value_objects::DomainAction` | Unified policy table key: `Permission(Permission)`, `ViewFamilyWorkspace` (any active member), or `ManageFamily` (`Owner` only) evaluated via exhaustive `action_policy` matrix |
+| `DomainAction` | `domain::value_objects::DomainAction` | Unified policy table key: `Permission(Permission)`, `ViewFamilyWorkspace` (any active member), `ManageFamily` (`Owner` only), or `ManageLoans` (*planned, Sprint 4 B0*: create/edit/delete loans and family loan kinds; `Owner`/`Member`) evaluated via exhaustive `action_policy` matrix |
 | `FamilyManagement` | `Role::can_manage_family()` / `Role::assert_family_management()` | Exclusive **Owner-only** governance over `Family` membership (updating profile, inviting members, changing roles, removing members). |
 | `DomainError` | `domain::errors::DomainError` | Typed domain errors (`InsufficientRole`, `FamilyNotFound`, `FamilyDeleted`, `DuplicateOwner`, `CannotRemoveOwner`, `MemberAlreadyExists`, `MemberNotFound`, `UserNotInFamily`, `InviteTokenNotFound`, `TokenExpired`, `TokenAlreadyUsed`, `InvariantViolation`) |
 
@@ -57,7 +57,8 @@
 | `FM-30` | `Approved` | `human` | Active `Family`, valid `Owner`, non-Owner role, bounded `InviteTtl` | `create_invite_at(...)` | Populates `invite.id(): InviteId` and `invite.token_hash(): &InviteTokenHash` (SHA-256 of `invite.token()`); emits `DomainEvent::MemberInvited` carrying `invite_id` and `invite_token_hash` (never raw `InviteTokenId`) |
 | `FM-31` | `Approved` | `human` | Active `Family` with `InviteToken` reconstituted from hashed DB row (`id`, `token_hash`, `used: false`, unexpired) | `accept_invite_at(presented_token, user_id, name, now)` | Verifies `InviteTokenHash::from_token_id(presented_token) == *invite.token_hash()`, marks invite used, adds/reactivates member, emits `MemberJoined` |
 | `FM-32` | `Approved` | `human` | Sprint 3 Ubiquitous Language rename (`Role::Other` -> `Role::Guest`, wire `"guest"`) | `Role::try_from`, serde serialize/deserialize, `action_policy`, `Family::create_invite_at`, `Family::change_member_role_at` | `"guest"` round-trips to `Role::Guest` (`"other"` rejected); custom `Permission` flags apply strictly to `Role::Guest` (`FM-05`, `FM-07`, `FM-09`, `FM-10`, `FM-13`, `FM-20` updated simultaneously in `Slice B0`) |
-
+| `FM-33` | `Draft` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | `Role::Owner` and `Role::Member` with `custom = []`; `Role::Child` with `custom = []`; `Role::Guest` with `custom` = all 8 flags | `can_perform(&custom, DomainAction::ManageLoans)` and `assert_can_perform(..)` | Owner, Member → `true` / `Ok(())`; Child, Guest → `false` / `Err(DomainError::InsufficientRole { role })` (`ManageLoans` is not a grantable `Permission`) |
+| `FM-34` | `Draft` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | Any `Role` and any `custom` permission list (Property) | `can_perform(&custom, DomainAction::ManageLoans)` vs. `can_access_debt_features(&custom)` | `ManageLoans` implies debt read access; `Guest([ViewLoans])` is the case with read access but no `ManageLoans` (reads `/loans*`, `/loan-kinds`, computes plans; cannot write) |
 ---
 
 ## Open Questions

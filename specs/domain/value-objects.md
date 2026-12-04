@@ -32,6 +32,8 @@
 | `CategoryIcon` | `domain::value_objects::CategoryIcon` | Trimmed non-empty icon identifier (`1..=50` Unicode chars, no control/BiDi chars) |
 | `Tag` | `domain::value_objects::Tag` | Trimmed non-empty tag string (`1..=40` Unicode chars, no control/BiDi chars) |
 | `TransactionDescription` | `domain::value_objects::TransactionDescription` | Trimmed non-empty note (`1..=500` Unicode chars, no control/BiDi chars) |
+| `LoanName` / `LenderName` / `LoanKindName` | `domain::debt::value_objects::*` *(planned, Sprint 4 B0)* | Trimmed non-empty strings (`1..=200` Unicode chars, no control/BiDi chars) |
+| `AnnualInterestRate` | `domain::debt::value_objects::AnnualInterestRate` *(planned, Sprint 4 B0)* | Annual rate stored as a **fraction** (`Decimal`, `0 ..= 9.999999`, ≤ 6 decimal places; `0.2499` = 24.99 %), carried on the wire as a percent string |
 | `DomainError` | `domain::errors::DomainError` | Enum variants (`CurrencyMismatch`, `NegativeAmount`, `NonPositiveAmount`, `ArithmeticOverflow`, `InvalidCurrencyCode`, `InvalidFamilyName`, `InvalidDisplayName`, `InvalidEmail`, `InvalidRelationship`, `InvalidInviteTtl`, `InvalidAccountName`, `InvalidBankName`, `InvalidLastFour`, `InvalidHexColor`, `InvalidYearMonth`, `InvalidCategoryName`, `InvalidCategoryIcon`, `InvalidTag`, `InvalidDescription`) |
 
 ---
@@ -254,6 +256,45 @@
   - `CategoryName`: 100 chars $\rightarrow$ `Ok`, 101 $\rightarrow$ `Err`; `CategoryIcon`: 50 $\rightarrow$ `Ok`, 51 $\rightarrow$ `Err`
   - `Tag`: 40 chars $\rightarrow$ `Ok`, 41 $\rightarrow$ `Err`; 21 distinct tags $\rightarrow$ `Err`
   - `TransactionDescription`: 500 chars $\rightarrow$ `Ok`, 501 or `"note\0"` $\rightarrow$ `Err`
+
+### VO-19 — LoanName enforces trimmed bounds and hygiene
+- **Status**: `Draft`
+- **Origin**: `adr:0008`
+- **For all**: Input `&str` `raw`.
+- **Then**: `LoanName::try_new(raw)` trims whitespace, rejects control and Unicode BiDi override/isolate characters, and succeeds iff the trimmed length is `1..=200` Unicode chars; otherwise `Err(DomainError::InvalidLoanName)`.
+- **Oracle**: Trimmed Unicode char count in `[1, 200]` + `is_control()` / BiDi rejection.
+- **Boundary Examples**: `"  Mortgage  "` $\rightarrow$ `Ok("Mortgage")`; 200 chars $\rightarrow$ `Ok`; 201 chars, `""`, `"   "`, `"Car\u{202E}loan"` $\rightarrow$ `Err`
+
+### VO-20 — LenderName enforces trimmed bounds and hygiene
+- **Status**: `Draft`
+- **Origin**: `adr:0008`
+- **For all**: Input `&str` `raw`.
+- **Then**: `LenderName::try_new(raw)` applies the same trimming, hygiene and `1..=200` bounds as `VO-19`; failure is `Err(DomainError::InvalidLenderName)`. (An absent lender is `Option::None` on the loan, not an empty `LenderName`.)
+- **Oracle**: As `VO-19`.
+- **Boundary Examples**: `"maib"` $\rightarrow$ `Ok`; 200 chars $\rightarrow$ `Ok`; 201 chars, `""`, `"Bank\n"` $\rightarrow$ `Err`
+
+### VO-21 — LoanKindName enforces trimmed bounds and hygiene
+- **Status**: `Draft`
+- **Origin**: `adr:0007`
+- **For all**: Input `&str` `raw`.
+- **Then**: `LoanKindName::try_new(raw)` applies the same trimming, hygiene and `1..=200` bounds as `VO-19`; failure is `Err(DomainError::InvalidLoanKindName)`.
+- **Oracle**: As `VO-19`.
+- **Boundary Examples**: `"Credit Prima Casa"` $\rightarrow$ `Ok`; 200 chars $\rightarrow$ `Ok`; 201 chars, `""` $\rightarrow$ `Err`
+
+### VO-22 — AnnualInterestRate converts between percent and fraction exactly within bounds
+- **Status**: `Draft`
+- **Origin**: `adr:0008`
+- **For all**: `percent: Decimal`, or a percent string `raw`.
+- **Then**:
+  - `AnnualInterestRate::from_percent(percent)` succeeds iff `0 <= percent <= 999.9999` and `percent / 100` has at most 6 decimal places; then `rate.as_fraction() == percent / 100` exactly. Otherwise `Err(DomainError::InvalidInterestRate)`.
+  - `AnnualInterestRate::from_fraction(f)` accepts exactly the fractions `0 ..= 9.999999` with at most 6 decimal places (the `NUMERIC(8,6)` column range).
+  - `rate.to_percent_string()` returns the percent with trailing zeros removed and round-trips: `from_percent(parse(rate.to_percent_string())) == rate`.
+  - No `f32`/`f64` is involved at any step.
+- **Oracle**: Exact `Decimal` division by 100 and scale check.
+- **Boundary Examples**:
+  - `"24.99"` $\rightarrow$ fraction `0.2499`, string `"24.99"`; `"0"` $\rightarrow$ `0`, string `"0"`; `"5.00"` $\rightarrow$ string `"5"`
+  - `"999.9999"` $\rightarrow$ `Ok` (fraction `9.999999`); `"1000"` $\rightarrow$ `Err`; `"-0.01"` $\rightarrow$ `Err`
+  - `"24.99991"` $\rightarrow$ `Err` (fraction `0.2499991` has 7 decimal places)
 
 ---
 
