@@ -6,7 +6,7 @@ This directory contains Infrastructure-as-Code (IaC) templates for AWS SAM follo
 | :--- | :--- | :--- | :--- | :--- |
 | `familyledger-core-dev` | `template.yaml` | `samconfig.toml` | Cognito User Pool (identity only; tenant context via `X-Family-Id`; optional MFA, `PreventUserExistenceErrors`, token revocation), optional Google IdP, `CognitoPreSignUpFunction` (safe account linking), Web Client, S3 SPA Bucket, CloudFront CDN with `FamilyLedgerSecurityHeadersPolicy` (HSTS, CSP, frame/nosniff) | **$0.00** |
 | `familyledger-data-dev` | `data-stream-template.yaml` | `samconfig-data.toml` | Custom EventBridge Event Bus (`familyledger-events-dev`), least-privilege IAM Execution Roles (`FamilyLedgerServiceRole`, `FamilyLedgerMigrationRunnerRole`), and `FamilyLedgerMigrateRunnerFunction` (`familyledger-migrate-dev`) | **$0.00** |
-| `familyledger-services-dev` | `services-template.yaml` | `samconfig-services.toml` | API Gateway HTTP API (`CognitoJwtAuthorizer`, `X-Family-Id` CORS, default route throttling: burst 100 / rate 50) and stateless Rust HTTP Lambdas (`family_service` with `DSQL_USER=familyledger_app`, importing exports from `core` and `data`) | **$0.00** |
+| `familyledger-services-dev` | `services-template.yaml` | `samconfig-services.toml` | API Gateway HTTP API (`CognitoJwtAuthorizer`, `X-Family-Id` CORS, default route throttling: burst 100 / rate 50) and stateless Rust HTTP Lambdas (`family_service`, `accounts_service`, `ledger_service` — 24 routes total — with `DSQL_USER=familyledger_app`, importing exports from `core` and `data`), plus the `snapshot_worker` Lambda with its SQS queue + DLQ, EventBridge rule and two Scheduler schedules | **$0.00** |
 
 > [!NOTE]
 > **Event Publishing Architecture (ADR-0017)**: Amazon Kinesis Data Stream is disabled/removed due to fixed idle hourly fees ($10.80–$28.80/month). Rust service Lambdas publish domain events directly to the EventBridge bus (`events:PutEvents`) at **$0.00 idle cost**.
@@ -48,13 +48,13 @@ sam validate -t data-stream-template.yaml --lint
 sam deploy --template-file data-stream-template.yaml --config-file samconfig-data.toml --capabilities CAPABILITY_NAMED_IAM --no-confirm-changeset
 
 # 3. Invoke the migration runner against Aurora DSQL & verify report
-aws lambda invoke --function-name familyledger-migrate-dev --region us-east-1 --log-type Tail --cli-binary-format raw-in-base64-out --payload '{}' target\migrate-response.json
-Get-Content target\migrate-response.json
-Remove-Item target\migrate-response.json -Force
+aws lambda invoke --function-name familyledger-migrate-dev --region us-east-1 --log-type Tail --cli-binary-format raw-in-base64-out --payload '{}' target/migrate-response.json
+Get-Content target/migrate-response.json
+Remove-Item target/migrate-response.json -Force
 ```
 
 > [!NOTE]
-> **Runtime Database Role (`DSQL_USER`)**: Services running under `FamilyLedgerServiceRole` (`dsql:DbConnect` without `dsql:DbConnectAdmin`) must set `DSQL_USER` to an IAM-mapped non-admin DSQL role (see [`aws-deployment-and-teardown.md`](../../../documentation/architecture/aws-deployment-and-teardown.md)).
+> **Runtime Database Role (`DSQL_USER`)**: Services running under `FamilyLedgerServiceRole` (`dsql:DbConnect` without `dsql:DbConnectAdmin`) must set `DSQL_USER` to an IAM-mapped non-admin DSQL role (see [`aws-deployment-and-teardown.md`](../../../documentation/deployment/aws-deployment-and-teardown.md)). On Sprint 3 upgrades (and fresh bootstraps), ensure `familyledger_app` has `GRANT UPDATE ON TABLE account_balance_snapshots TO familyledger_app;` (in addition to `SELECT, INSERT`) so monthly balance snapshot upserts succeed.
 
 ### Delete the Services & Data Stacks
 *(Always delete `familyledger-services-dev` before `familyledger-data-dev` and `familyledger-core-dev` because `services` imports CloudFormation exports from both.)*
@@ -67,11 +67,15 @@ sam delete --stack-name familyledger-data-dev --region us-east-1 --no-prompts
 
 ## 3. Services Stack (`familyledger-services-dev`)
 
-Deploy `familyledger-services-dev` **after** `familyledger-core-dev` (with legacy `FamilyLedgerApi` removed from `template.yaml`), `familyledger-data-dev`, `migrate_runner` invocation (`36` migrations), and the `familyledger_app` Aurora DSQL role bootstrap:
+Deploy `familyledger-services-dev` **after** `familyledger-core-dev` (with legacy `FamilyLedgerApi` removed from `template.yaml`), `familyledger-data-dev`, `migrate_runner` invocation (`47` migrations + legacy `'other' -> 'guest'` role normalization & `16` seeded system categories), and the `familyledger_app` Aurora DSQL role bootstrap (including `GRANT UPDATE ON TABLE account_balance_snapshots`). Clusters created before the `as_of` watermark column need a one-time schema recreate first ([§4.4 of the main runbook](../../../documentation/deployment/aws-deployment-and-teardown.md#44-upgrading-an-existing-sprint-2-environment-to-sprint-3)):
 
 ```powershell
-# 1. From backend/: build the ARM64 family_service Lambda binary (outputs target/lambda/family_service/bootstrap)
+# 1. From backend/: build the 3 ARM64 HTTP service Lambdas + the snapshot worker
+#    (outputs target/lambda/{family_service,accounts_service,ledger_service,snapshot_worker}/bootstrap)
 cargo lambda build --release --arm64 --package family_service
+cargo lambda build --release --arm64 --package accounts_service
+cargo lambda build --release --arm64 --package ledger_service
+cargo lambda build --release --arm64 --package snapshot_worker
 
 # 2. From backend/infrastructure/sam/: validate and deploy (exports ApiGatewayUrl)
 sam validate -t services-template.yaml --lint
@@ -79,7 +83,10 @@ sam deploy --template-file services-template.yaml --config-file samconfig-servic
 ```
 
 > [!NOTE]
-> **Services stack parameters**: `DsqlUser` (default `familyledger_app`; the `AllowedPattern` rejects `admin`) sets the Lambda's `DSQL_USER`. The `http://localhost:4200` CORS origin is added **only when `Environment=dev`** (`IsDev` condition); `staging`/`prod` allow only the CloudFront origin. Core `template.yaml` keeps its localhost Cognito callback by design.
+> **Services stack parameters & routes**: `DsqlUser` (default `familyledger_app`; the `AllowedPattern` rejects `admin`) sets `DSQL_USER` on `family_service` (9 routes), `accounts_service` (6 routes), and `ledger_service` (9 routes, including `PUT /transactions/{id}` so `ledger_service` emits RFC 9457 `405 METHOD_NOT_ALLOWED`). The `http://localhost:4200` CORS origin is added **only when `Environment=dev`** (`IsDev` condition); `staging`/`prod` allow only the CloudFront origin. Core `template.yaml` keeps its localhost Cognito callback by design.
+
+> [!NOTE]
+> **Snapshot worker (ADR-0006)**: `familyledger-snapshot-worker-{env}` has no HTTP routes. It consumes `familyledger-snapshot-events-{env}` (Standard SQS: visibility 720 s, DLQ `…-dlq-{env}` after 5 receives; batch 10, 5 s window, `ReportBatchItemFailures`, max concurrency 2). That queue is fed by the `familyledger-snapshot-ledger-events-{env}` rule on the imported bus (`TransactionRecorded` / `TransactionReversed` / `TransactionDeleted`). Two `ScheduleV2` schedules also invoke it: `{"job":"nightly_sweep"}` at `cron(30 2 * * ? *)` and `{"job":"month_end_close"}` at `cron(10 0 1 * ? *)`, both UTC. It reuses the imported `ServiceRoleArn`. The stack attaches `familyledger-snapshot-worker-sqs-{env}` (SQS consume) to `familyledger-service-role-{env}`, so `CAPABILITY_IAM` is required and the deployer needs `iam:PassRole` to `scheduler.amazonaws.com`. Operations: [§4.7 of the main runbook](../../../documentation/deployment/aws-deployment-and-teardown.md#47-snapshot-worker-operations-snapshot_worker).
 
 > [!WARNING]
 > **Scrub before publishing**: `samconfig-data.toml` and `samconfig-services.toml` contain the dev DSQL cluster ID (matching the Sprint 1 convention for this private repo). Replace it with a placeholder before making the repository public.
@@ -88,5 +95,7 @@ sam deploy --template-file services-template.yaml --config-file samconfig-servic
 
 ## 4. AWS Deployment & Teardown Runbooks
 
-- **Sprint 2 Upgrade & Live Verification Guide (`dev`)**: [`documentation/roadmap/sprint-2/aws-deployment-guide.md`](../../../documentation/roadmap/sprint-2/aws-deployment-guide.md) — step-by-step upgrade from Sprint 1, `familyledger_app` role bootstrap, and live Cognito `IdToken` + `X-Family-Id` smoke tests.
-- **Overall Product AWS Deployment, Operations & Teardown Guide**: [`documentation/architecture/aws-deployment-and-teardown.md`](../../../documentation/architecture/aws-deployment-and-teardown.md) — full Option B2 bootstrap across environments, day-2 operations, clean recreation, and complete teardown.
+> **Start at the [Deployment Hub](../../../documentation/deployment/README.md)** (in the sibling `documentation/` repository) — it explains which runbook to follow and in what order. The links below assume the three repositories are cloned side by side (`backend/`, `documentation/`, `frontend-web/`; see ADR-0004).
+
+- **Live Smoke Tests**: [`documentation/deployment/smoke-tests.md`](../../../documentation/deployment/smoke-tests.md) — Cognito test users, API verification script (PowerShell and Bash) and browser checklist. Upgrading from Sprint 2 is covered in [§4.4 of the main runbook](../../../documentation/deployment/aws-deployment-and-teardown.md#44-upgrading-an-existing-sprint-2-environment-to-sprint-3).
+- **Overall Product AWS Deployment, Operations & Teardown Guide**: [`documentation/deployment/aws-deployment-and-teardown.md`](../../../documentation/deployment/aws-deployment-and-teardown.md) — full Option B2 bootstrap across environments, day-2 operations, clean recreation, and complete teardown.

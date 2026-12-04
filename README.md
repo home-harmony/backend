@@ -138,16 +138,26 @@ Run these steps after `git pull` on your full-toolchain machine before deploying
    cd infrastructure/sam
    sam validate -t template.yaml --lint
    sam validate -t data-stream-template.yaml --lint
+   sam validate -t services-template.yaml --lint
    ```
 5. **Step E — Cross-Compile ARM64 Lambda Binaries (`provided.al2023`)**:
    ```bash
    cd ../..
    cargo lambda build --release --arm64 --package migrate_runner
    cargo lambda build --release --arm64 --package cognito_pre_signup
+   cargo lambda build --release --arm64 --package family_service
+   cargo lambda build --release --arm64 --package accounts_service
+   cargo lambda build --release --arm64 --package ledger_service
    ```
-6. **Step F — (Optional) Deploy & Verify Against Live Aurora DSQL**:
-   - If an existing dev Aurora DSQL cluster has the old 34 migrations (pre-merge baseline; now 36 with the two Sprint 2 indexes) applied, reset/recreate the cluster (or drop the old tables + `_sqlx_migrations`) because baseline migrations `02`–`05`, `07`, `09`–`10`, `12`–`17` were updated in-place.
-   - Deploy `familyledger-core-dev` and `familyledger-data-dev`, then invoke `familyledger-migrate-dev` and verify `"applied_now": 36, "active_async_jobs": 0`.
+6. **Step F — (Optional) Deploy & Verify Against Live AWS**: follow the [Deployment Hub](../documentation/deployment/README.md). A fresh cluster should report `"applied_now": 43, "active_async_jobs": 0` from `familyledger-migrate-{env}`.
+
+## Deploying to AWS
+
+Deployment runbooks live in the sibling `documentation/` repository (clone `backend/`, `documentation/` and `frontend-web/` side by side — see [ADR-0004](../documentation/decisions/0004-multi-repo-organization.md)).
+
+- **Start here:** [`../documentation/deployment/README.md`](../documentation/deployment/README.md) — which runbook to follow, prerequisites, and the 8-step overview (Aurora DSQL → `core` → `data` → migrate → DB role → `services` → outputs → frontend).
+- **Full runbook (bootstrap, day-2, teardown):** [`../documentation/deployment/aws-deployment-and-teardown.md`](../documentation/deployment/aws-deployment-and-teardown.md)
+- **SAM templates & configs owned by this repo:** [`infrastructure/sam/README.md`](infrastructure/sam/README.md)
 
 ## Non-Negotiable Rules
 

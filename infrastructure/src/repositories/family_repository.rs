@@ -1,4 +1,5 @@
-//! Aurora DSQL persistence adapter for [`FamilyRepository`] and [`MembershipReader`].
+//! Aurora DSQL persistence adapter for [`FamilyRepository`], [`MembershipReader`],
+//! and [`FamilyCurrencyReader`].
 
 use aurora_dsql_sqlx_connector::{OCCRetryConfig, retry_on_occ};
 use chrono::{DateTime, Utc};
@@ -14,8 +15,8 @@ use domain::{
     errors::DomainError,
     events::DomainEvent,
     ports::{
-        FamilyRepository, FamilySummary, MemberAccess, MemberSummary, MembershipReader, TokenScope,
-        Updated, UserFamilySummary,
+        FamilyCurrencyReader, FamilyRepository, FamilySummary, MemberAccess, MemberSummary,
+        MembershipReader, TokenScope, Updated, UserFamilySummary,
     },
     value_objects::{
         CurrencyCode, FamilyId, FamilyName, InviteId, InviteTokenHash, MemberDisplayName, MemberId,
@@ -27,14 +28,17 @@ use super::family_writes::{
     Snapshot, TxFailure, apply_changes, ensure_change_budget, insert_aggregate,
 };
 
-/// Aurora DSQL implementation of [`FamilyRepository`] and [`MembershipReader`].
+/// Aurora DSQL implementation of [`FamilyRepository`], [`MembershipReader`],
+/// and [`FamilyCurrencyReader`].
 #[derive(Debug, Clone)]
 pub struct DsqlFamilyRepository {
     pool: PgPool,
     occ_config: OCCRetryConfig,
 }
 
+#[derive(sqlx::FromRow)]
 struct MembershipRow {
+    member_id: Uuid,
     role: String,
     permissions: Value,
 }
@@ -72,11 +76,14 @@ struct InviteTokenRow {
     used: bool,
 }
 
+#[derive(sqlx::FromRow)]
 struct UserFamilyRow {
     family_id: Uuid,
     name: String,
     home_currency: String,
+    member_id: Uuid,
     role: String,
+    permissions: Value,
     display_name: String,
 }
 
@@ -109,13 +116,12 @@ impl MembershipReader for DsqlFamilyRepository {
             .await
             .map_err(|err| internal_err("Failed to begin read-only membership tx", err))?;
 
-        let row = sqlx::query_as!(
-            MembershipRow,
-            "SELECT role, permissions FROM family_members \
+        let row = sqlx::query_as::<_, MembershipRow>(
+            "SELECT id AS member_id, role, permissions FROM family_members \
              WHERE family_id = $1 AND user_id = $2 AND deleted_at IS NULL",
-            family_id.into_inner(),
-            user_id.into_inner(),
         )
+        .bind(family_id.into_inner())
+        .bind(user_id.into_inner())
         .fetch_optional(&mut *tx)
         .await
         .map_err(|err| internal_err("Failed to query active family membership", err))?;
@@ -125,6 +131,67 @@ impl MembershipReader for DsqlFamilyRepository {
             .map_err(|err| internal_err("Failed to commit read-only membership tx", err))?;
 
         row.map(map_member_access).transpose()
+    }
+
+    async fn is_active_member(
+        &self,
+        family_id: FamilyId,
+        member_id: MemberId,
+    ) -> Result<bool, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN READ ONLY")
+            .await
+            .map_err(|err| internal_err("Failed to begin read-only active member tx", err))?;
+
+        let exists = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(\
+                SELECT 1 FROM family_members \
+                WHERE family_id = $1 AND id = $2 AND deleted_at IS NULL\
+             )",
+        )
+        .bind(family_id.into_inner())
+        .bind(member_id.into_inner())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| internal_err("Failed to check active family member", err))?;
+
+        tx.commit()
+            .await
+            .map_err(|err| internal_err("Failed to commit read-only active member tx", err))?;
+
+        Ok(exists)
+    }
+}
+
+impl FamilyCurrencyReader for DsqlFamilyRepository {
+    async fn find_home_currency(
+        &self,
+        family_id: FamilyId,
+    ) -> Result<Option<CurrencyCode>, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN READ ONLY")
+            .await
+            .map_err(|err| internal_err("Failed to begin read-only home currency tx", err))?;
+
+        let raw = sqlx::query_scalar::<_, String>(
+            "SELECT home_currency FROM family_families WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(family_id.into_inner())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| internal_err("Failed to query family home_currency", err))?;
+
+        tx.commit()
+            .await
+            .map_err(|err| internal_err("Failed to commit read-only home currency tx", err))?;
+
+        raw.map(|code| {
+            CurrencyCode::try_new(code.trim())
+                .map_err(|err| internal_err("Invalid persisted home currency", err))
+        })
+        .transpose()
     }
 }
 
@@ -164,15 +231,14 @@ impl FamilyRepository for DsqlFamilyRepository {
             .await
             .map_err(|err| internal_err("Failed to begin read-only user families tx", err))?;
 
-        let rows = sqlx::query_as!(
-            UserFamilyRow,
-            "SELECT f.id AS family_id, f.name, f.home_currency, m.role, m.display_name \
+        let rows = sqlx::query_as::<_, UserFamilyRow>(
+            "SELECT f.id AS family_id, f.name, f.home_currency, m.id AS member_id, m.role, m.permissions, m.display_name \
              FROM family_members m \
              INNER JOIN family_families f ON f.id = m.family_id \
              WHERE m.user_id = $1 AND m.deleted_at IS NULL AND f.deleted_at IS NULL \
              ORDER BY f.created_at ASC, f.id ASC",
-            user_id.into_inner(),
         )
+        .bind(user_id.into_inner())
         .fetch_all(&mut *tx)
         .await
         .map_err(|err| internal_err("Failed to list user families", err))?;
@@ -350,6 +416,7 @@ async fn fetch_scoped_token_rows(
 
 fn map_member_access(row: MembershipRow) -> Result<MemberAccess, DomainError> {
     Ok(MemberAccess {
+        member_id: MemberId::from_uuid(row.member_id),
         role: parse_role(&row.role)?,
         permissions: parse_permissions(row.permissions)?,
     })
@@ -361,6 +428,7 @@ fn map_user_family_summary(row: UserFamilyRow) -> Result<UserFamilySummary, Doma
     let home_currency = CurrencyCode::try_new(row.home_currency.trim())
         .map_err(|err| internal_err("Invalid persisted home currency", err))?;
     let role = parse_role(&row.role)?;
+    let permissions = parse_permissions(row.permissions)?;
     let display_name = MemberDisplayName::try_new(row.display_name)
         .map_err(|err| internal_err("Invalid persisted display name", err))?;
 
@@ -370,7 +438,12 @@ fn map_user_family_summary(row: UserFamilyRow) -> Result<UserFamilySummary, Doma
             name,
             home_currency,
         },
-        membership: MemberSummary { role, display_name },
+        membership: MemberSummary {
+            member_id: MemberId::from_uuid(row.member_id),
+            role,
+            permissions,
+            display_name,
+        },
     })
 }
 
