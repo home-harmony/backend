@@ -12,8 +12,8 @@ use api::{
     response::{no_store_cache_layer, nosniff_layer},
 };
 use domain::{
-    ports::{EventPublisher, FamilyRepository, MembershipReader},
-    value_objects::DomainAction,
+    family::{FamilyRepository, MembershipReader},
+    shared_kernel::{DomainAction, EventPublisher},
 };
 
 use crate::{app_state::AppState, handlers};

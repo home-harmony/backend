@@ -16,8 +16,7 @@ use api::errors::ApiError;
 use domain::{
     errors::DomainError,
     events::DomainEvent,
-    ports::EventPublisher,
-    value_objects::{CategoryId, TransactionId},
+    shared_kernel::{CategoryId, EventPublisher, TransactionId},
 };
 
 pub use categories::{delete_category, get_categories, post_categories, put_category};

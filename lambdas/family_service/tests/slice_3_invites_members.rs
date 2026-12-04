@@ -10,9 +10,9 @@ use chrono::{Duration, Utc};
 use serde_json::json;
 
 use domain::{
-    entities::Family,
     events::DomainEvent,
-    value_objects::{FamilyId, InviteTokenId, InviteTtl, Permission, Role, UserId},
+    family::{Family, InviteTtl},
+    shared_kernel::{FamilyId, InviteTokenId, Permission, Role, UserId},
 };
 use family_service::{AppState, build_router};
 use infrastructure::events::SpyPublisher;

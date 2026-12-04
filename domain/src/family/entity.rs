@@ -20,12 +20,16 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::value_objects::{
+    FamilyName, InviteTokenHash, InviteTtl, MemberDisplayName, Relationship,
+};
 use crate::{
     errors::DomainError,
     events::DomainEvent,
-    value_objects::{
-        CurrencyCode, DomainAction, FamilyId, FamilyName, InviteId, InviteTokenHash, InviteTokenId,
-        InviteTtl, MemberDisplayName, MemberId, Permission, Relationship, Role, UserId,
+    shared_kernel::{
+        authz::{DomainAction, Permission, Role},
+        currency_code::CurrencyCode,
+        ids::{FamilyId, InviteId, InviteTokenId, MemberId, UserId},
     },
 };
 

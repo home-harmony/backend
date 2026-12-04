@@ -10,7 +10,7 @@
 //!
 //! # Examples
 //! ```
-//! use domain::value_objects::FamilyName;
+//! use domain::family::FamilyName;
 //!
 //! let name = FamilyName::try_new("  Smith Family  ").unwrap();
 //! assert_eq!(name.into_inner(), "Smith Family");
@@ -26,7 +26,7 @@ use nutype::nutype;
     validate(
         not_empty,
         len_char_max = 200,
-        predicate = crate::value_objects::is_safe_display_text
+        predicate = crate::shared_kernel::text::is_safe_display_text
     ),
     derive(
         Debug,

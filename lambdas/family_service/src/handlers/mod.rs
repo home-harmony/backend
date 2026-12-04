@@ -10,11 +10,10 @@ use axum::{
 
 use api::{auth::AuthError, errors::ApiError};
 use domain::{
-    entities::Family,
     errors::DomainError,
     events::DomainEvent,
-    ports::{EventPublisher, FamilyRepository},
-    value_objects::{FamilyId, MemberId},
+    family::{Family, FamilyRepository},
+    shared_kernel::{EventPublisher, FamilyId, MemberId},
 };
 
 pub use families::{get_family, get_profile_families, post_families, put_family};

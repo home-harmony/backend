@@ -28,8 +28,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use domain::{
-    ports::{MemberAccess, MembershipReader},
-    value_objects::{DomainAction, Email, FamilyId, MemberId, Permission, Role, UserId},
+    family::{Email, MemberAccess, MembershipReader},
+    shared_kernel::{DomainAction, FamilyId, MemberId, Permission, Role, UserId},
 };
 
 use crate::errors::{ApiError, domain_error_response};

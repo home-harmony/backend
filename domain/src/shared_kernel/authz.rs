@@ -52,7 +52,7 @@ pub enum Permission {
     ViewReports,
 }
 
-/// Family workspace role assigned to each [`FamilyMember`](crate::entities::FamilyMember).
+/// Family workspace role assigned to each family member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {

@@ -8,7 +8,7 @@ use nutype::nutype;
     validate(
         not_empty,
         len_char_max = 200,
-        predicate = crate::value_objects::is_safe_display_text
+        predicate = crate::shared_kernel::text::is_safe_display_text
     ),
     derive(
         Debug,
@@ -38,7 +38,7 @@ impl AccountName {
     validate(
         not_empty,
         len_char_max = 100,
-        predicate = crate::value_objects::is_safe_display_text
+        predicate = crate::shared_kernel::text::is_safe_display_text
     ),
     derive(
         Debug,

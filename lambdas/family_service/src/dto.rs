@@ -4,12 +4,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use domain::{
-    entities::{Family, FamilyMember, InviteToken},
-    ports::{FamilySummary, MemberSummary, UserFamilySummary},
-    value_objects::{
-        CurrencyCode, FamilyId, FamilyName, InviteTokenId, MemberDisplayName, MemberId, Permission,
-        Relationship, Role, UserId,
+    family::{
+        Family, FamilyMember, FamilyName, FamilySummary, InviteToken, MemberDisplayName,
+        MemberSummary, Relationship, UserFamilySummary,
     },
+    shared_kernel::{CurrencyCode, FamilyId, InviteTokenId, MemberId, Permission, Role, UserId},
 };
 
 /// Request body for `POST /families`.

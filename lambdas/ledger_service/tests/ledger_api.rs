@@ -20,11 +20,12 @@ use common::{
     test_app_with_rates,
 };
 use domain::{
-    entities::{Transaction, TransactionParams},
+    accounts::AccountKind,
     events::DomainEvent,
-    value_objects::{
-        AccountId, AccountKind, CategoryId, CategoryKind, CurrencyCode, FamilyId, MemberId,
-        PositiveMoney, SignedMoney, TransactionId, TransactionKind,
+    ledger::{CategoryKind, Transaction, TransactionKind, TransactionParams},
+    shared_kernel::{
+        AccountId, CategoryId, CurrencyCode, FamilyId, MemberId, PositiveMoney, SignedMoney,
+        TransactionId,
     },
 };
 use infrastructure::events::SpyPublisher;
@@ -3715,9 +3716,9 @@ async fn delete_transaction_soft_deletes_emits_event_and_enforces_guards_and_rba
 /// Rows seeded for the capability tests; every row is in `fx.family_id`, currency `USD`.
 struct CapabilityFixture {
     fx: RoleMatrixFixture,
-    owner_acc: domain::ports::AccountAccess,
-    child_acc: domain::ports::AccountAccess,
-    exp_cat: domain::entities::Category,
+    owner_acc: domain::ledger::AccountAccess,
+    child_acc: domain::ledger::AccountAccess,
+    exp_cat: domain::ledger::Category,
     owner_tx: Transaction,
     amended_original: Transaction,
     reversal: Transaction,

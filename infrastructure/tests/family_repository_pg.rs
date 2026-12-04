@@ -12,13 +12,12 @@ use testcontainers_modules::{
 };
 
 use domain::{
-    entities::{Family, FamilyParams, InviteToken},
     errors::DomainError,
-    ports::{FamilyRepository, MembershipReader, TokenScope},
-    value_objects::{
-        CurrencyCode, FamilyId, FamilyName, InviteTokenId, InviteTtl, MemberDisplayName, MemberId,
-        Permission, Relationship, Role, UserId,
+    family::{
+        Family, FamilyName, FamilyParams, FamilyRepository, InviteToken, InviteTtl,
+        MemberDisplayName, MembershipReader, Relationship, TokenScope,
     },
+    shared_kernel::{CurrencyCode, FamilyId, InviteTokenId, MemberId, Permission, Role, UserId},
 };
 use infrastructure::{db::migrations::run_postgres_migrations, repositories::DsqlFamilyRepository};
 
@@ -793,13 +792,13 @@ async fn seed_historical_used_tokens(
 ) -> Result<()> {
     let now = Utc::now().trunc_subsecs(6);
     for _ in 0..count {
-        let hash = domain::value_objects::InviteTokenHash::from_token_id(InviteTokenId::new_v4());
+        let hash = domain::family::InviteTokenHash::from_token_id(InviteTokenId::new_v4());
         sqlx::query(
             "INSERT INTO family_invite_tokens \
              (id, token_hash, family_id, role, permissions, relationship, created_by, created_at, expires_at, used) \
              VALUES ($1, $2, $3, 'member', '[]'::jsonb, NULL, $4, $5, $6, true)",
         )
-        .bind(domain::value_objects::InviteId::new_v4().into_inner())
+        .bind(domain::shared_kernel::InviteId::new_v4().into_inner())
         .bind(hash.as_str())
         .bind(family_id.into_inner())
         .bind(created_by.into_inner())

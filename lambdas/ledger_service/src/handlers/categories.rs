@@ -12,11 +12,13 @@ use api::{
     response::{created, no_content, ok},
 };
 use domain::{
-    entities::{Category, CreateCategoryParams, UpdateCategoryParams},
     errors::DomainError,
     events::DomainEvent,
-    ports::{CategoryRepository, EventPublisher},
-    value_objects::{CategoryIcon, CategoryId, CategoryName, HexColor},
+    ledger::{
+        Category, CategoryIcon, CategoryName, CategoryRepository, CreateCategoryParams,
+        UpdateCategoryParams,
+    },
+    shared_kernel::{CategoryId, EventPublisher, HexColor},
 };
 
 use super::{parse_path_category_id, publish_best_effort};

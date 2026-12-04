@@ -13,7 +13,7 @@ pub const MAX_TAGS_PER_TRANSACTION: usize = 20;
     validate(
         not_empty,
         len_char_max = 100,
-        predicate = crate::value_objects::is_safe_display_text
+        predicate = crate::shared_kernel::text::is_safe_display_text
     ),
     derive(
         Debug,
@@ -43,7 +43,7 @@ impl CategoryName {
     validate(
         not_empty,
         len_char_max = 50,
-        predicate = crate::value_objects::is_safe_display_text
+        predicate = crate::shared_kernel::text::is_safe_display_text
     ),
     derive(
         Debug,
@@ -73,7 +73,7 @@ impl CategoryIcon {
     validate(
         not_empty,
         len_char_max = 40,
-        predicate = crate::value_objects::is_safe_display_text
+        predicate = crate::shared_kernel::text::is_safe_display_text
     ),
     derive(
         Debug,
@@ -103,7 +103,7 @@ impl Tag {
     validate(
         not_empty,
         len_char_max = 500,
-        predicate = crate::value_objects::is_safe_display_text
+        predicate = crate::shared_kernel::text::is_safe_display_text
     ),
     derive(
         Debug,

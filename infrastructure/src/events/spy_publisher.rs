@@ -1,10 +1,10 @@
-//! In-memory [`domain::ports::EventPublisher`] test spy for integration tests.
+//! In-memory [`domain::shared_kernel::EventPublisher`] test spy for integration tests.
 
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
 
-use domain::{errors::DomainError, events::DomainEvent, ports::EventPublisher};
+use domain::{errors::DomainError, events::DomainEvent, shared_kernel::EventPublisher};
 
 /// Thread-safe in-memory [`EventPublisher`] recording published events or simulating failures.
 #[derive(Debug, Clone, Default)]

@@ -12,14 +12,15 @@ use testcontainers_modules::{
 };
 
 use domain::{
-    entities::{Family, PaymentAccount, RegisterAccountParams, UpdateAccountParams},
+    accounts::{
+        AccountKind, AccountName, BankName, LastFour, PaymentAccount, PaymentAccountRepository,
+        RegisterAccountParams, UpdateAccountParams,
+    },
     errors::DomainError,
     events::DomainEvent,
-    ports::{FamilyRepository, PaymentAccountRepository, TokenScope},
-    value_objects::{
-        AccountId, AccountKind, AccountName, BankName, CurrencyCode, FamilyId, FamilyName,
-        HexColor, InviteTtl, LastFour, MemberDisplayName, MemberId, Money, Role, SignedMoney,
-        UserId,
+    family::{Family, FamilyName, FamilyRepository, InviteTtl, MemberDisplayName, TokenScope},
+    shared_kernel::{
+        AccountId, CurrencyCode, FamilyId, HexColor, MemberId, Money, Role, SignedMoney, UserId,
     },
 };
 use infrastructure::{
@@ -518,7 +519,7 @@ async fn apply_card_details_update(
     repo: &DsqlPaymentAccountRepository,
     fixture: &FamilyFixture,
     account_id: AccountId,
-) -> Result<domain::ports::Updated<()>, DomainError> {
+) -> Result<domain::shared_kernel::Updated<()>, DomainError> {
     let params = build_updated_card_params(fixture.owner_member_id).map_err(|err| {
         DomainError::Internal {
             message: err.to_string(),

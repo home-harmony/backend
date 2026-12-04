@@ -177,9 +177,10 @@ mod tests {
         body::{Body, to_bytes},
         routing::post,
     };
-    use domain::value_objects::{
-        AccountId, AccountKind, CategoryId, CurrencyCode, FamilyId, MemberId, Money, Role,
-        TransactionId, UserId, YearMonth,
+    use domain::accounts::AccountKind;
+    use domain::shared_kernel::{
+        AccountId, CategoryId, CurrencyCode, FamilyId, MemberId, Money, Role, TransactionId,
+        UserId, YearMonth,
     };
     use serde::Deserialize;
     use tower::ServiceExt;

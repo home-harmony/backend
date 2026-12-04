@@ -14,7 +14,7 @@
 //!
 //! # Examples
 //! ```
-//! use domain::value_objects::Email;
+//! use domain::family::Email;
 //!
 //! let email = Email::try_new("  Alice@Example.COM  ").unwrap();
 //! assert_eq!(email.into_inner(), "alice@example.com");

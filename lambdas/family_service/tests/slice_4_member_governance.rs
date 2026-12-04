@@ -10,8 +10,8 @@ use serde_json::json;
 
 use domain::{
     events::DomainEvent,
-    ports::FamilyRepository,
-    value_objects::{FamilyId, MemberId, Permission, Role, UserId},
+    family::FamilyRepository,
+    shared_kernel::{FamilyId, MemberId, Permission, Role, UserId},
 };
 use family_service::{AppState, build_router};
 use infrastructure::events::SpyPublisher;

@@ -2,13 +2,13 @@
 
 use chrono::{DateTime, Duration, Utc};
 
-use domain::entities::{Family, FamilyMember, FamilyParams, InviteToken};
 use domain::errors::DomainError;
 use domain::events::DomainEvent;
-use domain::value_objects::{
-    CurrencyCode, FamilyName, InviteTokenId, InviteTtl, MemberDisplayName, MemberId, Permission,
-    Relationship, Role, UserId,
+use domain::family::{
+    Family, FamilyMember, FamilyName, FamilyParams, InviteToken, InviteTtl, MemberDisplayName,
+    Relationship,
 };
+use domain::shared_kernel::{CurrencyCode, InviteTokenId, MemberId, Permission, Role, UserId};
 
 #[derive(Clone, Copy)]
 enum RolePolicyAction {
@@ -1031,7 +1031,7 @@ fn fm_30_create_invite_populates_hash_and_emits_hashed_event() {
         .create_invite_at(fx.owner_user_id, Role::Guest, perms.clone(), None, ttl, now)
         .unwrap();
 
-    let expected_hash = domain::value_objects::InviteTokenHash::from_token_id(invite.token());
+    let expected_hash = domain::family::InviteTokenHash::from_token_id(invite.token());
     assert_eq!(invite.token_hash(), &expected_hash);
     assert_eq!(events.len(), 1);
     match &events[0] {
@@ -1058,9 +1058,9 @@ fn fm_31_reconstituted_hashed_invite_verifies_presented_token() {
     let fx = build_fixture(FamilyGivenState::ActiveWithMember(Role::Member)).unwrap();
     let now = base_time() + Duration::hours(2);
     let presented = InviteTokenId::new_v4();
-    let invite = InviteToken::reconstitute_hashed(domain::entities::HashedInviteTokenParams {
-        id: domain::value_objects::InviteId::new_v4(),
-        token_hash: domain::value_objects::InviteTokenHash::from_token_id(presented),
+    let invite = InviteToken::reconstitute_hashed(domain::family::HashedInviteTokenParams {
+        id: domain::shared_kernel::InviteId::new_v4(),
+        token_hash: domain::family::InviteTokenHash::from_token_id(presented),
         family_id: fx.family.id(),
         role: Role::Guest,
         permissions: vec![Permission::ViewLoans],
@@ -1070,7 +1070,7 @@ fn fm_31_reconstituted_hashed_invite_verifies_presented_token() {
         expires_at: now + Duration::days(7),
         used: false,
     });
-    let mut fam = Family::reconstitute(domain::entities::FamilyParams {
+    let mut fam = Family::reconstitute(domain::family::FamilyParams {
         id: fx.family.id(),
         name: fx.family.name().clone(),
         home_currency: fx.family.home_currency().clone(),

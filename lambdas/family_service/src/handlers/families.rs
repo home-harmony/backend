@@ -11,10 +11,9 @@ use api::{
     response::{created, ok},
 };
 use domain::{
-    entities::Family,
     errors::DomainError,
-    ports::{EventPublisher, FamilyRepository, TokenScope},
-    value_objects::{CurrencyCode, FamilyId, FamilyName, MemberDisplayName, Role},
+    family::{Family, FamilyName, FamilyRepository, MemberDisplayName, TokenScope},
+    shared_kernel::{CurrencyCode, EventPublisher, FamilyId, Role},
 };
 
 use super::{load_family_or_not_found, parse_and_verify_path_family_id, publish_best_effort};

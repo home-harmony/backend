@@ -18,13 +18,16 @@ backend/
 ├── migrations/                 # Aurora DSQL SQL migration files (one DDL per file)
 ├── domain/                     # Pure domain logic — zero I/O dependencies
 │   ├── src/
-│   │   ├── entities/           # Aggregate roots (Family, FamilyMember, InviteToken)
-│   │   ├── value_objects/      # Immutable VOs (Money, CurrencyCode, FamilyName, MemberDisplayName, Email, Relationship, InviteTtl, Role, Permission, DomainAction, typed IDs)
-│   │   ├── events/             # Domain events emitted by aggregates
+│   │   ├── shared_kernel/      # Typed IDs, Money/PositiveMoney/SignedMoney, CurrencyCode, YearMonth, HexColor, Role/Permission/DomainAction, `EventPublisher`, `Updated<T>`
+│   │   ├── family/             # Family aggregate, members, invites, VOs (FamilyName, Email, Relationship, InviteTtl…) & family ports (`FamilyRepository`, `MembershipReader`)
+│   │   ├── accounts/           # PaymentAccount, AccountBalanceSnapshot, account VOs & ports (`LedgerMovement`, snapshot repos)
+│   │   ├── ledger/             # Category, Transaction, ledger VOs & ports (`AccountAccess`, repositories)
+│   │   ├── events/             # Domain events emitted by aggregates (wire format pinned by tests/event_wire_format.rs)
 │   │   ├── errors.rs           # Domain error types
-│   │   ├── ports.rs            # Pure RPITIT repository (`FamilyRepository::{find_by_id, list_for_user, insert_new, update}`, `MembershipReader`) & `EventPublisher` ports
-│   │   └── lib.rs
+│   │   └── lib.rs              # Dependency rule enforced by tests/module_boundaries.rs (ADR-0023)
 │   └── tests/
+│       ├── event_wire_format.rs # Golden JSON for every DomainEvent (published wire contract)
+│       ├── module_boundaries.rs # Bounded-context import rule (ADR-0023)
 │       ├── fm_family_rbac.rs   # Blind spec tests for FM-01..FM-27
 │       ├── spec_traceability.rs # Spec <-> test governance gate (ADR-0019)
 │       └── vo_value_objects.rs # Blind spec tests for VO-01..VO-10

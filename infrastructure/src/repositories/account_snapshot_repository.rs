@@ -11,13 +11,13 @@ use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, types::Decimal};
 use uuid::Uuid;
 
 use domain::{
-    entities::{AccountBalanceSnapshot, AccountBalanceSnapshotParams, WATERMARK_LAG},
-    errors::DomainError,
-    ports::{
-        AccountSnapshotRepository, BalanceInputs, LedgerMovement, RebuildInputs, RebuildScope,
-        StaleSnapshotAccount,
+    accounts::{
+        AccountBalanceSnapshot, AccountBalanceSnapshotParams, AccountSnapshotRepository,
+        BalanceInputs, LedgerMovement, RebuildInputs, RebuildScope, StaleSnapshotAccount,
+        WATERMARK_LAG,
     },
-    value_objects::{
+    errors::DomainError,
+    shared_kernel::{
         AccountId, CurrencyCode, FamilyId, PositiveMoney, SignedMoney, SnapshotId, YearMonth,
     },
 };

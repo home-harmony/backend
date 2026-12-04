@@ -11,7 +11,7 @@
 //! # Examples
 //!
 //! ```
-//! use domain::value_objects::{CurrencyCode, Money};
+//! use domain::shared_kernel::{CurrencyCode, Money};
 //! use rust_decimal_macros::dec;
 //!
 //! let price = Money::new(dec!(42.50), CurrencyCode::try_new("USD").unwrap()).unwrap();
@@ -26,10 +26,8 @@ use std::fmt;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    errors::DomainError,
-    value_objects::{CurrencyCode, PositiveMoney},
-};
+use super::{currency_code::CurrencyCode, positive_money::PositiveMoney};
+use crate::errors::DomainError;
 
 /// A monetary amount with an associated currency.
 ///

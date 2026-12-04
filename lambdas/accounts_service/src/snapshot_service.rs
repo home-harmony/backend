@@ -5,13 +5,13 @@
 use chrono::{DateTime, Utc};
 
 use domain::{
-    entities::{
-        AccountBalanceSnapshot, PaymentAccount, compute_snapshots_forward, ensure_month_closed,
+    accounts::{
+        AccountBalanceSnapshot, AccountSnapshotRepository, PaymentAccount,
+        PaymentAccountRepository, RebuildScope, compute_snapshots_forward, ensure_month_closed,
     },
     errors::DomainError,
     events::DomainEvent,
-    ports::{AccountSnapshotRepository, EventPublisher, PaymentAccountRepository, RebuildScope},
-    value_objects::{AccountId, FamilyId, YearMonth},
+    shared_kernel::{AccountId, EventPublisher, FamilyId, YearMonth},
 };
 
 use crate::handlers::publish_best_effort;

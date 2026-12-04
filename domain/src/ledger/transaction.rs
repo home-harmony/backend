@@ -31,15 +31,21 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use super::{
+    category::Category,
+    ports::AccountAccess,
+    value_objects::{CategoryKind, Tag, TransactionDescription, TransactionKind},
+};
 use crate::{
-    entities::Category,
+    accounts::value_objects::AccountKind,
     errors::DomainError,
     events::DomainEvent,
-    ports::AccountAccess,
-    value_objects::{
-        AccountId, AccountKind, CategoryId, CategoryKind, CurrencyCode, DomainAction, FamilyId,
-        MemberId, Permission, PositiveMoney, Role, SignedMoney, Tag, TransactionDescription,
-        TransactionId, TransactionKind,
+    shared_kernel::{
+        authz::{DomainAction, Permission, Role},
+        currency_code::CurrencyCode,
+        ids::{AccountId, CategoryId, FamilyId, MemberId, TransactionId},
+        positive_money::PositiveMoney,
+        signed_money::SignedMoney,
     },
 };
 

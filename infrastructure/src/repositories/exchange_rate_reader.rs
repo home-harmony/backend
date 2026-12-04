@@ -2,7 +2,7 @@
 
 use sqlx::{PgPool, types::Decimal};
 
-use domain::{errors::DomainError, ports::ExchangeRateReader, value_objects::CurrencyCode};
+use domain::{errors::DomainError, ledger::ExchangeRateReader, shared_kernel::CurrencyCode};
 
 const SELECT_LATEST_RATE_SQL: &str = "\
     SELECT rate \

@@ -13,9 +13,9 @@ use api::{
     response::ok,
 };
 use domain::{
+    accounts::{AccountSnapshotRepository, PaymentAccountRepository},
     errors::DomainError,
-    ports::{AccountSnapshotRepository, PaymentAccountRepository},
-    value_objects::{AccountId, YearMonth},
+    shared_kernel::{AccountId, YearMonth},
 };
 use infrastructure::db::pagination::{Page, PageCursor, PageLimit};
 
@@ -92,7 +92,7 @@ where
 }
 
 fn build_snapshot_page(
-    rows: Vec<domain::entities::AccountBalanceSnapshot>,
+    rows: Vec<domain::accounts::AccountBalanceSnapshot>,
     limit: PageLimit,
 ) -> Page<AccountSnapshotResponse> {
     let page = Page::from_limited_query_result(rows, limit, |s| {

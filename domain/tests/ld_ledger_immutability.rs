@@ -7,19 +7,19 @@ use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
-use domain::entities::{
-    AmendTransactionParams, AmendedPair, Category, CategoryParams, CreateCategoryParams,
-    RecordCashWithdrawalParams, RecordExpenseParams, RecordIncomeParams, RecordTransferParams,
-    Transaction, TransactionCapabilities, TransactionIdempotencyPayload, TransactionParams,
-    UpdateCategoryParams, derive_reversal_idempotency_key,
-};
+use domain::accounts::AccountKind;
 use domain::errors::DomainError;
 use domain::events::DomainEvent;
-use domain::ports::AccountAccess;
-use domain::value_objects::{
-    AccountId, AccountKind, CategoryIcon, CategoryId, CategoryKind, CategoryName, CurrencyCode,
-    FamilyId, HexColor, MemberId, Permission, PositiveMoney, Role, SignedMoney, Tag,
-    TransactionDescription, TransactionId, TransactionKind,
+use domain::ledger::{
+    AccountAccess, AmendTransactionParams, AmendedPair, Category, CategoryIcon, CategoryKind,
+    CategoryName, CategoryParams, CreateCategoryParams, RecordCashWithdrawalParams,
+    RecordExpenseParams, RecordIncomeParams, RecordTransferParams, Tag, Transaction,
+    TransactionCapabilities, TransactionDescription, TransactionIdempotencyPayload,
+    TransactionKind, TransactionParams, UpdateCategoryParams, derive_reversal_idempotency_key,
+};
+use domain::shared_kernel::{
+    AccountId, CategoryId, CurrencyCode, FamilyId, HexColor, MemberId, Permission, PositiveMoney,
+    Role, SignedMoney, TransactionId,
 };
 
 #[derive(Debug)]

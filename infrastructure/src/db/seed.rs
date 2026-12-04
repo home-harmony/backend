@@ -12,7 +12,8 @@ use aurora_dsql_sqlx_connector::{OCCRetryConfig, retry_on_occ};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use domain::value_objects::{CategoryIcon, CategoryKind, CategoryName, HexColor};
+use domain::ledger::{CategoryIcon, CategoryKind, CategoryName};
+use domain::shared_kernel::HexColor;
 
 const MEMBERS_ROLE_CHECK: &str = "family_members_role_check";
 const INVITES_ROLE_CHECK: &str = "family_invite_tokens_role_check";

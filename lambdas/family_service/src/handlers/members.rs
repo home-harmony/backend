@@ -12,8 +12,8 @@ use api::{
 };
 use domain::{
     errors::DomainError,
-    ports::{EventPublisher, FamilyRepository, TokenScope},
-    value_objects::{FamilyId, InviteTtl, MemberDisplayName, MemberId, Relationship},
+    family::{FamilyRepository, InviteTtl, MemberDisplayName, Relationship, TokenScope},
+    shared_kernel::{EventPublisher, FamilyId, MemberId},
 };
 
 use super::{

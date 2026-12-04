@@ -12,10 +12,9 @@ use api::{
     response::{no_store_cache_layer, nosniff_layer},
 };
 use domain::{
-    ports::{
-        AccountSnapshotRepository, EventPublisher, MembershipReader, PaymentAccountRepository,
-    },
-    value_objects::{DomainAction, Permission},
+    accounts::{AccountSnapshotRepository, PaymentAccountRepository},
+    family::MembershipReader,
+    shared_kernel::{DomainAction, EventPublisher, Permission},
 };
 
 use crate::{app_state::AppState, handlers};

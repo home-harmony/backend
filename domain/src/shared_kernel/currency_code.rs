@@ -12,7 +12,7 @@ use crate::errors::DomainError;
 ///
 /// # Examples
 /// ```
-/// use domain::value_objects::CurrencyCode;
+/// use domain::shared_kernel::CurrencyCode;
 ///
 /// let usd = CurrencyCode::try_new("USD").unwrap();
 /// let eur = CurrencyCode::try_new("EUR").unwrap();

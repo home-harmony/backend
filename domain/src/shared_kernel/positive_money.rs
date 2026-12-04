@@ -8,10 +8,8 @@ use std::fmt;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    errors::DomainError,
-    value_objects::{CurrencyCode, Money},
-};
+use super::{currency_code::CurrencyCode, money::Money};
+use crate::errors::DomainError;
 
 /// A strictly positive (`> 0`) monetary amount with an associated [`CurrencyCode`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

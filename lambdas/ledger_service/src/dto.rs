@@ -5,11 +5,13 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use domain::{
-    entities::{Category, Transaction},
-    value_objects::{
-        AccountId, CategoryIcon, CategoryId, CategoryKind, CategoryName, FamilyId, HexColor,
-        MemberId, PositiveMoney, SignedMoney, Tag, TransactionDescription, TransactionId,
-        TransactionKind,
+    ledger::{
+        Category, CategoryIcon, CategoryKind, CategoryName, Tag, Transaction,
+        TransactionDescription, TransactionKind,
+    },
+    shared_kernel::{
+        AccountId, CategoryId, FamilyId, HexColor, MemberId, PositiveMoney, SignedMoney,
+        TransactionId,
     },
 };
 

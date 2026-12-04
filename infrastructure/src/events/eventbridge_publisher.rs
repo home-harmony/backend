@@ -1,4 +1,4 @@
-//! Amazon EventBridge adapter implementing [`domain::ports::EventPublisher`].
+//! Amazon EventBridge adapter implementing [`domain::shared_kernel::EventPublisher`].
 
 use anyhow::{Context, Result, bail};
 use aws_config::BehaviorVersion;
@@ -7,7 +7,7 @@ use aws_sdk_eventbridge::{
     types::PutEventsRequestEntry,
 };
 
-use domain::{errors::DomainError, events::DomainEvent, ports::EventPublisher};
+use domain::{errors::DomainError, events::DomainEvent, shared_kernel::EventPublisher};
 
 const EVENTBRIDGE_MAX_BATCH_SIZE: usize = 10;
 
@@ -129,7 +129,8 @@ mod tests {
     use aws_sdk_eventbridge::types::PutEventsResultEntry;
     use chrono::Utc;
 
-    use domain::value_objects::{CurrencyCode, FamilyId, FamilyName, MemberId, Role, UserId};
+    use domain::family::FamilyName;
+    use domain::shared_kernel::{CurrencyCode, FamilyId, MemberId, Role, UserId};
 
     use super::*;
 

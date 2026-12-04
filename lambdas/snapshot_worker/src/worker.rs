@@ -11,11 +11,12 @@ use tracing::{error, info, warn};
 
 use accounts_service::rebuild_account_snapshots;
 use domain::{
-    entities::AccountBalanceSnapshot,
+    accounts::{
+        AccountBalanceSnapshot, AccountSnapshotRepository, PaymentAccountRepository, RebuildScope,
+    },
     errors::DomainError,
     events::DomainEvent,
-    ports::{AccountSnapshotRepository, EventPublisher, PaymentAccountRepository, RebuildScope},
-    value_objects::YearMonth,
+    shared_kernel::{EventPublisher, YearMonth},
 };
 
 use crate::targets::{AccountKey, affected_accounts, merge_earliest};
