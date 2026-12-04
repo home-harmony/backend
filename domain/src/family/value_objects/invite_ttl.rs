@@ -6,7 +6,7 @@
 //!
 //! # Examples
 //! ```
-//! use domain::value_objects::{InviteTtl, MAX_INVITE_TTL_SECONDS};
+//! use domain::family::{InviteTtl, MAX_INVITE_TTL_SECONDS};
 //!
 //! let ttl = InviteTtl::from_hours(48).unwrap();
 //! assert_eq!(ttl.into_inner(), 48 * 3_600);

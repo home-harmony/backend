@@ -6,11 +6,12 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use domain::{
-    entities::{Category, CategoryParams},
     errors::DomainError,
     events::DomainEvent,
-    ports::{CategoryRepository, Updated},
-    value_objects::{CategoryIcon, CategoryId, CategoryKind, CategoryName, FamilyId, HexColor},
+    ledger::{
+        Category, CategoryIcon, CategoryKind, CategoryName, CategoryParams, CategoryRepository,
+    },
+    shared_kernel::{CategoryId, FamilyId, HexColor, Updated},
 };
 
 const LIST_BY_KIND_ALL_SQL: &str = "\

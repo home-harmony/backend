@@ -4,7 +4,7 @@ use aws_sdk_cognitoidentityprovider::{
     Client,
     types::{ProviderUserIdentifierType, UserStatusType, UserType},
 };
-use domain::value_objects::Email;
+use domain::family::Email;
 
 use crate::policy::{
     CognitoIdentityAdmin, ExistingCognitoUser, PreSignUpError, google_provider_name,

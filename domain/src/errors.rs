@@ -4,18 +4,22 @@ use rust_decimal::Decimal;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::value_objects::{
-    AccountId, AccountKind, CategoryId, CurrencyCode, FamilyId, MemberId, Role, TransactionId,
-    UserId, YearMonth,
+use crate::accounts::value_objects::{
+    AccountKind,
     account_fields::{AccountNameError, BankNameError, LastFourError},
+};
+use crate::family::value_objects::{
+    email::EmailError, family_name::FamilyNameError, invite_ttl::InviteTtlError,
+    member_display_name::MemberDisplayNameError, relationship::RelationshipError,
+};
+use crate::ledger::value_objects::ledger_fields::{
+    CategoryIconError, CategoryNameError, TagError, TransactionDescriptionError,
+};
+use crate::shared_kernel::{
+    CurrencyCode, Role, YearMonth,
     currency_code::CurrencyCodeError,
-    email::EmailError,
-    family_name::FamilyNameError,
     hex_color::HexColorError,
-    invite_ttl::InviteTtlError,
-    ledger_fields::{CategoryIconError, CategoryNameError, TagError, TransactionDescriptionError},
-    member_display_name::MemberDisplayNameError,
-    relationship::RelationshipError,
+    ids::{AccountId, CategoryId, FamilyId, MemberId, TransactionId, UserId},
 };
 
 /// Errors that can occur within the domain layer.

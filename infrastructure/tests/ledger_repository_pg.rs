@@ -15,24 +15,24 @@ use testcontainers_modules::{
 use uuid::Uuid;
 
 use domain::{
-    entities::{
-        AmendTransactionParams, AmendedPair, Category, CategoryParams, CreateCategoryParams,
-        Family, PaymentAccount, RecordCashWithdrawalParams, RecordExpenseParams,
-        RecordIncomeParams, RecordTransferParams, RegisterAccountParams, Transaction,
-        TransactionIdempotencyPayload, UpdateCategoryParams,
+    accounts::{
+        AccountKind, AccountName, PaymentAccount, PaymentAccountRepository, RegisterAccountParams,
     },
     errors::DomainError,
     events::DomainEvent,
-    ports::{
-        AccountAccessReader, AmendOutcome, CategoryRepository, ExchangeRateReader,
-        FamilyCurrencyReader, FamilyRepository, ListedTransaction, PaymentAccountRepository,
-        RecordOutcome, TransactionListFilter, TransactionRepository,
+    family::{Family, FamilyName, FamilyRepository, InviteTtl, MemberDisplayName},
+    ledger::{
+        AccountAccessReader, AmendOutcome, AmendTransactionParams, AmendedPair, Category,
+        CategoryIcon, CategoryKind, CategoryName, CategoryParams, CategoryRepository,
+        CreateCategoryParams, ExchangeRateReader, FamilyCurrencyReader, ListedTransaction,
+        RecordCashWithdrawalParams, RecordExpenseParams, RecordIncomeParams, RecordOutcome,
+        RecordTransferParams, Tag, Transaction, TransactionDescription,
+        TransactionIdempotencyPayload, TransactionKind, TransactionListFilter,
+        TransactionRepository, UpdateCategoryParams,
     },
-    value_objects::{
-        AccountId, AccountKind, AccountName, CategoryIcon, CategoryId, CategoryKind, CategoryName,
-        CurrencyCode, FamilyId, FamilyName, HexColor, InviteTtl, MemberDisplayName, MemberId,
-        PositiveMoney, Role, SignedMoney, Tag, TransactionDescription, TransactionId,
-        TransactionKind, UserId,
+    shared_kernel::{
+        AccountId, CategoryId, CurrencyCode, FamilyId, HexColor, MemberId, PositiveMoney, Role,
+        SignedMoney, TransactionId, UserId,
     },
 };
 use infrastructure::{
@@ -1804,7 +1804,7 @@ async fn record_income(
     let amount = PositiveMoney::new(amount_val, CurrencyCode::try_new("USD")?)?;
     let expected = TransactionIdempotencyPayload {
         recorded_by: fam.owner_member_id,
-        kind: domain::value_objects::TransactionKind::Income,
+        kind: domain::ledger::TransactionKind::Income,
         amount: amount.clone(),
         destination_amount: None,
         source_account_id: None,
@@ -1898,7 +1898,7 @@ async fn record_expense_raw(
     let desc = Some(TransactionDescription::try_new("Trader Joes")?);
     let expected = TransactionIdempotencyPayload {
         recorded_by: fam.owner_member_id,
-        kind: domain::value_objects::TransactionKind::Expense,
+        kind: domain::ledger::TransactionKind::Expense,
         amount: amount.clone(),
         destination_amount: None,
         source_account_id: Some(source_id),
@@ -1960,7 +1960,7 @@ async fn record_transfer(
     let amount = PositiveMoney::new(amount_val, CurrencyCode::try_new("USD")?)?;
     let expected = TransactionIdempotencyPayload {
         recorded_by: fam.owner_member_id,
-        kind: domain::value_objects::TransactionKind::Transfer,
+        kind: domain::ledger::TransactionKind::Transfer,
         amount: amount.clone(),
         destination_amount: None,
         source_account_id: Some(source_id),
@@ -2035,7 +2035,7 @@ async fn record_cash_withdrawal(
     let amount = PositiveMoney::new(amount_val, CurrencyCode::try_new("USD")?)?;
     let expected = TransactionIdempotencyPayload {
         recorded_by: fam.owner_member_id,
-        kind: domain::value_objects::TransactionKind::CashWithdrawal,
+        kind: domain::ledger::TransactionKind::CashWithdrawal,
         amount: amount.clone(),
         destination_amount: None,
         source_account_id: Some(source_id),

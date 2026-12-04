@@ -5,10 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use rust_decimal::Decimal;
 
 use domain::{
-    entities::Transaction,
     errors::DomainError,
-    ports::{ExchangeRateReader, FamilyCurrencyReader},
-    value_objects::{CurrencyCode, FamilyId},
+    ledger::{ExchangeRateReader, FamilyCurrencyReader, Transaction},
+    shared_kernel::{CurrencyCode, FamilyId},
 };
 
 use crate::dto::TransactionResponse;

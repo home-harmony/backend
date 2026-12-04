@@ -1,0 +1,25 @@
+//! Ledger Core bounded context: immutable `Transaction`s (record, amend, soft-delete),
+//! `Category` taxonomy, ledger value objects and ports.
+//!
+//! Dependency rule: `ledger` imports `shared_kernel` and `accounts` only.
+
+pub mod category;
+pub mod ports;
+pub mod transaction;
+pub mod value_objects;
+
+pub use category::{Category, CategoryParams, CreateCategoryParams, UpdateCategoryParams};
+pub use ports::{
+    AccountAccess, AccountAccessReader, AmendOutcome, CategoryRepository, ExchangeRateReader,
+    FamilyCurrencyReader, ListedTransaction, MutationTargetState, RecordOutcome,
+    RecordTransactionContext, TransactionListFilter, TransactionRepository,
+};
+pub use transaction::{
+    AmendTransactionParams, AmendedPair, RecordCashWithdrawalParams, RecordExpenseParams,
+    RecordIncomeParams, RecordTransferParams, Transaction, TransactionCapabilities,
+    TransactionIdempotencyPayload, TransactionParams, derive_reversal_idempotency_key,
+};
+pub use value_objects::{
+    CategoryIcon, CategoryKind, CategoryName, MAX_TAGS_PER_TRANSACTION, Tag,
+    TransactionDescription, TransactionKind, validate_tags,
+};

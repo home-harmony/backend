@@ -8,7 +8,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{errors::DomainError, value_objects::InviteTokenId};
+use crate::{errors::DomainError, shared_kernel::ids::InviteTokenId};
 
 const SHA256_HEX_LEN: usize = 64;
 

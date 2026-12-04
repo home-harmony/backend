@@ -8,19 +8,17 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use domain::{
-    entities::{
-        Family, FamilyMember, FamilyMemberParams, FamilyParams, HashedInviteTokenParams,
-        InviteToken,
-    },
     errors::DomainError,
     events::DomainEvent,
-    ports::{
-        FamilyCurrencyReader, FamilyRepository, FamilySummary, MemberAccess, MemberSummary,
-        MembershipReader, TokenScope, Updated, UserFamilySummary,
+    family::{
+        Family, FamilyMember, FamilyMemberParams, FamilyName, FamilyParams, FamilyRepository,
+        FamilySummary, HashedInviteTokenParams, InviteToken, InviteTokenHash, MemberAccess,
+        MemberDisplayName, MemberSummary, MembershipReader, Relationship, TokenScope,
+        UserFamilySummary,
     },
-    value_objects::{
-        CurrencyCode, FamilyId, FamilyName, InviteId, InviteTokenHash, MemberDisplayName, MemberId,
-        Permission, Relationship, Role, UserId,
+    ledger::FamilyCurrencyReader,
+    shared_kernel::{
+        CurrencyCode, FamilyId, InviteId, MemberId, Permission, Role, Updated, UserId,
     },
 };
 

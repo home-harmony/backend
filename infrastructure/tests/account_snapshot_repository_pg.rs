@@ -15,21 +15,21 @@ use testcontainers_modules::{
 use uuid::Uuid;
 
 use domain::{
-    entities::{
-        AccountBalanceSnapshot, AmendTransactionParams, AmendedPair, Family, PaymentAccount,
-        RecordExpenseParams, RecordIncomeParams, RecordTransferParams, RegisterAccountParams,
-        Transaction, TransactionIdempotencyPayload, compute_snapshots_forward,
-        derive_current_balance,
+    accounts::{
+        AccountBalanceSnapshot, AccountKind, AccountName, AccountSnapshotRepository,
+        PaymentAccount, PaymentAccountRepository, RebuildScope, RegisterAccountParams,
+        compute_snapshots_forward, derive_current_balance,
     },
     errors::DomainError,
-    ports::{
-        AccountSnapshotRepository, AmendOutcome, FamilyRepository, PaymentAccountRepository,
-        RebuildScope, RecordOutcome, TransactionRepository,
+    family::{Family, FamilyName, FamilyRepository, MemberDisplayName},
+    ledger::{
+        AmendOutcome, AmendTransactionParams, AmendedPair, RecordExpenseParams, RecordIncomeParams,
+        RecordOutcome, RecordTransferParams, Transaction, TransactionIdempotencyPayload,
+        TransactionKind, TransactionRepository,
     },
-    value_objects::{
-        AccountId, AccountKind, AccountName, CategoryId, CurrencyCode, FamilyId, FamilyName,
-        MemberDisplayName, MemberId, PositiveMoney, Role, SignedMoney, TransactionId,
-        TransactionKind, UserId, YearMonth,
+    shared_kernel::{
+        AccountId, CategoryId, CurrencyCode, FamilyId, MemberId, PositiveMoney, Role, SignedMoney,
+        TransactionId, UserId, YearMonth,
     },
 };
 use infrastructure::{

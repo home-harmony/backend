@@ -9,10 +9,12 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::value_objects::{
-    AccountId, AccountKind, CategoryId, CurrencyCode, FamilyId, FamilyName, InviteId,
-    InviteTokenHash, MemberId, Permission, PositiveMoney, Role, SignedMoney, SnapshotId,
-    TransactionId, TransactionKind, UserId, YearMonth,
+use crate::accounts::AccountKind;
+use crate::family::value_objects::{FamilyName, InviteTokenHash};
+use crate::ledger::TransactionKind;
+use crate::shared_kernel::{
+    CurrencyCode, Permission, PositiveMoney, Role, SignedMoney, YearMonth,
+    ids::{AccountId, CategoryId, FamilyId, InviteId, MemberId, SnapshotId, TransactionId, UserId},
 };
 
 /// All domain events emitted across all bounded contexts.
@@ -278,7 +280,7 @@ mod tests {
                     family_id,
                     invite_id: InviteId::new_v4(),
                     invite_token_hash: InviteTokenHash::from_token_id(
-                        crate::value_objects::InviteTokenId::new_v4(),
+                        crate::shared_kernel::InviteTokenId::new_v4(),
                     ),
                     role: Role::Member,
                     permissions: vec![],

@@ -23,20 +23,18 @@ use tower::ServiceExt;
 use accounts_service::{AppState, build_router};
 use chrono::{DateTime, Utc};
 use domain::{
-    entities::{
-        AccountBalanceSnapshot, AccountBalanceSnapshotParams, PaymentAccount,
-        RegisterAccountParams, WATERMARK_LAG,
+    accounts::{
+        AccountBalanceSnapshot, AccountBalanceSnapshotParams, AccountKind, AccountName,
+        AccountSnapshotRepository, BalanceInputs, BankName, LastFour, LedgerMovement,
+        PaymentAccount, PaymentAccountRepository, RebuildInputs, RebuildScope,
+        RegisterAccountParams, StaleSnapshotAccount, WATERMARK_LAG,
     },
     errors::DomainError,
     events::DomainEvent,
-    ports::{
-        AccountSnapshotRepository, BalanceInputs, LedgerMovement, MemberAccess, MembershipReader,
-        PaymentAccountRepository, RebuildInputs, RebuildScope, StaleSnapshotAccount, Updated,
-    },
-    value_objects::{
-        AccountId, AccountKind, AccountName, BankName, CurrencyCode, FamilyId, HexColor, LastFour,
-        MemberId, Money, Permission, PositiveMoney, Role, SignedMoney, SnapshotId, UserId,
-        YearMonth,
+    family::{MemberAccess, MembershipReader},
+    shared_kernel::{
+        AccountId, CurrencyCode, FamilyId, HexColor, MemberId, Money, Permission, PositiveMoney,
+        Role, SignedMoney, SnapshotId, Updated, UserId, YearMonth,
     },
 };
 use infrastructure::events::SpyPublisher;

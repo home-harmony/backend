@@ -8,9 +8,10 @@ use serde_json::{Value, json};
 
 use domain::{
     events::DomainEvent,
-    value_objects::{
+    ledger::TransactionKind,
+    shared_kernel::{
         AccountId, CategoryId, CurrencyCode, FamilyId, MemberId, PositiveMoney, TransactionId,
-        TransactionKind, YearMonth,
+        YearMonth,
     },
 };
 use snapshot_worker::{
@@ -101,7 +102,7 @@ fn parse_input_distinguishes_scheduler_jobs_from_sqs_batches() {
     assert!(matches!(
         close,
         Some(WorkerInput::Job(ScheduledJob {
-            job: JobKind::MonthEndClose∏
+            job: JobKind::MonthEndClose
         }))
     ));
     assert!(parse_input(json!({ "job": "unknown" })).is_err());

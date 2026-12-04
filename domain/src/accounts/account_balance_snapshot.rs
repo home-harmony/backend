@@ -17,12 +17,16 @@
 use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::{payment_account::PaymentAccount, ports::LedgerMovement};
 use crate::{
-    entities::PaymentAccount,
     errors::DomainError,
     events::DomainEvent,
-    ports::LedgerMovement,
-    value_objects::{AccountId, CurrencyCode, FamilyId, SignedMoney, SnapshotId, YearMonth},
+    shared_kernel::{
+        currency_code::CurrencyCode,
+        ids::{AccountId, FamilyId, SnapshotId},
+        signed_money::SignedMoney,
+        year_month::YearMonth,
+    },
 };
 
 /// Minimum distance between a month end and `now` before that month may be snapshotted, and
@@ -328,8 +332,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        entities::PaymentAccountParams,
-        value_objects::{AccountKind, AccountName, MemberId, PositiveMoney},
+        accounts::{
+            payment_account::PaymentAccountParams,
+            value_objects::{AccountKind, AccountName},
+        },
+        shared_kernel::{ids::MemberId, positive_money::PositiveMoney},
     };
 
     fn currency(code: &str) -> CurrencyCode {

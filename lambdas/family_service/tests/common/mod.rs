@@ -23,16 +23,15 @@ use tokio::sync::Mutex;
 use tower::ServiceExt;
 
 use domain::{
-    entities::{Family, FamilyMember, FamilyParams},
     errors::DomainError,
     events::DomainEvent,
-    ports::{
-        FamilyRepository, FamilySummary, MemberAccess, MemberSummary, MembershipReader, TokenScope,
-        Updated, UserFamilySummary,
+    family::{
+        Family, FamilyMember, FamilyName, FamilyParams, FamilyRepository, FamilySummary, InviteTtl,
+        MemberAccess, MemberDisplayName, MemberSummary, MembershipReader, Relationship, TokenScope,
+        UserFamilySummary,
     },
-    value_objects::{
-        CurrencyCode, FamilyId, FamilyName, InviteTokenId, InviteTtl, MemberDisplayName, MemberId,
-        Permission, Relationship, Role, UserId,
+    shared_kernel::{
+        CurrencyCode, FamilyId, InviteTokenId, MemberId, Permission, Role, Updated, UserId,
     },
 };
 use family_service::{AppState, build_router};

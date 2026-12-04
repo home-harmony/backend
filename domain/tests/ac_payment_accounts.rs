@@ -4,16 +4,16 @@
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
 
-use domain::entities::{
-    AccountBalanceSnapshot, AccountBalanceSnapshotParams, PaymentAccount, PaymentAccountParams,
-    RegisterAccountParams, UpdateAccountParams, compute_snapshots_forward, derive_current_balance,
+use domain::accounts::{
+    AccountBalanceSnapshot, AccountBalanceSnapshotParams, AccountKind, AccountName, BankName,
+    LastFour, LedgerMovement, PaymentAccount, PaymentAccountParams, RegisterAccountParams,
+    UpdateAccountParams, compute_snapshots_forward, derive_current_balance,
 };
 use domain::errors::DomainError;
 use domain::events::DomainEvent;
-use domain::ports::LedgerMovement;
-use domain::value_objects::{
-    AccountId, AccountKind, AccountName, BankName, CurrencyCode, FamilyId, HexColor, LastFour,
-    MemberId, Money, Permission, PositiveMoney, Role, SignedMoney, SnapshotId, YearMonth,
+use domain::shared_kernel::{
+    AccountId, CurrencyCode, FamilyId, HexColor, MemberId, Money, Permission, PositiveMoney, Role,
+    SignedMoney, SnapshotId, YearMonth,
 };
 
 struct CallerSpec {

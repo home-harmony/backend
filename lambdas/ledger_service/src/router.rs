@@ -12,11 +12,9 @@ use api::{
     response::{no_store_cache_layer, nosniff_layer},
 };
 use domain::{
-    ports::{
-        CategoryRepository, EventPublisher, ExchangeRateReader, FamilyCurrencyReader,
-        MembershipReader, TransactionRepository,
-    },
-    value_objects::{DomainAction, Permission},
+    family::MembershipReader,
+    ledger::{CategoryRepository, ExchangeRateReader, FamilyCurrencyReader, TransactionRepository},
+    shared_kernel::{DomainAction, EventPublisher, Permission},
 };
 
 use crate::{app_state::AppState, handlers};

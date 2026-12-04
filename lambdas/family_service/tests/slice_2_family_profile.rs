@@ -14,11 +14,8 @@ use tower::{ServiceBuilder, ServiceExt};
 
 use api::auth::strip_apigw_stage_prefix;
 use domain::{
-    entities::Family,
-    ports::FamilyRepository,
-    value_objects::{
-        CurrencyCode, FamilyId, FamilyName, InviteTtl, MemberDisplayName, Role, UserId,
-    },
+    family::{Family, FamilyName, FamilyRepository, InviteTtl, MemberDisplayName},
+    shared_kernel::{CurrencyCode, FamilyId, Role, UserId},
 };
 use family_service::{AppState, build_router};
 use infrastructure::events::SpyPublisher;

@@ -21,10 +21,10 @@ use common::{
     test_app_with_ledger,
 };
 use domain::{
+    accounts::{AccountKind, RebuildScope},
     errors::DomainError,
     events::DomainEvent,
-    ports::RebuildScope,
-    value_objects::{AccountId, AccountKind, MemberId, YearMonth},
+    shared_kernel::{AccountId, MemberId, YearMonth},
 };
 use infrastructure::{db::pagination::PageCursor, events::SpyPublisher};
 

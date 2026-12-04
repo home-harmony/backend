@@ -29,20 +29,20 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use domain::{
-    entities::{
-        AmendedPair, Category, CategoryParams, CreateCategoryParams, Transaction,
-        TransactionIdempotencyPayload, derive_reversal_idempotency_key,
-    },
+    accounts::AccountKind,
     errors::DomainError,
     events::DomainEvent,
-    ports::{
-        AccountAccess, AmendOutcome, CategoryRepository, ExchangeRateReader, FamilyCurrencyReader,
-        ListedTransaction, MemberAccess, MembershipReader, MutationTargetState, RecordOutcome,
-        RecordTransactionContext, TransactionListFilter, TransactionRepository, Updated,
+    family::{MemberAccess, MembershipReader},
+    ledger::{
+        AccountAccess, AmendOutcome, AmendedPair, Category, CategoryIcon, CategoryKind,
+        CategoryName, CategoryParams, CategoryRepository, CreateCategoryParams, ExchangeRateReader,
+        FamilyCurrencyReader, ListedTransaction, MutationTargetState, RecordOutcome,
+        RecordTransactionContext, Transaction, TransactionIdempotencyPayload, TransactionKind,
+        TransactionListFilter, TransactionRepository, derive_reversal_idempotency_key,
     },
-    value_objects::{
-        AccountId, AccountKind, CategoryIcon, CategoryId, CategoryKind, CategoryName, CurrencyCode,
-        FamilyId, HexColor, MemberId, Permission, Role, TransactionId, TransactionKind, UserId,
+    shared_kernel::{
+        AccountId, CategoryId, CurrencyCode, FamilyId, HexColor, MemberId, Permission, Role,
+        TransactionId, Updated, UserId,
     },
 };
 use infrastructure::events::SpyPublisher;

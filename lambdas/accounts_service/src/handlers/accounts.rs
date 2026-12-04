@@ -13,17 +13,17 @@ use api::{
     response::{created, no_content, ok},
 };
 use domain::{
-    entities::{
-        PaymentAccount, RegisterAccountParams, UpdateAccountParams, derive_current_balance,
+    accounts::{
+        AccountName, AccountSnapshotRepository, BankName, LastFour, PaymentAccount,
+        PaymentAccountRepository, RegisterAccountParams, UpdateAccountParams,
+        derive_current_balance,
     },
     errors::DomainError,
     events::DomainEvent,
-    ports::{
-        AccountSnapshotRepository, EventPublisher, MembershipReader, PaymentAccountRepository,
-    },
-    value_objects::{
-        AccountId, AccountName, BankName, CurrencyCode, FamilyId, HexColor, LastFour, MemberId,
-        Money, Role, SignedMoney,
+    family::MembershipReader,
+    shared_kernel::{
+        AccountId, CurrencyCode, EventPublisher, FamilyId, HexColor, MemberId, Money, Role,
+        SignedMoney,
     },
 };
 

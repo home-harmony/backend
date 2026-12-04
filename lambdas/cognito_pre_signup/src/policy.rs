@@ -2,7 +2,7 @@
 
 use std::future::Future;
 
-use domain::value_objects::Email;
+use domain::family::Email;
 
 const GOOGLE_PROVIDER_NAME: &str = "Google";
 const GOOGLE_USERNAME_PREFIX: &str = "Google_";

@@ -14,12 +14,17 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::value_objects::{AccountKind, AccountName, BankName, LastFour};
 use crate::{
     errors::DomainError,
     events::DomainEvent,
-    value_objects::{
-        AccountId, AccountKind, AccountName, BankName, CurrencyCode, DomainAction, FamilyId,
-        HexColor, LastFour, MemberId, Money, Permission, Role, SignedMoney,
+    shared_kernel::{
+        authz::{DomainAction, Permission, Role},
+        currency_code::CurrencyCode,
+        hex_color::HexColor,
+        ids::{AccountId, FamilyId, MemberId},
+        money::Money,
+        signed_money::SignedMoney,
     },
 };
 

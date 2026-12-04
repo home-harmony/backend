@@ -7,6 +7,7 @@
 ## 1. Hexagonal Crate Boundaries, Deep Modules & Ports
 
 - **Pure Domain (`domain/`)**: Zero SQL (`sqlx`), HTTP (`axum`), filesystem, or AWS SDK dependencies.
+- **Bounded-Context Modules in `domain/` (ADR-0023)**: `shared_kernel`, `family`, `accounts`, `ledger` (future contexts follow the same shape: entities, `value_objects/`, `ports.rs`). Dependency rule, enforced by `domain/tests/module_boundaries.rs`: `shared_kernel` → none; `family` → kernel; `accounts` → kernel; `ledger` → kernel + `accounts`. Contexts never import each other's internals sideways; a port a context needs from another is owned by the *consumer* (e.g. `ledger::AccountAccess`) or by the producer of the data (e.g. `accounts::LedgerMovement`). Import from the context root (`domain::family::Family`), not legacy `domain::{entities,value_objects,ports}` (removed). `DomainEvent` wire format is pinned by `domain/tests/event_wire_format.rs`.
 - **Deep Modules & Deletion Test**: Prefer deep modules that hide genuine complexity behind narrow interfaces. Avoid shallow pass-through wrappers whose complexity disappears if deleted.
 - **Port Placement & Static Dispatch (RPITIT)**:
   - Declare repository/service port traits in `domain/` using native async RPITIT (`fn find(...) -> impl Future<Output = ...> + Send`).

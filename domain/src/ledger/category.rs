@@ -10,12 +10,14 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::value_objects::{CategoryIcon, CategoryKind, CategoryName};
 use crate::{
     errors::DomainError,
     events::DomainEvent,
-    value_objects::{
-        CategoryIcon, CategoryId, CategoryKind, CategoryName, DomainAction, FamilyId, HexColor,
-        Permission, Role,
+    shared_kernel::{
+        authz::{DomainAction, Permission, Role},
+        hex_color::HexColor,
+        ids::{CategoryId, FamilyId},
     },
 };
 

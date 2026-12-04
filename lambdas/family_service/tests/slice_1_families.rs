@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 
 use domain::{
     events::DomainEvent,
-    ports::FamilyRepository,
-    value_objects::{FamilyId, Role, UserId},
+    family::FamilyRepository,
+    shared_kernel::{FamilyId, Role, UserId},
 };
 use family_service::{AppState, build_router};
 use infrastructure::events::SpyPublisher;

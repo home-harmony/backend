@@ -13,7 +13,9 @@ use rust_decimal::Decimal;
 
 use api::errors::ApiError;
 use domain::{
-    errors::DomainError, events::DomainEvent, ports::EventPublisher, value_objects::AccountId,
+    errors::DomainError,
+    events::DomainEvent,
+    shared_kernel::{AccountId, EventPublisher},
 };
 
 pub use accounts::{delete_account, get_account, get_accounts, post_accounts, put_account};

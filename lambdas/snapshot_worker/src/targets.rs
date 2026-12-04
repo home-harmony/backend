@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use domain::{
     errors::DomainError,
     events::DomainEvent,
-    value_objects::{AccountId, FamilyId, YearMonth},
+    shared_kernel::{AccountId, FamilyId, YearMonth},
 };
 
 /// `(family_id, account_id)` — the unit a snapshot rebuild works on.

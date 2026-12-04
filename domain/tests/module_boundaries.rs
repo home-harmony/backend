@@ -1,0 +1,139 @@
+//! Dependency-direction guard for the `domain` bounded-context modules.
+//!
+//! Variant A keeps every context in one crate, so Cargo cannot stop a wrong-way import. This test
+//! does: it scans `src/<context>/**/*.rs` for `crate::<other_context>` references and fails on any
+//! edge not listed in [`allowed`]. See `documentation/roadmap/refactoring/`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const CONTEXTS: [&str; 4] = ["shared_kernel", "family", "accounts", "ledger"];
+
+/// Contexts that `context` may import. Anything else is a boundary violation.
+fn allowed(context: &str) -> &'static [&'static str] {
+    match context {
+        "family" | "accounts" => &["shared_kernel"],
+        "ledger" => &["shared_kernel", "accounts"],
+        _ => &[],
+    }
+}
+
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+fn leading_ident(text: &str) -> String {
+    text.chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect()
+}
+
+/// First path segment of each item inside a `crate::{ a::X, b::{Y, Z} }` group.
+fn group_roots(block: &str) -> Vec<String> {
+    let mut roots = Vec::new();
+    let mut depth = 0_usize;
+    let mut at_item_start = true;
+    for (index, byte) in block.bytes().enumerate() {
+        match byte {
+            b'{' => {
+                depth += 1;
+                at_item_start = true;
+            }
+            b'}' if depth == 0 => break,
+            b'}' => {
+                depth -= 1;
+                at_item_start = false;
+            }
+            b',' => at_item_start = true,
+            b if b.is_ascii_whitespace() => {}
+            _ if at_item_start && depth == 0 => {
+                roots.push(leading_ident(&block[index..]));
+                at_item_start = false;
+            }
+            _ => at_item_start = false,
+        }
+    }
+    roots
+}
+
+/// First path segment after every `crate::` in `text` (plain paths and `crate::{…}` groups).
+fn crate_roots(text: &str) -> Vec<String> {
+    const PREFIX: &str = "crate::";
+    let mut roots = Vec::new();
+    let mut rest = text;
+    while let Some(position) = rest.find(PREFIX) {
+        rest = &rest[position + PREFIX.len()..];
+        match rest.strip_prefix('{') {
+            Some(block) => roots.extend(group_roots(block)),
+            None => roots.push(leading_ident(rest)),
+        }
+    }
+    roots
+}
+
+fn violations_in(context: &str, file: &Path) -> Vec<String> {
+    let text = fs::read_to_string(file).unwrap_or_default();
+    crate_roots(&text)
+        .into_iter()
+        .filter(|root| CONTEXTS.contains(&root.as_str()))
+        .filter(|root| root != context && !allowed(context).contains(&root.as_str()))
+        .map(|root| {
+            format!(
+                "{} imports `crate::{root}` (not allowed for `{context}`)",
+                file.display()
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn contexts_only_import_contexts_they_are_allowed_to() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut violations = Vec::new();
+    for context in CONTEXTS {
+        let mut files = Vec::new();
+        rust_files(&src.join(context), &mut files);
+        for file in &files {
+            violations.extend(violations_in(context, file));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "module boundary violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn import_parser_finds_plain_and_grouped_crate_paths() {
+    let source = "use crate::ledger::Thing;\n\
+                  use crate::{\n    errors::DomainError,\n    accounts::{A, B},\n    shared_kernel::Id,\n};\n\
+                  let x = crate::family::Family::new();";
+    let roots = crate_roots(source);
+    assert_eq!(
+        roots,
+        ["ledger", "errors", "accounts", "shared_kernel", "family"]
+    );
+}
+
+#[test]
+fn dependency_table_has_no_cycles() {
+    for context in CONTEXTS {
+        for dependency in allowed(context) {
+            assert!(
+                !allowed(dependency).contains(&context),
+                "`{context}` and `{dependency}` depend on each other"
+            );
+        }
+    }
+}

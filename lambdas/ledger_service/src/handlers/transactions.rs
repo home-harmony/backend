@@ -17,20 +17,19 @@ use api::{
     response::{created, no_content, ok},
 };
 use domain::{
-    entities::{
-        AmendTransactionParams, AmendedPair, Category, RecordExpenseParams, RecordIncomeParams,
-        RecordTransferParams, Transaction, TransactionIdempotencyPayload,
-    },
     errors::DomainError,
     events::DomainEvent,
-    ports::{
-        AccountAccess, AmendOutcome, EventPublisher, ExchangeRateReader, FamilyCurrencyReader,
-        ListedTransaction, MutationTargetState, RecordOutcome, RecordTransactionContext,
-        TransactionListFilter, TransactionRepository,
+    ledger::{
+        AccountAccess, AmendOutcome, AmendTransactionParams, AmendedPair, Category,
+        ExchangeRateReader, FamilyCurrencyReader, ListedTransaction, MutationTargetState,
+        RecordExpenseParams, RecordIncomeParams, RecordOutcome, RecordTransactionContext,
+        RecordTransferParams, Tag, Transaction, TransactionDescription,
+        TransactionIdempotencyPayload, TransactionKind, TransactionListFilter,
+        TransactionRepository, validate_tags,
     },
-    value_objects::{
-        AccountId, CategoryId, CurrencyCode, FamilyId, MemberId, Permission, PositiveMoney, Tag,
-        TransactionDescription, TransactionId, TransactionKind, validate_tags,
+    shared_kernel::{
+        AccountId, CategoryId, CurrencyCode, EventPublisher, FamilyId, MemberId, Permission,
+        PositiveMoney, TransactionId,
     },
 };
 use infrastructure::db::pagination::{Page, PageCursor, PageLimit};
@@ -467,7 +466,7 @@ fn parse_list_transactions_query(
     Ok(ParsedListQuery { filter, limit })
 }
 
-fn resolve_member_scope(claims: &AuthClaims) -> Option<domain::value_objects::MemberId> {
+fn resolve_member_scope(claims: &AuthClaims) -> Option<domain::shared_kernel::MemberId> {
     if claims
         .role
         .has_permission(&claims.permissions, Permission::ViewAllTransactions)

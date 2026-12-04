@@ -26,8 +26,8 @@ use api::{
 use axum::response::IntoResponse;
 use domain::{
     errors::DomainError,
-    ports::{MemberAccess, MembershipReader},
-    value_objects::{FamilyId, MemberId, Permission, Role, UserId},
+    family::{MemberAccess, MembershipReader},
+    shared_kernel::{FamilyId, MemberId, Permission, Role, UserId},
 };
 
 #[derive(Clone, Copy)]
@@ -743,7 +743,7 @@ async fn au_11_auth_claims_populates_member_id_and_permissions() {
     );
     let state = FamilyAuthState {
         membership_reader: Arc::new(reader),
-        required_action: domain::value_objects::DomainAction::ViewFamilyWorkspace,
+        required_action: domain::shared_kernel::DomainAction::ViewFamilyWorkspace,
     };
     let app = Router::new()
         .route(

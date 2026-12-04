@@ -11,8 +11,8 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use domain::{
-    entities::{Family, FamilyMember, InviteToken},
     errors::DomainError,
+    family::{Family, FamilyMember, InviteToken},
 };
 
 const MAX_BATCH_ROWS: usize = 500;
@@ -311,7 +311,7 @@ fn map_member_insert_error(err: sqlx::Error, user_id: Uuid) -> TxFailure {
         .is_some_and(|db| db.is_unique_violation());
     if is_unique {
         return TxFailure::Domain(DomainError::MemberAlreadyExists {
-            user_id: domain::value_objects::UserId::from_uuid(user_id),
+            user_id: domain::shared_kernel::UserId::from_uuid(user_id),
         });
     }
     TxFailure::Db(err)

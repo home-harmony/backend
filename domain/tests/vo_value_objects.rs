@@ -4,23 +4,31 @@ use chrono::{Duration, TimeZone, Utc};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 
-use domain::errors::DomainError;
-use domain::value_objects::account_fields::{AccountNameError, BankNameError, LastFourError};
-use domain::value_objects::currency_code::CurrencyCodeError;
-use domain::value_objects::email::EmailError;
-use domain::value_objects::family_name::FamilyNameError;
-use domain::value_objects::hex_color::HexColorError;
-use domain::value_objects::invite_ttl::InviteTtlError;
-use domain::value_objects::ledger_fields::{
-    CategoryIconError, CategoryNameError, MAX_TAGS_PER_TRANSACTION, TagError,
-    TransactionDescriptionError, validate_tags,
+use domain::accounts::value_objects::account_fields::{
+    AccountNameError, BankNameError, LastFourError,
 };
-use domain::value_objects::member_display_name::MemberDisplayNameError;
-use domain::value_objects::relationship::RelationshipError;
-use domain::value_objects::{
-    AccountName, BankName, CategoryIcon, CategoryName, CurrencyCode, Email, FamilyName, HexColor,
-    InviteTokenHash, InviteTokenId, InviteTtl, LastFour, MAX_INVITE_TTL_SECONDS, MemberDisplayName,
-    Money, PositiveMoney, Relationship, SignedMoney, Tag, TransactionDescription, YearMonth,
+use domain::accounts::{AccountName, BankName, LastFour};
+use domain::errors::DomainError;
+use domain::family::value_objects::email::EmailError;
+use domain::family::value_objects::family_name::FamilyNameError;
+use domain::family::value_objects::invite_ttl::InviteTtlError;
+use domain::family::value_objects::member_display_name::MemberDisplayNameError;
+use domain::family::value_objects::relationship::RelationshipError;
+use domain::family::{
+    Email, FamilyName, InviteTokenHash, InviteTtl, MAX_INVITE_TTL_SECONDS, MemberDisplayName,
+    Relationship,
+};
+use domain::ledger::value_objects::ledger_fields::{
+    CategoryIconError, CategoryNameError, TagError, TransactionDescriptionError,
+};
+use domain::ledger::{
+    CategoryIcon, CategoryName, MAX_TAGS_PER_TRANSACTION, Tag, TransactionDescription,
+    validate_tags,
+};
+use domain::shared_kernel::currency_code::CurrencyCodeError;
+use domain::shared_kernel::hex_color::HexColorError;
+use domain::shared_kernel::{
+    CurrencyCode, HexColor, InviteTokenId, Money, PositiveMoney, SignedMoney, YearMonth,
 };
 
 #[test]

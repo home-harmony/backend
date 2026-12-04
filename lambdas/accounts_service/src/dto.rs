@@ -4,10 +4,12 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use domain::{
-    entities::{AccountBalanceSnapshot, PaymentAccount},
-    value_objects::{
-        AccountId, AccountKind, AccountName, BankName, CurrencyCode, FamilyId, HexColor, LastFour,
-        MemberId, Money, SignedMoney, SnapshotId, YearMonth,
+    accounts::{
+        AccountBalanceSnapshot, AccountKind, AccountName, BankName, LastFour, PaymentAccount,
+    },
+    shared_kernel::{
+        AccountId, CurrencyCode, FamilyId, HexColor, MemberId, Money, SignedMoney, SnapshotId,
+        YearMonth,
     },
 };
 

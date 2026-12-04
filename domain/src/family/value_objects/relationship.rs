@@ -11,7 +11,7 @@
 //!
 //! # Examples
 //! ```
-//! use domain::value_objects::Relationship;
+//! use domain::family::Relationship;
 //!
 //! let rel = Relationship::try_new("  Grandma  ").unwrap();
 //! assert_eq!(rel.into_inner(), "Grandma");
@@ -27,7 +27,7 @@ use nutype::nutype;
     validate(
         not_empty,
         len_char_max = 50,
-        predicate = crate::value_objects::is_safe_display_text
+        predicate = crate::shared_kernel::text::is_safe_display_text
     ),
     derive(
         Debug,

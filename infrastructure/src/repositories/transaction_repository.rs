@@ -9,19 +9,18 @@ use sqlx::{
 use uuid::Uuid;
 
 use domain::{
-    entities::{
-        AmendedPair, Category, Transaction, TransactionIdempotencyPayload, TransactionParams,
-        derive_reversal_idempotency_key,
-    },
+    accounts::AccountKind,
     errors::DomainError,
     events::DomainEvent,
-    ports::{
-        AccountAccess, AccountAccessReader, AmendOutcome, ListedTransaction, MutationTargetState,
-        RecordOutcome, RecordTransactionContext, TransactionListFilter, TransactionRepository,
+    ledger::{
+        AccountAccess, AccountAccessReader, AmendOutcome, AmendedPair, Category, ListedTransaction,
+        MutationTargetState, RecordOutcome, RecordTransactionContext, Tag, Transaction,
+        TransactionDescription, TransactionIdempotencyPayload, TransactionKind,
+        TransactionListFilter, TransactionParams, TransactionRepository,
+        derive_reversal_idempotency_key,
     },
-    value_objects::{
-        AccountId, AccountKind, CategoryId, CurrencyCode, FamilyId, MemberId, PositiveMoney, Tag,
-        TransactionDescription, TransactionId, TransactionKind,
+    shared_kernel::{
+        AccountId, CategoryId, CurrencyCode, FamilyId, MemberId, PositiveMoney, TransactionId,
     },
 };
 

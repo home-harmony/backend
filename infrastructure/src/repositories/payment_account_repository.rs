@@ -6,13 +6,14 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction, types::Decimal};
 use uuid::Uuid;
 
 use domain::{
-    entities::{PaymentAccount, PaymentAccountParams},
+    accounts::{
+        AccountKind, AccountName, BankName, LastFour, PaymentAccount, PaymentAccountParams,
+        PaymentAccountRepository,
+    },
     errors::DomainError,
     events::DomainEvent,
-    ports::{PaymentAccountRepository, Updated},
-    value_objects::{
-        AccountId, AccountKind, AccountName, BankName, CurrencyCode, FamilyId, HexColor, LastFour,
-        MemberId, Money, SignedMoney,
+    shared_kernel::{
+        AccountId, CurrencyCode, FamilyId, HexColor, MemberId, Money, SignedMoney, Updated,
     },
 };
 
