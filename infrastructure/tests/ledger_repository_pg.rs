@@ -1145,7 +1145,7 @@ async fn amend_single_and_cross_currency_preserves_original_and_orders_audit_tra
         Uuid::new_v4(),
     )
     .await?;
-    assert_single_currency_amendment(&repos.transactions, fam.family_id, &orig_exp, &exp_pair)
+    assert_single_currency_amendment(&repos.transactions, fam.family_id, &orig_exp, &exp_pair, t1)
         .await?;
 
     let t2 = t1 + Duration::minutes(5);
@@ -2684,12 +2684,16 @@ async fn assert_single_currency_amendment(
     family_id: FamilyId,
     original: &Transaction,
     pair: &AmendedPair,
+    corrected_occurred_at: DateTime<Utc>,
 ) -> Result<()> {
     assert!(pair.reversal.id() < pair.corrected.id());
     assert_eq!(pair.reversal.amendment_of_id(), Some(original.id()));
     assert_eq!(pair.corrected.amendment_of_id(), Some(original.id()));
     assert_eq!(pair.reversal.kind(), TransactionKind::Reversal);
-    assert_eq!(pair.reversal.occurred_at(), pair.corrected.occurred_at());
+    // LD-19: Reversal keeps the original's business date; Corrected takes the payload's.
+    assert_eq!(pair.reversal.occurred_at(), original.occurred_at());
+    assert_eq!(pair.corrected.occurred_at(), corrected_occurred_at);
+    assert_ne!(pair.reversal.occurred_at(), pair.corrected.occurred_at());
 
     let reloaded_orig = repo
         .find_by_id(family_id, original.id())

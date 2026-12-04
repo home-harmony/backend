@@ -21,7 +21,7 @@ use infrastructure::db::{
     },
 };
 
-const EXPECTED_MIGRATION_COUNT: usize = 43;
+const EXPECTED_MIGRATION_COUNT: usize = 47;
 const EXPECTED_SYSTEM_CATEGORY_COUNT: u64 = 16;
 
 const EXPECTED_TABLES: [&str; 18] = [
@@ -45,7 +45,7 @@ const EXPECTED_TABLES: [&str; 18] = [
     "exchange_rates",
 ];
 
-const EXPECTED_INDEXES: [&str; 20] = [
+const EXPECTED_INDEXES: [&str; 24] = [
     "idx_members_family",
     "idx_accounts_family",
     "idx_balance_snapshots_account",
@@ -66,6 +66,10 @@ const EXPECTED_INDEXES: [&str; 20] = [
     "idx_invite_tokens_family",
     "idx_categories_family",
     "idx_tx_amendment_of",
+    "idx_tx_src_created",
+    "idx_tx_dst_created",
+    "idx_tx_src_deleted",
+    "idx_tx_dst_deleted",
 ];
 
 #[tokio::test]

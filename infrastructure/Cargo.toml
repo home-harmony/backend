@@ -14,6 +14,7 @@ domain = { path = "../domain" }
 # ── AWS SDK ────────────────────────────────────────────────────────────────────
 aws-config = { workspace = true }
 aws-sdk-eventbridge = { workspace = true }
+aws_lambda_events = { workspace = true, features = ["sqs"] }
 
 # ── Database ───────────────────────────────────────────────────────────────────
 sqlx = { workspace = true }
