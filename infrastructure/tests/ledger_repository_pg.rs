@@ -31,8 +31,8 @@ use domain::{
         TransactionRepository, UpdateCategoryParams,
     },
     shared_kernel::{
-        AccountId, CategoryId, CurrencyCode, FamilyId, HexColor, MemberId, PositiveMoney, Role,
-        SignedMoney, TransactionId, UserId,
+        AccountId, CategoryId, CurrencyCode, ExchangeRateId, FamilyId, HexColor, MemberId,
+        PositiveMoney, Role, SignedMoney, TransactionId, UserId,
     },
 };
 use infrastructure::{
@@ -2326,7 +2326,7 @@ async fn insert_exchange_rate(
         "INSERT INTO exchange_rates (id, base_currency, quote_currency, rate, fetched_at) \
          VALUES ($1, $2, $3, $4, $5)",
     )
-    .bind(Uuid::new_v4())
+    .bind(ExchangeRateId::now_v7().into_inner())
     .bind(base)
     .bind(quote)
     .bind(rate)

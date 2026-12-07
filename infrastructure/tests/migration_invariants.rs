@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 
 use infrastructure::db::migrations::{dsql_migrator, postgres_migrator, validate_dsql_invariants};
 
-const EXPECTED_MIGRATION_COUNT: usize = 47;
+const EXPECTED_MIGRATION_COUNT: usize = 42;
 
 const EXPECTED_TABLES: [&str; 18] = [
     "family_families",
@@ -50,12 +50,12 @@ const EXPECTED_INDEXES: [(usize, &str); 24] = [
     (33, "idx_exchange_rates"),
     (34, "idx_members_user"),
     (35, "idx_invite_tokens_family"),
-    (41, "idx_categories_family"),
-    (42, "idx_tx_amendment_of"),
-    (43, "idx_tx_src_created"),
-    (44, "idx_tx_dst_created"),
-    (45, "idx_tx_src_deleted"),
-    (46, "idx_tx_dst_deleted"),
+    (36, "idx_categories_family"),
+    (37, "idx_tx_amendment_of"),
+    (38, "idx_tx_src_created"),
+    (39, "idx_tx_dst_created"),
+    (40, "idx_tx_src_deleted"),
+    (41, "idx_tx_dst_deleted"),
 ];
 
 const BANNED_SQL_TOKENS: [&str; 7] = [
@@ -78,7 +78,7 @@ fn embedded_dsql_migrator_has_ordered_non_transactional_migrations() -> Result<(
     let mut expected: Vec<i64> = (20260616000001..=20260616000034).collect();
     expected.push(20261124000001);
     expected.push(20261124000002);
-    expected.extend(20261127000001..=20261127000007);
+    expected.extend(20261127000006..=20261127000007);
     expected.extend(20261204000001..=20261204000004);
     assert_eq!(versions, expected);
     Ok(())
@@ -110,9 +110,19 @@ fn table_migrations_match_schema_catalog_and_invite_check() {
         );
     }
 
+    let members_sql = migrations[1].sql.as_str();
+    assert!(
+        members_sql.contains(
+            "CONSTRAINT family_members_role_check CHECK (role IN ('owner','member','child','guest'))"
+        ),
+        "family_members must declare the guest-era role check inline"
+    );
+
     let invite_sql = migrations[2].sql.as_str();
     assert!(
-        invite_sql.contains("CHECK (role IN ('member','child','other'))"),
+        invite_sql.contains(
+            "CONSTRAINT family_invite_tokens_role_check CHECK (role IN ('member','child','guest'))"
+        ),
         "family_invite_tokens must reject 'owner' invites"
     );
     assert!(
@@ -175,22 +185,17 @@ fn index_migrations_use_async_and_rewrite_cleanly_for_postgres() {
     }
 
     assert!(
-        migrations[37]
+        migrations[3]
             .sql
             .as_str()
-            .contains("CHECK (role IN ('owner','member','child','guest')) NOT VALID")
+            .contains("opening_balance     NUMERIC(19,4) NOT NULL DEFAULT 0"),
+        "payment_accounts must declare opening_balance in CREATE TABLE"
     );
     assert!(
-        migrations[39]
-            .sql
-            .as_str()
-            .contains("CHECK (role IN ('member','child','guest')) NOT VALID")
-    );
-    assert!(
-        migrations[40]
-            .sql
-            .as_str()
-            .contains("ADD COLUMN IF NOT EXISTS opening_balance NUMERIC(19,4) NOT NULL DEFAULT 0")
+        migrations
+            .iter()
+            .all(|m| !m.sql.as_str().contains("ALTER TABLE")),
+        "fresh baseline: schema changes belong in CREATE TABLE, not ALTER TABLE migrations"
     );
 
     let pg_migrator = postgres_migrator();

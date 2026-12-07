@@ -242,11 +242,6 @@ fn occ_backoff_delay(attempt: u32) -> Duration {
     Duration::from_millis(delay_ms.min(OCC_MAX_DELAY_MS))
 }
 
-/// Reconciles any active Aurora DSQL background jobs (`CREATE INDEX ASYNC` / `ALTER TABLE ASYNC`).
-pub async fn wait_for_pending_async_jobs(pool: &PgPool, wait_for_jobs: bool) -> Result<usize> {
-    reconcile_async_index_jobs(pool, wait_for_jobs).await
-}
-
 async fn reconcile_async_index_jobs(pool: &PgPool, wait_for_indexes: bool) -> Result<usize> {
     let (active, failed) = query_pending_async_jobs(pool).await?;
     if !failed.is_empty() {
@@ -340,7 +335,7 @@ mod tests {
     fn dsql_migrator_disables_advisory_locking_and_validates_invariants() {
         let migrator = dsql_migrator();
         assert!(!migrator.locking);
-        assert_eq!(migrator.iter().len(), 47);
+        assert_eq!(migrator.iter().len(), 42);
         assert!(validate_dsql_invariants(&migrator).is_ok());
     }
 

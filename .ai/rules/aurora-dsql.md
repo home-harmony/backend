@@ -6,7 +6,8 @@
 
 ## 1. Primary Keys & Data Integrity
 
-- **Primary Keys**: UUID v4 (`gen_random_uuid()`) for low-frequency aggregates/tokens; time-ordered **UUID v7 (`Uuid::now_v7()`)** for transactions and append logs. Never use `SERIAL`, `BIGSERIAL`, or monotonic sequences.
+- **Primary Keys**: UUID v4 (`XxxId::new_v4()`) for low-frequency aggregates/tokens; time-ordered **UUID v7 (`XxxId::now_v7()`)** for transactions and append logs. Never use `SERIAL`, `BIGSERIAL`, or monotonic sequences.
+- **PK Generation & Version CHECK**: IDs are generated only by the application's typed IDs and always bound on `INSERT`; PK columns have **no SQL `DEFAULT`** (never `gen_random_uuid()`). Each PK declares `CONSTRAINT <table>_id_uuid_v{4,7} CHECK (substr(id::text, 15, 1) = '<4|7>' AND substr(id::text, 20, 1) IN ('8', '9', 'a', 'b'))` (see `documentation/architecture/aurora-dsql.md` §4.5). Test fixtures inserting raw rows must use the right version (`XxxId::now_v7().into_inner()`, not `Uuid::new_v4()`, for v7 tables).
 - **Multi-Tenant Isolation**: Always qualify queries with `WHERE family_id = $1` derived from verified `AuthClaims` (`ADR-0011`), never from raw request payloads.
 - **Schema Features**: Explicit `FOREIGN KEY (...) REFERENCES ...` and native `JSONB` columns are supported.
 - **Soft-Deletes Only**: Use `deleted_at TIMESTAMPTZ NULL` (`ON DELETE RESTRICT`); never hard-delete business records or use `TRUNCATE` or triggers.

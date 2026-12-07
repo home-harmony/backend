@@ -1,22 +1,19 @@
-//! Idempotent post-migration database seeding and role-constraint reconciliation.
+//! Idempotent post-migration database seeding.
 //!
 //! Aurora DSQL DDL migrations (`backend/migrations/*.sql`) strictly disallow DML
 //! statements (`INSERT`, `UPDATE`, `DELETE`). Therefore, global system categories
-//! (`family_id IS NULL`) and legacy `'other' -> 'guest'` row normalization execute
-//! here inside `retry_on_occ` transactions from `migrate_runner` (and PG16 test setups).
+//! (`family_id IS NULL`) are inserted here inside a `retry_on_occ` transaction from
+//! `migrate_runner` (and PG16 test setups).
 
 use std::collections::BTreeSet;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use aurora_dsql_sqlx_connector::{OCCRetryConfig, retry_on_occ};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use domain::ledger::{CategoryIcon, CategoryKind, CategoryName};
 use domain::shared_kernel::HexColor;
-
-const MEMBERS_ROLE_CHECK: &str = "family_members_role_check";
-const INVITES_ROLE_CHECK: &str = "family_invite_tokens_role_check";
 
 /// Compile-time definition of a read-only global system category (`family_id IS NULL`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,42 +141,6 @@ pub const SYSTEM_CATEGORIES: &[SystemCategorySeed] = &[
     },
 ];
 
-/// Rewrites any legacy `'other'` role rows to `'guest'` under OCC retry before constraint validation.
-pub async fn normalize_legacy_other_roles(pool: &PgPool) -> Result<u64> {
-    let occ = OCCRetryConfig::default();
-    retry_on_occ(&occ, || async {
-        let mut tx = pool.begin().await?;
-        let members = sqlx::query("UPDATE family_members SET role = 'guest' WHERE role = 'other'")
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        let invites =
-            sqlx::query("UPDATE family_invite_tokens SET role = 'guest' WHERE role = 'other'")
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-        tx.commit().await?;
-        Ok::<u64, sqlx::Error>(members + invites)
-    })
-    .await
-    .context("Failed to normalize legacy 'other' roles to 'guest'")
-}
-
-/// Validates `CHECK (role IN (... 'guest'))` constraints added with `NOT VALID`.
-///
-/// Queries `pg_constraint` (`BEGIN READ ONLY`) first so only constraints still present in
-/// `public` with `convalidated = false` execute `ALTER TABLE [ASYNC] ... VALIDATE CONSTRAINT`.
-/// Set `use_async = true` on Aurora DSQL and `false` on standard PostgreSQL 16.
-pub async fn validate_role_check_constraints(pool: &PgPool, use_async: bool) -> Result<()> {
-    let unvalidated = fetch_unvalidated_role_constraints(pool).await?;
-    for constraint in [MEMBERS_ROLE_CHECK, INVITES_ROLE_CHECK] {
-        if unvalidated.contains(constraint) {
-            validate_single_role_constraint(pool, constraint, use_async).await?;
-        }
-    }
-    Ok(())
-}
-
 /// Idempotently inserts all global system default categories (`family_id IS NULL`).
 pub async fn seed_system_categories(pool: &PgPool) -> Result<u64> {
     let occ = OCCRetryConfig::default();
@@ -228,65 +189,6 @@ pub fn validate_system_catalog() -> Result<()> {
     Ok(())
 }
 
-async fn fetch_unvalidated_role_constraints(pool: &PgPool) -> Result<BTreeSet<String>> {
-    let mut tx = pool
-        .begin_with("BEGIN READ ONLY")
-        .await
-        .context("Failed to start read-only tx for pg_constraint")?;
-
-    let names: Vec<String> = sqlx::query_scalar(
-        "SELECT c.conname::text \
-         FROM pg_constraint c \
-         JOIN pg_namespace n ON n.oid = c.connamespace \
-         WHERE n.nspname = 'public' \
-           AND c.conname::text IN ($1, $2) \
-           AND c.convalidated = false",
-    )
-    .bind(MEMBERS_ROLE_CHECK)
-    .bind(INVITES_ROLE_CHECK)
-    .fetch_all(&mut *tx)
-    .await
-    .context("Failed to query unvalidated role CHECK constraints")?;
-
-    tx.commit()
-        .await
-        .context("Failed to commit read-only pg_constraint tx")?;
-    Ok(names.into_iter().collect())
-}
-
-async fn validate_single_role_constraint(
-    pool: &PgPool,
-    constraint: &str,
-    use_async: bool,
-) -> Result<()> {
-    let sql = role_constraint_validation_sql(constraint, use_async)?;
-    let occ = OCCRetryConfig::default();
-    retry_on_occ(&occ, || async {
-        sqlx::query(sql).execute(pool).await?;
-        Ok::<(), sqlx::Error>(())
-    })
-    .await
-    .with_context(|| format!("Failed to validate role CHECK constraint `{constraint}`"))
-}
-
-fn role_constraint_validation_sql(constraint: &str, use_async: bool) -> Result<&'static str> {
-    match (constraint, use_async) {
-        (MEMBERS_ROLE_CHECK, true) => {
-            Ok("ALTER TABLE ASYNC family_members VALIDATE CONSTRAINT family_members_role_check")
-        }
-        (MEMBERS_ROLE_CHECK, false) => {
-            Ok("ALTER TABLE family_members VALIDATE CONSTRAINT family_members_role_check")
-        }
-        (INVITES_ROLE_CHECK, true) => Ok(
-            "ALTER TABLE ASYNC family_invite_tokens VALIDATE CONSTRAINT family_invite_tokens_role_check",
-        ),
-        (INVITES_ROLE_CHECK, false) => Ok(
-            "ALTER TABLE family_invite_tokens VALIDATE CONSTRAINT family_invite_tokens_role_check",
-        ),
-        _ => bail!("Unknown role CHECK constraint `{constraint}`"),
-    }
-}
-
 // ─── Tests ────────────────────────────────────────────────────────────────────
 #[cfg(test)]
 mod tests {
@@ -311,26 +213,5 @@ mod tests {
                 .iter()
                 .any(|c| c.kind == CategoryKind::Transfer)
         );
-    }
-
-    #[test]
-    fn role_constraint_validation_sql_selects_expected_ddl_per_engine() {
-        assert_eq!(
-            role_constraint_validation_sql(MEMBERS_ROLE_CHECK, true).unwrap(),
-            "ALTER TABLE ASYNC family_members VALIDATE CONSTRAINT family_members_role_check"
-        );
-        assert_eq!(
-            role_constraint_validation_sql(MEMBERS_ROLE_CHECK, false).unwrap(),
-            "ALTER TABLE family_members VALIDATE CONSTRAINT family_members_role_check"
-        );
-        assert_eq!(
-            role_constraint_validation_sql(INVITES_ROLE_CHECK, true).unwrap(),
-            "ALTER TABLE ASYNC family_invite_tokens VALIDATE CONSTRAINT family_invite_tokens_role_check"
-        );
-        assert_eq!(
-            role_constraint_validation_sql(INVITES_ROLE_CHECK, false).unwrap(),
-            "ALTER TABLE family_invite_tokens VALIDATE CONSTRAINT family_invite_tokens_role_check"
-        );
-        assert!(role_constraint_validation_sql("unknown_check", false).is_err());
     }
 }

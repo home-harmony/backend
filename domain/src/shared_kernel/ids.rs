@@ -57,8 +57,21 @@ pub struct IdVersionError {
     pub id_type: &'static str,
     /// The UUID version the identifier type requires.
     pub expected: usize,
-    /// The version found in the offered UUID (`0` for the nil UUID).
+    /// The version found in the offered UUID, or `0` when it has none: the nil UUID, or any
+    /// UUID outside the RFC 9562 variant (where the version nibble carries no meaning).
     pub actual: usize,
+}
+
+/// The UUID version as RFC 9562 defines it: only meaningful for the RFC variant (`10xx`).
+///
+/// Mirrors PostgreSQL's `uuid_extract_version` and the `*_id_uuid_v4` / `*_id_uuid_v7` CHECK
+/// constraints on every primary key, so the application never accepts an id the database rejects.
+fn rfc9562_version(uuid: &Uuid) -> usize {
+    if uuid.get_variant() == uuid::Variant::RFC4122 {
+        uuid.get_version_num()
+    } else {
+        0
+    }
 }
 
 /// Defines a UUID-backed identifier newtype.
@@ -109,10 +122,10 @@ macro_rules! define_id {
                 Self(Uuid::$generator())
             }
 
-            /// Wraps an existing [`Uuid`], rejecting one whose version is not [`Self::VERSION`]
-            /// (unless [`Self::ENFORCES_VERSION`] is `false`).
+            /// Wraps an existing [`Uuid`], rejecting one that is not an RFC 9562 UUID of
+            /// [`Self::VERSION`] (unless [`Self::ENFORCES_VERSION`] is `false`).
             pub fn try_from_uuid(uuid: Uuid) -> Result<Self, IdVersionError> {
-                let actual = uuid.get_version_num();
+                let actual = rfc9562_version(&uuid);
                 if Self::ENFORCES_VERSION && actual != Self::VERSION {
                     return Err(IdVersionError {
                         id_type: stringify!($name),
@@ -394,6 +407,23 @@ mod tests {
                 actual: 0,
             })
         );
+    }
+
+    #[test]
+    fn try_from_uuid_requires_rfc9562_variant() {
+        // Version nibble 4, but NCS variant (0xxx): the nibble is not a version there.
+        let ncs = Uuid::from_u128(0x0000_0000_0000_4000_0000_0000_0000_0001);
+        assert_eq!(
+            FamilyId::try_from_uuid(ncs),
+            Err(IdVersionError {
+                id_type: "FamilyId",
+                expected: 4,
+                actual: 0,
+            })
+        );
+        // Same nibble with the RFC 9562 variant (10xx) is accepted.
+        let rfc = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0001);
+        assert!(FamilyId::try_from_uuid(rfc).is_ok());
     }
 
     #[test]
