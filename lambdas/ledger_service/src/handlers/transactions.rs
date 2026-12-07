@@ -478,14 +478,17 @@ fn resolve_member_scope(claims: &AuthClaims) -> Option<domain::shared_kernel::Me
 }
 
 fn parse_cursor(raw: &str) -> Result<(DateTime<Utc>, TransactionId), ApiError> {
-    let cursor = PageCursor::decode(raw).map_err(|_| {
+    let invalid_cursor = || {
         ApiError::problem(
             StatusCode::BAD_REQUEST,
             "INVALID_CURSOR",
             "Invalid pagination cursor",
         )
-    })?;
-    Ok((cursor.timestamp, TransactionId::from_uuid(cursor.id)))
+    };
+    let cursor = PageCursor::decode(raw).map_err(|_| invalid_cursor())?;
+    // The cursor is client-supplied: a forged non-v7 id is rejected, not used as a keyset bound.
+    let id = TransactionId::try_from_uuid(cursor.id).map_err(|_| invalid_cursor())?;
+    Ok((cursor.timestamp, id))
 }
 
 fn parse_page_limit(raw: Option<&str>) -> Result<PageLimit, ApiError> {
@@ -496,9 +499,13 @@ fn parse_page_limit(raw: Option<&str>) -> Result<PageLimit, ApiError> {
     PageLimit::try_new(parsed).map_err(|_| invalid_page_limit())
 }
 
-fn parse_uuid_param<T: FromStr>(raw: &str, name: &str) -> Result<T, ApiError> {
+fn parse_uuid_param<T>(raw: &str, name: &str) -> Result<T, ApiError>
+where
+    T: FromStr,
+    T::Err: std::fmt::Display,
+{
     raw.parse::<T>()
-        .map_err(|_| bad_query(format!("Invalid '{name}' query parameter; expected UUID")))
+        .map_err(|err| bad_query(format!("Invalid '{name}' query parameter: {err}")))
 }
 
 fn parse_kind_param(raw: &str) -> Result<TransactionKind, ApiError> {

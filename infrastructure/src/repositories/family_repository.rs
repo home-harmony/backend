@@ -414,7 +414,7 @@ async fn fetch_scoped_token_rows(
 
 fn map_member_access(row: MembershipRow) -> Result<MemberAccess, DomainError> {
     Ok(MemberAccess {
-        member_id: MemberId::from_uuid(row.member_id),
+        member_id: MemberId::from_uuid_unchecked(row.member_id),
         role: parse_role(&row.role)?,
         permissions: parse_permissions(row.permissions)?,
     })
@@ -432,12 +432,12 @@ fn map_user_family_summary(row: UserFamilyRow) -> Result<UserFamilySummary, Doma
 
     Ok(UserFamilySummary {
         family: FamilySummary {
-            id: FamilyId::from_uuid(row.family_id),
+            id: FamilyId::from_uuid_unchecked(row.family_id),
             name,
             home_currency,
         },
         membership: MemberSummary {
-            member_id: MemberId::from_uuid(row.member_id),
+            member_id: MemberId::from_uuid_unchecked(row.member_id),
             role,
             permissions,
             display_name,
@@ -464,7 +464,7 @@ fn reconstitute_family(
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(Family::reconstitute(FamilyParams {
-        id: FamilyId::from_uuid(family_row.id),
+        id: FamilyId::from_uuid_unchecked(family_row.id),
         name,
         home_currency,
         members,
@@ -482,9 +482,9 @@ fn reconstitute_member(row: MemberRow) -> Result<FamilyMember, DomainError> {
     let relationship = parse_optional_relationship(row.relationship)?;
 
     Ok(FamilyMember::reconstitute(FamilyMemberParams {
-        id: MemberId::from_uuid(row.id),
-        family_id: FamilyId::from_uuid(row.family_id),
-        user_id: UserId::from_uuid(row.user_id),
+        id: MemberId::from_uuid_unchecked(row.id),
+        family_id: FamilyId::from_uuid_unchecked(row.family_id),
+        user_id: UserId::from_uuid_unchecked(row.user_id),
         display_name,
         role,
         permissions,
@@ -503,13 +503,13 @@ fn reconstitute_invite_token(row: InviteTokenRow) -> Result<InviteToken, DomainE
         .map_err(|err| internal_err("Invalid persisted invite token hash", err))?;
 
     Ok(InviteToken::reconstitute_hashed(HashedInviteTokenParams {
-        id: InviteId::from_uuid(row.id),
+        id: InviteId::from_uuid_unchecked(row.id),
         token_hash,
-        family_id: FamilyId::from_uuid(row.family_id),
+        family_id: FamilyId::from_uuid_unchecked(row.family_id),
         role,
         permissions,
         relationship,
-        created_by: MemberId::from_uuid(row.created_by),
+        created_by: MemberId::from_uuid_unchecked(row.created_by),
         created_at: row.created_at,
         expires_at: row.expires_at,
         used: row.used,

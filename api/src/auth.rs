@@ -469,8 +469,9 @@ pub fn parse_family_id_header(headers: &HeaderMap) -> FamilyHeaderState {
     if trimmed.is_empty() {
         return FamilyHeaderState::Missing;
     }
-    match Uuid::parse_str(trimmed) {
-        Ok(id) => FamilyHeaderState::Valid(FamilyId::from_uuid(id)),
+    // Version-checked: a non-v4 UUID is as malformed as a non-UUID.
+    match trimmed.parse::<FamilyId>() {
+        Ok(id) => FamilyHeaderState::Valid(id),
         Err(_) => FamilyHeaderState::Malformed,
     }
 }
@@ -479,7 +480,7 @@ pub fn parse_family_id_header(headers: &HeaderMap) -> FamilyHeaderState {
 pub fn extract_path_family_id(path: &str) -> Option<FamilyId> {
     let rest = path.strip_prefix("/families/")?;
     let raw_id = rest.split('/').next()?;
-    Uuid::parse_str(raw_id).ok().map(FamilyId::from_uuid)
+    raw_id.parse::<FamilyId>().ok()
 }
 
 /// Pure authorization decision table for family-scoped requests (`AU-01`..`AU-08`).
@@ -587,7 +588,7 @@ fn parse_sub_claim(raw_sub: &str) -> Result<UserId, AuthError> {
         ));
     }
     Uuid::parse_str(raw_sub)
-        .map(UserId::from_uuid)
+        .map(UserId::from_uuid_unchecked)
         .map_err(|err| AuthError::InvalidClaims(format!("Invalid JWT 'sub' UUID: {err}")))
 }
 

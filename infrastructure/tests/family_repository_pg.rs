@@ -432,12 +432,13 @@ fn build_family_with_other_member() -> Result<(Family, UserId, InviteTokenId)> {
         now,
     )?;
     family.accept_invite_at(
-        invite.token(),
+        invite.token().context("raw invite token")?,
         other_uid,
         MemberDisplayName::try_new("Nana")?,
         now,
     )?;
-    Ok((family, other_uid, invite.token()))
+    let token = invite.token().context("raw invite token")?;
+    Ok((family, other_uid, token))
 }
 
 fn assert_loaded_family_and_invite(
@@ -506,7 +507,7 @@ fn build_soft_deleted_family_fixture() -> Result<(Family, MemberId)> {
         now,
     )?;
     let (joined, _) = family.accept_invite_at(
-        invite.token(),
+        invite.token().context("raw invite token")?,
         member_uid,
         MemberDisplayName::try_new("Member")?,
         now,
@@ -567,7 +568,7 @@ async fn seed_removed_member_family(
         now,
     )?;
     let (joined, _) = family.accept_invite_at(
-        invite.token(),
+        invite.token().context("raw invite token")?,
         removed_uid,
         MemberDisplayName::try_new("Alice Kid")?,
         now,
@@ -609,7 +610,7 @@ fn build_removed_member_fixture() -> Result<(Family, UserId, UserId, MemberId)> 
         now,
     )?;
     let (joined, _) = family.accept_invite_at(
-        inv.token(),
+        inv.token().context("raw invite token")?,
         member_uid,
         MemberDisplayName::try_new("Initial")?,
         now,
@@ -664,7 +665,8 @@ async fn reactivate_member_as_other(
             Ok((inv.token(), events))
         })
         .await?
-        .value;
+        .value
+        .context("raw invite token")?;
     accept_invite_via_repo(repo, family_id, inv_tok, member_uid, "Reactivated").await?;
     Ok(inv_tok)
 }
@@ -689,7 +691,7 @@ fn build_owner_and_member_fixture() -> Result<(Family, UserId, UserId, MemberId)
         now,
     )?;
     let (joined, _) = family.accept_invite_at(
-        inv.token(),
+        inv.token().context("raw invite token")?,
         member_uid,
         MemberDisplayName::try_new("Member")?,
         now,
@@ -739,7 +741,8 @@ fn build_family_with_unused_invite() -> Result<(Family, UserId, InviteTokenId)> 
         InviteTtl::from_hours(24)?,
         now,
     )?;
-    Ok((family, owner_uid, inv.token()))
+    let token = inv.token().context("raw invite token")?;
+    Ok((family, owner_uid, token))
 }
 
 fn build_family_with_two_unused_invites() -> Result<(Family, InviteTokenId, InviteTokenId)> {
@@ -751,7 +754,8 @@ fn build_family_with_two_unused_invites() -> Result<(Family, InviteTokenId, Invi
         None,
         InviteTtl::from_hours(24)?,
     )?;
-    Ok((family, tok1, inv2.token()))
+    let tok2 = inv2.token().context("raw invite token")?;
+    Ok((family, tok1, tok2))
 }
 
 async fn accept_invite_via_repo(

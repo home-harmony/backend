@@ -18,7 +18,6 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use super::value_objects::{
     FamilyName, InviteTokenHash, InviteTtl, MemberDisplayName, Relationship,
@@ -696,9 +695,11 @@ impl InviteToken {
         &self.token_hash
     }
 
-    pub fn token(&self) -> InviteTokenId {
+    /// The raw bearer secret, present only on an invite created in this process.
+    ///
+    /// `None` once rehydrated from persistence, which stores only [`Self::token_hash`].
+    pub fn token(&self) -> Option<InviteTokenId> {
         self.token
-            .unwrap_or_else(|| InviteTokenId::from_uuid(Uuid::nil()))
     }
 
     pub fn family_id(&self) -> FamilyId {
@@ -979,7 +980,7 @@ mod tests {
         let name = MemberDisplayName::try_new("Elena").unwrap();
         let (member, _) = family
             .accept_invite_at(
-                invite.token(),
+                invite.token().unwrap(),
                 UserId::new_v4(),
                 name,
                 t0() + chrono::Duration::minutes(1),
@@ -1003,7 +1004,7 @@ mod tests {
         );
         let (member, _) = family
             .accept_invite_at(
-                invite.token(),
+                invite.token().unwrap(),
                 UserId::new_v4(),
                 MemberDisplayName::try_new("Partner").unwrap(),
                 t0() + chrono::Duration::minutes(1),
@@ -1023,7 +1024,7 @@ mod tests {
 
         let err = family
             .accept_invite_at(
-                invite.token(),
+                invite.token().unwrap(),
                 bob_id,
                 MemberDisplayName::try_new("Bob Again").unwrap(),
                 t0() + chrono::Duration::minutes(10),
@@ -1039,7 +1040,7 @@ mod tests {
         assert!(!stored.is_used());
 
         let carol = family.accept_invite_at(
-            invite.token(),
+            invite.token().unwrap(),
             UserId::new_v4(),
             MemberDisplayName::try_new("Carol").unwrap(),
             t0() + chrono::Duration::minutes(15),
@@ -1066,7 +1067,7 @@ mod tests {
         let invite = create_invite(&mut family, owner_id, Role::Guest, perms, Some(rel));
         let (rejoined, events) = family
             .accept_invite_at(
-                invite.token(),
+                invite.token().unwrap(),
                 bob_id,
                 MemberDisplayName::try_new("Robert").unwrap(),
                 t0() + chrono::Duration::hours(3),
@@ -1112,7 +1113,7 @@ mod tests {
         // Exact boundary expires_at == now is treated as expired
         let exact_err = family
             .accept_invite_at(
-                invite.token(),
+                invite.token().unwrap(),
                 UserId::new_v4(),
                 carol.clone(),
                 invite.expires_at(),
@@ -1122,7 +1123,7 @@ mod tests {
 
         let after = invite.expires_at() + chrono::Duration::seconds(1);
         let after_err = family
-            .accept_invite_at(invite.token(), UserId::new_v4(), carol, after)
+            .accept_invite_at(invite.token().unwrap(), UserId::new_v4(), carol, after)
             .unwrap_err();
         assert_eq!(after_err, DomainError::TokenExpired);
     }
@@ -1134,14 +1135,14 @@ mod tests {
 
         family
             .accept_invite_at(
-                invite.token(),
+                invite.token().unwrap(),
                 UserId::new_v4(),
                 MemberDisplayName::try_new("Bob").unwrap(),
                 t0() + chrono::Duration::minutes(1),
             )
             .unwrap();
         let result = family.accept_invite_at(
-            invite.token(),
+            invite.token().unwrap(),
             UserId::new_v4(),
             MemberDisplayName::try_new("Carol").unwrap(),
             t0() + chrono::Duration::minutes(2),
@@ -1395,7 +1396,7 @@ mod tests {
             )
             .unwrap();
 
-        let raw_token = invite.token();
+        let raw_token = invite.token().unwrap();
         let debug_str = format!("{invite:?}");
         assert!(debug_str.contains("[REDACTED]"));
         assert!(!debug_str.contains(&raw_token.to_string()));
@@ -1425,7 +1426,7 @@ mod tests {
             expires_at: invite.expires_at(),
             used: false,
         });
-        assert_eq!(hashed_only.token(), InviteTokenId::from_uuid(Uuid::nil()));
+        assert_eq!(hashed_only.token(), None);
 
         let mut rehydrated = Family::reconstitute(FamilyParams {
             id: family.id(),
@@ -1496,7 +1497,7 @@ mod tests {
         let invite = create_invite(family, owner_id, role, Vec::new(), None);
         let (member, _) = family
             .accept_invite_at(
-                invite.token(),
+                invite.token().unwrap(),
                 user_id,
                 MemberDisplayName::try_new(name).unwrap(),
                 now + chrono::Duration::minutes(5),
@@ -1525,7 +1526,7 @@ mod tests {
             created_at: family.created_at(),
             deleted_at: Some(t0() + chrono::Duration::hours(1)),
         });
-        (deleted, owner_id, member.id(), pending.token())
+        (deleted, owner_id, member.id(), pending.token().unwrap())
     }
 
     fn assert_other_member_capabilities(member: &FamilyMember) {

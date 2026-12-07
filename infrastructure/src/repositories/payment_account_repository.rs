@@ -364,9 +364,9 @@ fn reconstitute_account(row: PaymentAccountRow) -> Result<PaymentAccount, Domain
     let color = parse_optional_color(row.color)?;
 
     Ok(PaymentAccount::reconstitute(PaymentAccountParams {
-        id: AccountId::from_uuid(row.id),
-        family_id: FamilyId::from_uuid(row.family_id),
-        owner_member_id: MemberId::from_uuid(row.owner_member_id),
+        id: AccountId::from_uuid_unchecked(row.id),
+        family_id: FamilyId::from_uuid_unchecked(row.family_id),
+        owner_member_id: MemberId::from_uuid_unchecked(row.owner_member_id),
         name,
         kind,
         currency,
@@ -440,7 +440,7 @@ mod tests {
     #[test]
     fn reconstitute_account_trims_currency_and_maps_all_fields() {
         let row = valid_row();
-        let expected_id = AccountId::from_uuid(row.id);
+        let expected_id = AccountId::from_uuid_unchecked(row.id);
         let account = reconstitute_account(row).expect("valid row should reconstitute");
 
         assert_eq!(account.id(), expected_id);

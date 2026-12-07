@@ -373,7 +373,7 @@ async fn seed_family_with_member(
         now,
     )?;
     let (member, _) = family.accept_invite_at(
-        invite.token(),
+        invite.token().context("raw invite token")?,
         member_user_id,
         MemberDisplayName::try_new("Partner")?,
         now,

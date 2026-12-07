@@ -245,7 +245,12 @@ impl AccountSnapshotRepository for DsqlAccountSnapshotRepository {
             .map_err(|err| internal_err("Failed to commit read-only account keys tx", err))?;
         Ok(rows
             .into_iter()
-            .map(|(fid, aid)| (FamilyId::from_uuid(fid), AccountId::from_uuid(aid)))
+            .map(|(fid, aid)| {
+                (
+                    FamilyId::from_uuid_unchecked(fid),
+                    AccountId::from_uuid_unchecked(aid),
+                )
+            })
             .collect())
     }
 }
@@ -531,8 +536,10 @@ fn reconstitute_movement(row: LedgerMovementRow) -> Result<LedgerMovement, Domai
         occurred_at: row.occurred_at,
         created_at: row.created_at,
         deleted_at: row.deleted_at,
-        source_account_id: row.source_account_id.map(AccountId::from_uuid),
-        destination_account_id: row.destination_account_id.map(AccountId::from_uuid),
+        source_account_id: row.source_account_id.map(AccountId::from_uuid_unchecked),
+        destination_account_id: row
+            .destination_account_id
+            .map(AccountId::from_uuid_unchecked),
         amount,
         destination_amount,
     })
@@ -566,9 +573,9 @@ fn reconstitute_snapshot(row: SnapshotRow) -> Result<AccountBalanceSnapshot, Dom
         .map_err(|err| internal_err("Invalid persisted snapshot currency", err))?;
     Ok(AccountBalanceSnapshot::reconstitute(
         AccountBalanceSnapshotParams {
-            id: SnapshotId::from_uuid(row.id),
-            account_id: AccountId::from_uuid(row.account_id),
-            family_id: FamilyId::from_uuid(row.family_id),
+            id: SnapshotId::from_uuid_unchecked(row.id),
+            account_id: AccountId::from_uuid_unchecked(row.account_id),
+            family_id: FamilyId::from_uuid_unchecked(row.family_id),
             year_month,
             closing_balance: SignedMoney::new(row.closing_balance, currency),
             computed_at: row.computed_at,
@@ -660,7 +667,7 @@ mod tests {
     #[test]
     fn reconstitute_snapshot_trims_and_keeps_as_of() {
         let row = valid_snapshot_row();
-        let expected_id = SnapshotId::from_uuid(row.id);
+        let expected_id = SnapshotId::from_uuid_unchecked(row.id);
         let expected_as_of = row.as_of;
         let snap = reconstitute_snapshot(row).expect("valid snapshot row");
         assert_eq!(snap.id(), expected_id);

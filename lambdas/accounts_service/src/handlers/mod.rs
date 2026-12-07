@@ -37,7 +37,7 @@ fn parse_path_account_id(raw_id: &str) -> Result<AccountId, Box<Response>> {
             ApiError::problem(
                 StatusCode::BAD_REQUEST,
                 "INVALID_ACCOUNT_ID",
-                "Invalid account ID path parameter; expected UUID",
+                "Invalid account ID path parameter; expected UUID v4",
             )
             .into_response(),
         )

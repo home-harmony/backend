@@ -28,7 +28,7 @@ use domain::{
         TransactionId,
     },
 };
-use infrastructure::events::SpyPublisher;
+use infrastructure::{db::pagination::PageCursor, events::SpyPublisher};
 
 // ─── Categories: RBAC Matrix, Filtering & CRUD ───────────────────────────────
 
@@ -1217,7 +1217,29 @@ async fn post_transactions_enforces_positive_money_numeric_19_4_tags_and_descrip
         "{invalid",
     )
     .unwrap();
-    assert_problem(app, bad_json, StatusCode::BAD_REQUEST, "INVALID_JSON")
+    assert_problem(
+        app.clone(),
+        bad_json,
+        StatusCode::BAD_REQUEST,
+        "INVALID_JSON",
+    )
+    .await
+    .unwrap();
+
+    // A well-formed UUID of the wrong version is rejected at deserialization (AccountId is v4).
+    let wrong_version_account = json!({
+        "kind": "expense", "amount": {"amount": "15.00", "currency": "USD"},
+        "source_account_id": Uuid::now_v7(), "category_id": exp_cat.id(),
+        "occurred_at": "2026-11-30T10:00:00Z", "idempotency_key": Uuid::new_v4()
+    });
+    let req = post_req(
+        "/transactions",
+        fx.owner.user_id,
+        &fx.family_header(),
+        &wrong_version_account.to_string(),
+    )
+    .unwrap();
+    assert_problem(app, req, StatusCode::BAD_REQUEST, "INVALID_JSON")
         .await
         .unwrap();
     assert!(spy.events().await.is_empty());
@@ -1416,15 +1438,18 @@ async fn auth_middleware_rejects_missing_claims_headers_and_non_members() {
     .await
     .unwrap();
 
-    let bad_header = get_req("/categories", Some(fx.owner.user_id), Some("not-a-uuid")).unwrap();
-    assert_problem(
-        app.clone(),
-        bad_header,
-        StatusCode::BAD_REQUEST,
-        "INVALID_FAMILY_ID",
-    )
-    .await
-    .unwrap();
+    let v7_family = Uuid::now_v7().to_string();
+    for raw_header in ["not-a-uuid", v7_family.as_str()] {
+        let bad_header = get_req("/categories", Some(fx.owner.user_id), Some(raw_header)).unwrap();
+        assert_problem(
+            app.clone(),
+            bad_header,
+            StatusCode::BAD_REQUEST,
+            "INVALID_FAMILY_ID",
+        )
+        .await
+        .unwrap();
+    }
 
     let outsider = get_req(
         "/categories",
@@ -1675,16 +1700,21 @@ async fn get_transactions_keyset_pagination_tiebreaker_and_sentinel_truncation_b
     let t_old = ts(2026, 11, 30, 10, 0, 0).unwrap();
 
     // Three transactions share identical occurred_at (t_tie) with explicit distinct UUIDs
-    let id_newest =
-        TransactionId::from_uuid(Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0005));
-    let id_tie_hi =
-        TransactionId::from_uuid(Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0004));
-    let id_tie_mid =
-        TransactionId::from_uuid(Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0003));
-    let id_tie_lo =
-        TransactionId::from_uuid(Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0002));
-    let id_oldest =
-        TransactionId::from_uuid(Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0001));
+    let id_newest = TransactionId::from_uuid_unchecked(Uuid::from_u128(
+        0x0190_0000_0000_7000_8000_0000_0000_0005,
+    ));
+    let id_tie_hi = TransactionId::from_uuid_unchecked(Uuid::from_u128(
+        0x0190_0000_0000_7000_8000_0000_0000_0004,
+    ));
+    let id_tie_mid = TransactionId::from_uuid_unchecked(Uuid::from_u128(
+        0x0190_0000_0000_7000_8000_0000_0000_0003,
+    ));
+    let id_tie_lo = TransactionId::from_uuid_unchecked(Uuid::from_u128(
+        0x0190_0000_0000_7000_8000_0000_0000_0002,
+    ));
+    let id_oldest = TransactionId::from_uuid_unchecked(Uuid::from_u128(
+        0x0190_0000_0000_7000_8000_0000_0000_0001,
+    ));
 
     // Top 2 rows are single-currency; the 3rd row (sentinel for limit=2!) is cross-currency
     let tx_newest = seed_expense_tx(
@@ -1954,10 +1984,18 @@ async fn get_transactions_query_validation_error_codes() {
         Arc::new(SpyPublisher::new()),
     );
 
+    // Well-formed cursor whose tiebreaker id is not a TransactionId (v4 instead of v7).
+    let forged = PageCursor {
+        timestamp: Utc::now(),
+        id: Uuid::new_v4(),
+    }
+    .encode();
+    let forged_uri = format!("/transactions?cursor={forged}");
     let bad_cursors = [
         "/transactions?cursor=not-valid-base64!!",
         "/transactions?cursor=aW52YWxpZEpTT04",
         "/transactions?cursor=",
+        forged_uri.as_str(),
     ];
     for uri in bad_cursors {
         let req = get_req(uri, Some(fx.owner.user_id), Some(&fx.family_header())).unwrap();
@@ -1999,6 +2037,14 @@ async fn get_transactions_query_validation_error_codes() {
         "/transactions?include_audit=1",
         "/transactions?include_audit=",
     ];
+    // Well-formed UUIDs of the wrong version (CategoryId and AccountId are v4).
+    let wrong_version = [
+        format!("/transactions?category={}", Uuid::now_v7()),
+        format!("/transactions?account={}", Uuid::now_v7()),
+    ];
+    let bad_params = bad_params
+        .into_iter()
+        .chain(wrong_version.iter().map(String::as_str));
     for uri in bad_params {
         let req = get_req(uri, Some(fx.owner.user_id), Some(&fx.family_header())).unwrap();
         assert_problem(
@@ -3599,21 +3645,24 @@ async fn delete_transaction_soft_deletes_emits_event_and_enforces_guards_and_rba
     .await
     .unwrap();
 
-    // 4. Invalid UUID -> 400 INVALID_TRANSACTION_ID; missing/other-family -> 404 TRANSACTION_NOT_FOUND
-    let req = delete_req(
-        "/transactions/not-a-uuid",
-        fx.owner.user_id,
-        &fx.family_header(),
-    )
-    .unwrap();
-    assert_problem(
-        app.clone(),
-        req,
-        StatusCode::BAD_REQUEST,
-        "INVALID_TRANSACTION_ID",
-    )
-    .await
-    .unwrap();
+    // 4. Invalid UUID or wrong version (v4 instead of v7) -> 400 INVALID_TRANSACTION_ID;
+    //    missing/other-family -> 404 TRANSACTION_NOT_FOUND
+    for invalid in ["not-a-uuid".to_owned(), Uuid::new_v4().to_string()] {
+        let req = delete_req(
+            &format!("/transactions/{invalid}"),
+            fx.owner.user_id,
+            &fx.family_header(),
+        )
+        .unwrap();
+        assert_problem(
+            app.clone(),
+            req,
+            StatusCode::BAD_REQUEST,
+            "INVALID_TRANSACTION_ID",
+        )
+        .await
+        .unwrap();
+    }
     for missing in [TransactionId::now_v7(), other_family_tx.id()] {
         let req = delete_req(
             &format!("/transactions/{missing}"),

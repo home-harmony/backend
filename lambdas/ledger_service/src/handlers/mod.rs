@@ -41,7 +41,7 @@ fn parse_path_category_id(raw_id: &str) -> Result<CategoryId, Box<Response>> {
             ApiError::problem(
                 StatusCode::BAD_REQUEST,
                 "INVALID_CATEGORY_ID",
-                "Invalid category ID path parameter; expected UUID",
+                "Invalid category ID path parameter; expected UUID v4",
             )
             .into_response(),
         )
@@ -54,7 +54,7 @@ fn parse_path_transaction_id(raw_id: &str) -> Result<TransactionId, Box<Response
             ApiError::problem(
                 StatusCode::BAD_REQUEST,
                 "INVALID_TRANSACTION_ID",
-                "Invalid transaction ID path parameter; expected UUID",
+                "Invalid transaction ID path parameter; expected UUID v7",
             )
             .into_response(),
         )

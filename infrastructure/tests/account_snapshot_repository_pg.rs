@@ -84,8 +84,8 @@ async fn derived_balance_reflects_cross_currency_transfers_amendments_and_soft_d
     )
     .await?;
 
-    let salary_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[0].id);
-    let groceries_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let salary_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[0].id);
+    let groceries_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
 
     record_fx_transfer(
         &repos.transactions,
@@ -177,7 +177,7 @@ async fn watermarked_snapshots_stay_exact_across_backdated_writes_and_rebuilds()
 
     let oct_snap = assert_october_close_is_idempotent(&repos, &acct).await?;
 
-    let groceries_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
     let oct_15 = utc(2026, 10, 15, 10, 0, 0)?;
     amend_expense(
         &repos.transactions,
@@ -258,8 +258,8 @@ async fn seed_october_activity(
     fam: &FamilyFixture,
     acct: &PaymentAccount,
 ) -> Result<(Transaction, Transaction)> {
-    let salary_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[0].id);
-    let groceries_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let salary_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[0].id);
+    let groceries_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
     let income = record_income(
         &repos.transactions,
         fam,
@@ -363,7 +363,7 @@ async fn snapshot_keyset_pagination_and_cross_tenant_isolation() -> Result<()> {
     )
     .await?;
 
-    let groceries_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
     record_expense(
         &repos.transactions,
         &fam_a,

@@ -299,7 +299,8 @@ pub fn add_member(
     let uid = UserId::new_v4();
     let (inv, _) =
         family.create_invite(owner, role, permissions, None, InviteTtl::from_hours(24)?)?;
-    let (joined, _) = family.accept_invite(inv.token(), uid, MemberDisplayName::try_new(name)?)?;
+    let token = inv.token().context("raw invite token")?;
+    let (joined, _) = family.accept_invite(token, uid, MemberDisplayName::try_new(name)?)?;
     Ok((uid, joined.id()))
 }
 
@@ -322,7 +323,7 @@ pub fn seed_other_invite(
         Some(Relationship::try_new(relationship)?),
         InviteTtl::from_hours(24)?,
     )?;
-    Ok(invite.token())
+    invite.token().context("raw invite token")
 }
 
 pub fn mark_family_soft_deleted(family: &Family) -> Family {
@@ -510,7 +511,7 @@ fn clone_with_scope(family: &Family, scope: TokenScope) -> Family {
         TokenScope::One(target) => family
             .invite_tokens()
             .iter()
-            .filter(|t| t.token() == target)
+            .filter(|t| t.token() == Some(target))
             .cloned()
             .collect(),
     };
@@ -528,7 +529,7 @@ fn clone_with_scope(family: &Family, scope: TokenScope) -> Family {
 fn merge_back(stored: &mut Family, updated: Family) {
     let mut merged_tokens = stored.invite_tokens().to_vec();
     for tok in updated.invite_tokens() {
-        if let Some(pos) = merged_tokens.iter().position(|t| t.token() == tok.token()) {
+        if let Some(pos) = merged_tokens.iter().position(|t| t.id() == tok.id()) {
             merged_tokens[pos] = tok.clone();
         } else {
             merged_tokens.push(tok.clone());

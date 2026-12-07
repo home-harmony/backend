@@ -88,7 +88,7 @@ async fn system_categories_are_visible_filtered_and_protected_from_mutation() ->
     assert!(!income.is_empty());
     assert!(income.iter().all(|c| c.kind() == CategoryKind::Income));
 
-    let salary_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[0].id);
+    let salary_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[0].id);
     let salary = repos
         .categories
         .find_visible_by_id(fam.family_id, salary_id)
@@ -221,9 +221,9 @@ async fn record_persists_income_expense_transfer_and_cash_withdrawal_with_uuid_v
         t0,
     )
     .await?;
-    let salary_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[0].id);
-    let groceries_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
-    let atm_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[15].id);
+    let salary_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[0].id);
+    let groceries_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
+    let atm_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[15].id);
 
     let inc = record_income(
         &repos.transactions,
@@ -364,7 +364,7 @@ async fn record_rejects_missing_and_soft_deleted_accounts_and_categories() -> Re
         }
     );
 
-    let active_cat = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let active_cat = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
     soft_delete_account(&repos.accounts, &fam, acct.id(), t0).await?;
     let err = record_expense_raw(
         &repos.transactions,
@@ -402,7 +402,7 @@ async fn idempotency_replays_exact_payload_with_zero_events_and_rejects_modified
         t0,
     )
     .await?;
-    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
     let idem_key = Uuid::new_v4();
 
     let (first_outcome, first_events) = record_expense_raw(
@@ -469,7 +469,7 @@ async fn concurrent_identical_idempotency_key_resolves_to_one_created_and_one_re
         t0,
     )
     .await?;
-    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
     let idem_key = Uuid::new_v4();
 
     let (r1, r2) = tokio::join!(
@@ -585,7 +585,7 @@ async fn list_keyset_paginates_stably_across_identical_occurred_at_timestamps() 
         t0,
     )
     .await?;
-    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
 
     let mut seeded = Vec::new();
     for offset_secs in [-3600_i64, 0, 0, 0, 0, 0, 3600] {
@@ -639,9 +639,9 @@ async fn list_keyset_applies_filters_audit_toggle_and_tenant_isolation() -> Resu
         t0,
     )
     .await?;
-    let salary_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[0].id);
-    let groceries_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
-    let utilities_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[5].id);
+    let salary_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[0].id);
+    let groceries_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
+    let utilities_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[5].id);
 
     let inc = record_income(
         &repos.transactions,
@@ -713,7 +713,7 @@ async fn list_keyset_member_scope_includes_own_records_and_inbound_allowance_tra
     let (_container, repos) = start_repos().await?;
     let group = seed_multi_member_family(&repos.families, "Scoped Home").await?;
     let t0 = Utc::now().trunc_subsecs(6);
-    let groceries_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
 
     let owner_acct = register_account_for(
         &repos.accounts,
@@ -837,7 +837,7 @@ async fn list_keyset_projects_is_amended_and_touched_accounts_including_deleted_
     let fam = &group.family;
     let t0 = Utc::now().trunc_subsecs(6);
     let t1 = t0 + Duration::minutes(5);
-    let groceries_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
 
     let owner_acct = register_account_for(
         &repos.accounts,
@@ -967,7 +967,7 @@ async fn soft_delete_loads_original_accounts_for_ld21_including_deleted_own_acco
     let group = seed_multi_member_family(&repos.families, "LD-21 Home").await?;
     let fam = &group.family;
     let t0 = Utc::now().trunc_subsecs(6);
-    let groceries_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
 
     let owner_acct = register_account_for(
         &repos.accounts,
@@ -1122,7 +1122,7 @@ async fn amend_single_and_cross_currency_preserves_original_and_orders_audit_tra
         t0,
     )
     .await?;
-    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
 
     let orig_exp = record_expense(
         &repos.transactions,
@@ -1200,7 +1200,7 @@ async fn amend_idempotency_replays_with_zero_events_and_rejects_mismatch() -> Re
         t0,
     )
     .await?;
-    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
 
     let orig_a = record_expense(
         &repos.transactions,
@@ -1334,7 +1334,7 @@ async fn concurrent_double_amendment_with_distinct_keys_allows_exactly_one() -> 
         t0,
     )
     .await?;
-    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
 
     let orig = record_expense(
         &repos.transactions,
@@ -1406,7 +1406,7 @@ async fn soft_delete_hides_transaction_and_rejects_double_delete_amended_and_rev
         t0,
     )
     .await?;
-    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
 
     let tx_del = record_expense(
         &repos.transactions,
@@ -1655,7 +1655,7 @@ async fn seed_multi_member_family(
         now,
     )?;
     let (member, _) = family.accept_invite_at(
-        mem_inv.token(),
+        mem_inv.token().context("raw invite token")?,
         UserId::new_v4(),
         MemberDisplayName::try_new("Spouse")?,
         now,
@@ -1669,7 +1669,7 @@ async fn seed_multi_member_family(
         now,
     )?;
     let (child, _) = family.accept_invite_at(
-        child_inv.token(),
+        child_inv.token().context("raw invite token")?,
         UserId::new_v4(),
         MemberDisplayName::try_new("Kid")?,
         now,
@@ -2164,7 +2164,7 @@ async fn collect_all_keyset_pages(
             break;
         };
         assert!(page.has_more);
-        cursor = Some((next.timestamp, TransactionId::from_uuid(next.id)));
+        cursor = Some((next.timestamp, TransactionId::from_uuid_unchecked(next.id)));
     }
     Ok(collected)
 }

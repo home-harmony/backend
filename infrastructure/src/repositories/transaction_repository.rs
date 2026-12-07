@@ -982,8 +982,8 @@ fn reconstitute_account_access(row: AccountAccessRow) -> Result<AccountAccess, D
         .map_err(|err| internal_err("Invalid persisted account currency", err))?;
 
     Ok(AccountAccess {
-        account_id: AccountId::from_uuid(row.id),
-        owner_member_id: MemberId::from_uuid(row.owner_member_id),
+        account_id: AccountId::from_uuid_unchecked(row.id),
+        owner_member_id: MemberId::from_uuid_unchecked(row.owner_member_id),
         kind,
         currency,
         is_deleted: row.deleted_at.is_some(),
@@ -1055,16 +1055,18 @@ fn reconstitute_transaction(row: TransactionRow) -> Result<Transaction, DomainEr
     let description = parse_optional_description(row.description)?;
 
     Ok(Transaction::reconstitute(TransactionParams {
-        id: TransactionId::from_uuid(row.id),
-        family_id: FamilyId::from_uuid(row.family_id),
-        recorded_by: MemberId::from_uuid(row.recorded_by),
+        id: TransactionId::from_uuid_unchecked(row.id),
+        family_id: FamilyId::from_uuid_unchecked(row.family_id),
+        recorded_by: MemberId::from_uuid_unchecked(row.recorded_by),
         kind,
         amount,
         destination_amount,
-        source_account_id: row.source_account_id.map(AccountId::from_uuid),
-        destination_account_id: row.destination_account_id.map(AccountId::from_uuid),
-        category_id: row.category_id.map(CategoryId::from_uuid),
-        amendment_of_id: row.amendment_of_id.map(TransactionId::from_uuid),
+        source_account_id: row.source_account_id.map(AccountId::from_uuid_unchecked),
+        destination_account_id: row
+            .destination_account_id
+            .map(AccountId::from_uuid_unchecked),
+        category_id: row.category_id.map(CategoryId::from_uuid_unchecked),
+        amendment_of_id: row.amendment_of_id.map(TransactionId::from_uuid_unchecked),
         tags,
         description,
         occurred_at: row.occurred_at,
@@ -1166,7 +1168,7 @@ mod tests {
     #[test]
     fn reconstitute_transaction_trims_currencies_and_parses_tags() {
         let row = valid_tx_row();
-        let expected_id = TransactionId::from_uuid(row.id);
+        let expected_id = TransactionId::from_uuid_unchecked(row.id);
         let tx = reconstitute_transaction(row).expect("valid transaction row");
 
         assert_eq!(tx.id(), expected_id);

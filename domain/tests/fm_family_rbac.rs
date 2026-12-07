@@ -597,6 +597,11 @@ fn create_test_family(owner_user_id: UserId) -> Result<(Family, MemberId), Domai
     Ok((family, owner_member_id))
 }
 
+/// The raw bearer secret of an invite created in this test (never absent for a fresh invite).
+fn raw_token(invite: &InviteToken) -> Result<InviteTokenId, DomainError> {
+    invite.token().ok_or(DomainError::InviteTokenNotFound)
+}
+
 fn add_fixture_member(
     family: &mut Family,
     owner_user_id: UserId,
@@ -608,7 +613,7 @@ fn add_fixture_member(
     let (token, _) =
         family.create_invite_at(owner_user_id, role, permissions, None, ttl, base_time())?;
     let (member, _) = family.accept_invite_at(
-        token.token(),
+        raw_token(&token)?,
         member_user_id,
         MemberDisplayName::try_new("Bob")?,
         base_time() + Duration::hours(1),
@@ -704,7 +709,7 @@ fn assert_existing_active_rejected(
     let name = MemberDisplayName::try_new("Dup")?;
     let err = fx
         .family
-        .accept_invite_at(token.token(), fx.member_user_id, name, now)
+        .accept_invite_at(raw_token(&token)?, fx.member_user_id, name, now)
         .err();
     let expected = Some(DomainError::MemberAlreadyExists {
         user_id: fx.member_user_id,
@@ -735,7 +740,7 @@ fn assert_reactivated(
         now,
     )?;
     let (member, events) = fx.family.accept_invite_at(
-        token.token(),
+        raw_token(&token)?,
         fx.member_user_id,
         MemberDisplayName::try_new("Grandma Alice")?,
         now + Duration::minutes(1),
@@ -1007,11 +1012,13 @@ fn accept_special_invite(
     now: DateTime<Utc>,
 ) -> Result<(), DomainError> {
     let (token_id, accept_at) = match (given, fx.invite.as_ref()) {
-        (FamilyGivenState::ExpiredInviteAtBoundary, Some(inv)) => (inv.token(), inv.expires_at()),
-        (FamilyGivenState::ExpiredInviteAfterBoundary, Some(inv)) => {
-            (inv.token(), inv.expires_at() + Duration::seconds(1))
+        (FamilyGivenState::ExpiredInviteAtBoundary, Some(inv)) => {
+            (raw_token(inv)?, inv.expires_at())
         }
-        (FamilyGivenState::UsedInvite, Some(inv)) => (inv.token(), now),
+        (FamilyGivenState::ExpiredInviteAfterBoundary, Some(inv)) => {
+            (raw_token(inv)?, inv.expires_at() + Duration::seconds(1))
+        }
+        (FamilyGivenState::UsedInvite, Some(inv)) => (raw_token(inv)?, now),
         _ => (InviteTokenId::new_v4(), now),
     };
     fx.family
@@ -1031,7 +1038,7 @@ fn fm_30_create_invite_populates_hash_and_emits_hashed_event() {
         .create_invite_at(fx.owner_user_id, Role::Guest, perms.clone(), None, ttl, now)
         .unwrap();
 
-    let expected_hash = domain::family::InviteTokenHash::from_token_id(invite.token());
+    let expected_hash = domain::family::InviteTokenHash::from_token_id(invite.token().unwrap());
     assert_eq!(invite.token_hash(), &expected_hash);
     assert_eq!(events.len(), 1);
     match &events[0] {
@@ -1050,7 +1057,7 @@ fn fm_30_create_invite_populates_hash_and_emits_hashed_event() {
         other => panic!("FM-30: expected MemberInvited, got {other:?}"),
     }
     let event_json = serde_json::to_string(&events[0]).unwrap();
-    assert!(!event_json.contains(&invite.token().to_string()));
+    assert!(!event_json.contains(&invite.token().unwrap().to_string()));
 }
 
 #[test]

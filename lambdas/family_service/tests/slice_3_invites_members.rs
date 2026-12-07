@@ -382,7 +382,7 @@ async fn post_member_marks_token_used_and_returns_201_when_publish_fails() -> Re
     let used_invite = saved
         .invite_tokens()
         .iter()
-        .find(|t| t.token() == token)
+        .find(|t| t.token() == Some(token))
         .context("accepted invite token")?;
     assert!(used_invite.is_used());
     assert!(saved.active_members().any(|m| m.user_id() == newcomer));
@@ -518,7 +518,7 @@ async fn post_member_rejects_already_active_member_without_consuming_token() -> 
     let still_unused = stored
         .invite_tokens()
         .iter()
-        .find(|t| t.token() == fresh_tok)
+        .find(|t| t.token() == Some(fresh_tok))
         .context("fresh token")?;
     assert!(!still_unused.is_used());
     Ok(())
@@ -689,7 +689,9 @@ fn seed_token_scenarios(
     family: &mut Family,
     owner: UserId,
 ) -> Result<(InviteTokenId, InviteTokenId, InviteTokenId)> {
-    let used_tok = family.invite_tokens()[0].token();
+    let used_tok = family.invite_tokens()[0]
+        .token()
+        .context("raw invite token")?;
     let past = Utc::now() - Duration::hours(48);
     let (expired, _) = family.create_invite_at(
         owner,
@@ -706,5 +708,7 @@ fn seed_token_scenarios(
         None,
         InviteTtl::from_hours(24)?,
     )?;
-    Ok((used_tok, expired.token(), fresh.token()))
+    let expired_tok = expired.token().context("raw invite token")?;
+    let fresh_tok = fresh.token().context("raw invite token")?;
+    Ok((used_tok, expired_tok, fresh_tok))
 }
