@@ -13,7 +13,8 @@ use domain::{
     errors::DomainError,
     events::DomainEvent,
     shared_kernel::{
-        AccountId, CurrencyCode, FamilyId, HexColor, MemberId, Money, SignedMoney, Updated,
+        AccountId, CurrencyCode, FamilyId, HexColor, MemberId, PositiveMoney, SignedMoney,
+        Updated,
     },
 };
 
@@ -238,7 +239,7 @@ async fn insert_account_row(
     .bind(account.kind().as_str())
     .bind(account.currency().as_str())
     .bind(account.opening_balance().amount())
-    .bind(account.credit_limit().map(Money::amount))
+    .bind(account.credit_limit().map(PositiveMoney::amount))
     .bind(account.last_four().map(LastFour::as_str))
     .bind(account.bank_name().map(BankName::as_str))
     .bind(account.color().map(HexColor::as_str))
@@ -315,7 +316,7 @@ async fn update_account_row(
     .bind(account.family_id().into_inner())
     .bind(account.id().into_inner())
     .bind(account.name().as_str())
-    .bind(account.credit_limit().map(Money::amount))
+    .bind(account.credit_limit().map(PositiveMoney::amount))
     .bind(account.last_four().map(LastFour::as_str))
     .bind(account.bank_name().map(BankName::as_str))
     .bind(account.color().map(HexColor::as_str))
@@ -383,8 +384,8 @@ fn reconstitute_account(row: PaymentAccountRow) -> Result<PaymentAccount, Domain
 fn parse_optional_credit_limit(
     raw: Option<Decimal>,
     currency: &CurrencyCode,
-) -> Result<Option<Money>, DomainError> {
-    raw.map(|amount| Money::new(amount, currency.clone()))
+) -> Result<Option<PositiveMoney>, DomainError> {
+    raw.map(|amount| PositiveMoney::new(amount, currency.clone()))
         .transpose()
         .map_err(|err| internal_err("Invalid persisted credit limit", err))
 }
@@ -447,7 +448,7 @@ mod tests {
         assert_eq!(account.currency().as_str(), "USD");
         assert_eq!(account.opening_balance().amount(), Decimal::new(-45025, 2));
         assert_eq!(
-            account.credit_limit().map(Money::amount),
+            account.credit_limit().map(PositiveMoney::amount),
             Some(Decimal::new(1000000, 2))
         );
         assert_eq!(account.last_four().map(LastFour::as_str), Some("4242"));
@@ -470,6 +471,13 @@ mod tests {
         bad_limit.credit_limit = Some(Decimal::new(-100, 2));
         assert!(matches!(
             reconstitute_account(bad_limit),
+            Err(DomainError::Internal { .. })
+        ));
+
+        let mut zero_limit = valid_row();
+        zero_limit.credit_limit = Some(Decimal::ZERO);
+        assert!(matches!(
+            reconstitute_account(zero_limit),
             Err(DomainError::Internal { .. })
         ));
     }

@@ -9,19 +9,12 @@ use std::fmt;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use super::{currency_code::CurrencyCode, money::Money};
+use super::currency_code::CurrencyCode;
 use crate::errors::DomainError;
 
 /// A signed monetary amount with an associated [`CurrencyCode`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "RawSignedMoney")]
 pub struct SignedMoney {
-    amount: Decimal,
-    currency: CurrencyCode,
-}
-
-#[derive(Deserialize)]
-struct RawSignedMoney {
     amount: Decimal,
     currency: CurrencyCode,
 }
@@ -39,15 +32,6 @@ impl SignedMoney {
         Self {
             amount: Decimal::ZERO,
             currency,
-        }
-    }
-
-    /// Promotes a non-negative [`Money`] into `SignedMoney`.
-    #[must_use]
-    pub fn from_money(money: &Money) -> Self {
-        Self {
-            amount: money.amount(),
-            currency: money.currency().clone(),
         }
     }
 
@@ -132,14 +116,6 @@ impl SignedMoney {
             });
         }
         Ok(())
-    }
-}
-
-impl TryFrom<RawSignedMoney> for SignedMoney {
-    type Error = DomainError;
-
-    fn try_from(raw: RawSignedMoney) -> Result<Self, Self::Error> {
-        Ok(Self::new(raw.amount, raw.currency))
     }
 }
 

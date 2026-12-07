@@ -22,8 +22,8 @@ use domain::{
     events::DomainEvent,
     family::MembershipReader,
     shared_kernel::{
-        AccountId, CurrencyCode, EventPublisher, FamilyId, HexColor, MemberId, Money, Role,
-        SignedMoney,
+        AccountId, CurrencyCode, EventPublisher, FamilyId, HexColor, MemberId, PositiveMoney,
+        Role, SignedMoney,
     },
 };
 
@@ -347,7 +347,7 @@ fn apply_account_update(
 ) -> Result<(PaymentAccount, Vec<DomainEvent>), DomainError> {
     let credit_limit = fields
         .credit_limit_amount
-        .map(|amt| Money::new(amt, account.currency().clone()))
+        .map(|amt| PositiveMoney::new(amt, account.currency().clone()))
         .transpose()?;
     // Cloned per attempt because OCC retries may re-execute this closure.
     let params = UpdateAccountParams {
@@ -400,10 +400,10 @@ fn parse_opening_balance(
 fn parse_credit_limit(
     raw: Option<&str>,
     currency: &CurrencyCode,
-) -> Result<Option<Money>, DomainError> {
+) -> Result<Option<PositiveMoney>, DomainError> {
     raw.map(|value| {
         let amount = parse_numeric_19_4(value, "credit_limit")?;
-        Money::new(amount, currency.clone())
+        PositiveMoney::new(amount, currency.clone())
     })
     .transpose()
 }

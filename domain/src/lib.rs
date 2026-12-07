@@ -8,7 +8,7 @@
 //!
 //! ```text
 //! domain/
-//! ├── shared_kernel/  — Ids, Money, CurrencyCode, Role/Permission, EventPublisher, Updated<T>
+//! ├── shared_kernel/  — Ids, SignedMoney/PositiveMoney, CurrencyCode, Role/Permission, EventPublisher, Updated<T>
 //! ├── family/         — Family aggregate, members, invites, family ports
 //! ├── accounts/       — PaymentAccount, AccountBalanceSnapshot, account ports
 //! ├── ledger/         — Category, Transaction, ledger ports

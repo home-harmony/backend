@@ -28,105 +28,8 @@ use domain::ledger::{
 use domain::shared_kernel::currency_code::CurrencyCodeError;
 use domain::shared_kernel::hex_color::HexColorError;
 use domain::shared_kernel::{
-    CurrencyCode, HexColor, InviteTokenId, Money, PositiveMoney, SignedMoney, YearMonth,
+    CurrencyCode, HexColor, InviteTokenId, PositiveMoney, SignedMoney, YearMonth,
 };
-
-#[test]
-fn vo_01_money_construction_rejects_negative_and_accepts_non_negative() {
-    let usd = CurrencyCode::try_new("USD").unwrap();
-
-    let zero = Money::new(dec!(0.00), usd.clone()).unwrap();
-    assert!(zero.is_zero());
-    assert_eq!(zero.amount(), dec!(0.00));
-
-    let positive = Money::new(dec!(0.01), usd.clone()).unwrap();
-    assert!(!positive.is_zero());
-    assert_eq!(positive.amount(), dec!(0.01));
-
-    let err = Money::new(dec!(-0.01), usd).unwrap_err();
-    assert_eq!(
-        err,
-        DomainError::NegativeAmount {
-            amount: dec!(-0.01)
-        }
-    );
-}
-
-#[test]
-fn vo_02_money_addition_requires_matching_currency_and_detects_overflow() {
-    let usd = CurrencyCode::try_new("USD").unwrap();
-    let eur = CurrencyCode::try_new("EUR").unwrap();
-
-    let sum = Money::new(dec!(10.50), usd.clone())
-        .unwrap()
-        .add(&Money::new(dec!(4.50), usd.clone()).unwrap())
-        .unwrap();
-    assert_eq!(sum.amount(), dec!(15.00));
-    assert_eq!(sum.currency(), &usd);
-
-    let mismatch = Money::zero(usd.clone())
-        .add(&Money::zero(eur.clone()))
-        .unwrap_err();
-    assert_eq!(
-        mismatch,
-        DomainError::CurrencyMismatch {
-            expected: usd.clone(),
-            actual: eur
-        }
-    );
-
-    let overflow = Money::new(Decimal::MAX, usd.clone())
-        .unwrap()
-        .add(&Money::new(dec!(1), usd).unwrap())
-        .unwrap_err();
-    assert_eq!(
-        overflow,
-        DomainError::ArithmeticOverflow {
-            operation: "money addition"
-        }
-    );
-}
-
-#[test]
-fn vo_03_money_subtraction_requires_matching_currency_and_non_negative_result() {
-    let usd = CurrencyCode::try_new("USD").unwrap();
-    let mdl = CurrencyCode::try_new("MDL").unwrap();
-
-    let diff = Money::new(dec!(50.00), usd.clone())
-        .unwrap()
-        .sub(&Money::new(dec!(20.00), usd.clone()).unwrap())
-        .unwrap();
-    assert_eq!(diff.amount(), dec!(30.00));
-
-    let zero_diff = Money::new(dec!(50.00), usd.clone())
-        .unwrap()
-        .sub(&Money::new(dec!(50.00), usd.clone()).unwrap())
-        .unwrap();
-    assert!(zero_diff.is_zero());
-
-    let negative = Money::new(dec!(5.00), usd.clone())
-        .unwrap()
-        .sub(&Money::new(dec!(10.00), usd.clone()).unwrap())
-        .unwrap_err();
-    assert_eq!(
-        negative,
-        DomainError::NegativeAmount {
-            amount: dec!(-5.00)
-        }
-    );
-
-    let mismatch = Money::new(dec!(50.00), usd.clone())
-        .unwrap()
-        .sub(&Money::new(dec!(10.00), mdl.clone()).unwrap())
-        .unwrap_err();
-    assert_eq!(
-        mismatch,
-        DomainError::CurrencyMismatch {
-            expected: usd,
-            actual: mdl
-        }
-    );
-}
 
 #[test]
 fn vo_04_currency_code_enforces_three_trimmed_uppercase_ascii_letters() {
@@ -176,34 +79,6 @@ fn vo_05_family_name_trims_and_enforces_1_to_200_unicode_chars() {
         DomainError::from(err),
         DomainError::InvalidFamilyName { .. }
     ));
-}
-
-#[test]
-fn vo_06_money_multiply_and_deserialization_preserve_invariants() {
-    let usd = CurrencyCode::try_new("USD").unwrap();
-    let base = Money::new(dec!(1000.00), usd.clone()).unwrap();
-    let scaled = base.multiply(dec!(1.05)).unwrap();
-    assert_eq!(scaled.amount(), dec!(1050.00));
-    assert_eq!(scaled.currency(), &usd);
-
-    let neg_factor = Money::zero(usd.clone()).multiply(dec!(-1)).unwrap_err();
-    assert_eq!(neg_factor, DomainError::NegativeAmount { amount: dec!(-1) });
-
-    let overflow = Money::new(Decimal::MAX, usd)
-        .unwrap()
-        .multiply(dec!(2))
-        .unwrap_err();
-    assert_eq!(
-        overflow,
-        DomainError::ArithmeticOverflow {
-            operation: "money multiplication"
-        }
-    );
-
-    assert!(serde_json::from_str::<Money>(r#"{"amount":"-1.00","currency":"USD"}"#).is_err());
-    assert!(serde_json::from_str::<Money>(r#"{"amount":"1.00","currency":"usd"}"#).is_err());
-    let valid: Money = serde_json::from_str(r#"{"amount":"1.00","currency":"USD"}"#).unwrap();
-    assert_eq!(valid.amount(), dec!(1.00));
 }
 
 #[test]
@@ -465,12 +340,8 @@ fn vo_13_signed_money_supports_negative_zero_positive_with_currency_checks() {
 fn vo_14_positive_money_requires_strictly_positive_amounts() {
     let usd = CurrencyCode::try_new("USD").unwrap();
     let min_pos = PositiveMoney::new(dec!(0.0001), usd.clone()).unwrap();
-    assert_eq!(
-        min_pos.as_money(),
-        Money::new(dec!(0.0001), usd.clone()).unwrap()
-    );
-    let into_money: Money = min_pos.into();
-    assert_eq!(into_money.amount(), dec!(0.0001));
+    assert_eq!(min_pos.amount(), dec!(0.0001));
+    assert_eq!(min_pos.currency(), &usd);
 
     for non_pos in [dec!(0.00), dec!(-0.01)] {
         assert_eq!(

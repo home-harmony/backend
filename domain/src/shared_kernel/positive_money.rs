@@ -1,26 +1,21 @@
 //! `PositiveMoney` — strictly positive (`> 0`) currency-tagged monetary amount.
 //!
 //! Enforced on every ledger transaction leg (`amount` and `destination_amount`)
-//! to prevent zero-value ledger noise and division-by-zero in implied FX rates.
+//! to prevent zero-value ledger noise and division-by-zero in implied FX rates,
+//! and on `PaymentAccount.credit_limit` (absence of a limit is `None`, not zero).
 
 use std::fmt;
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use super::{currency_code::CurrencyCode, money::Money};
+use super::{currency_code::CurrencyCode, signed_money::SignedMoney};
 use crate::errors::DomainError;
 
 /// A strictly positive (`> 0`) monetary amount with an associated [`CurrencyCode`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "RawPositiveMoney")]
+#[serde(try_from = "SignedMoney")]
 pub struct PositiveMoney {
-    amount: Decimal,
-    currency: CurrencyCode,
-}
-
-#[derive(Deserialize)]
-struct RawPositiveMoney {
     amount: Decimal,
     currency: CurrencyCode,
 }
@@ -45,31 +40,14 @@ impl PositiveMoney {
     pub fn currency(&self) -> &CurrencyCode {
         &self.currency
     }
-
-    /// Converts a borrow into a non-negative [`Money`] value.
-    #[must_use]
-    pub fn as_money(&self) -> Money {
-        Money::from_positive(self)
-    }
-
-    /// Consumes `self` into a non-negative [`Money`] value.
-    #[must_use]
-    pub fn into_money(self) -> Money {
-        Money::from_positive(&self)
-    }
 }
 
-impl From<PositiveMoney> for Money {
-    fn from(value: PositiveMoney) -> Self {
-        Self::from_positive(&value)
-    }
-}
-
-impl TryFrom<RawPositiveMoney> for PositiveMoney {
+/// Narrows a [`SignedMoney`] into `PositiveMoney`, rejecting zero and negative amounts.
+impl TryFrom<SignedMoney> for PositiveMoney {
     type Error = DomainError;
 
-    fn try_from(raw: RawPositiveMoney) -> Result<Self, Self::Error> {
-        Self::new(raw.amount, raw.currency)
+    fn try_from(value: SignedMoney) -> Result<Self, Self::Error> {
+        Self::new(value.amount(), value.currency().clone())
     }
 }
 

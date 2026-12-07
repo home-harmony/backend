@@ -20,7 +20,8 @@ use domain::{
     events::DomainEvent,
     family::{Family, FamilyName, FamilyRepository, InviteTtl, MemberDisplayName, TokenScope},
     shared_kernel::{
-        AccountId, CurrencyCode, FamilyId, HexColor, MemberId, Money, Role, SignedMoney, UserId,
+        AccountId, CurrencyCode, FamilyId, HexColor, MemberId, PositiveMoney, Role, SignedMoney,
+        UserId,
     },
 };
 use infrastructure::{
@@ -404,7 +405,7 @@ fn build_credit_card(
             kind: AccountKind::CreditCard,
             currency: usd.clone(),
             opening_balance: SignedMoney::new(Decimal::new(-12505678, 4), usd.clone()),
-            credit_limit: Some(Money::new(Decimal::new(500000, 2), usd)?),
+            credit_limit: Some(PositiveMoney::new(Decimal::new(500000, 2), usd)?),
             last_four: Some(LastFour::try_new("4242")?),
             bank_name: Some(BankName::try_new("Chase")?),
             color: Some(HexColor::try_new("#1a2b3c")?),
@@ -507,7 +508,7 @@ fn build_updated_card_params(caller_member_id: MemberId) -> Result<UpdateAccount
         caller_role: Role::Owner,
         caller_permissions: vec![],
         name: AccountName::try_new("Renamed Reserve")?,
-        credit_limit: Some(Money::new(Decimal::new(850000, 2), usd)?),
+        credit_limit: Some(PositiveMoney::new(Decimal::new(850000, 2), usd)?),
         last_four: Some(LastFour::try_new("9999")?),
         bank_name: Some(BankName::try_new("Amex")?),
         color: Some(HexColor::try_new("#FFAA00")?),
@@ -567,7 +568,7 @@ fn assert_updated_card_fields(reloaded: &PaymentAccount, original: &PaymentAccou
     assert_eq!(reloaded.created_at(), original.created_at());
     assert_eq!(reloaded.name().as_str(), "Renamed Reserve");
     assert_eq!(
-        reloaded.credit_limit().map(Money::amount),
+        reloaded.credit_limit().map(PositiveMoney::amount),
         Some(Decimal::new(850000, 2))
     );
     assert_eq!(reloaded.last_four().map(LastFour::as_str), Some("9999"));

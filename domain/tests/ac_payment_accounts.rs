@@ -12,7 +12,7 @@ use domain::accounts::{
 use domain::errors::DomainError;
 use domain::events::DomainEvent;
 use domain::shared_kernel::{
-    AccountId, CurrencyCode, FamilyId, HexColor, MemberId, Money, Permission, PositiveMoney, Role,
+    AccountId, CurrencyCode, FamilyId, HexColor, MemberId, Permission, PositiveMoney, Role,
     SignedMoney, SnapshotId, YearMonth,
 };
 
@@ -436,6 +436,12 @@ fn ac_21_backdated_cross_currency_transfer_applies_native_currency_legs() {
     assert_ac_21_backdated_fx_transfer().unwrap();
 }
 
+#[test]
+fn ac_22_zero_or_negative_credit_limit_is_unrepresentable_and_none_means_no_limit() {
+    assert_ac_22_non_positive_credit_limit_rejected().unwrap();
+    assert_ac_22_none_credit_limit_registers().unwrap();
+}
+
 fn assert_view_result(case: &ViewCase, result: Result<(), DomainError>) {
     if case.expected_allowed {
         assert_eq!(
@@ -472,10 +478,6 @@ fn signed_money(cents: i64, currency: CurrencyCode) -> Result<SignedMoney, Domai
     Ok(SignedMoney::new(Decimal::new(cents, 2), currency))
 }
 
-fn money(cents: i64, currency: CurrencyCode) -> Result<Money, DomainError> {
-    Money::new(Decimal::new(cents, 2), currency)
-}
-
 fn base_credit_card_params(
     caller_member_id: MemberId,
     owner_member_id: MemberId,
@@ -492,7 +494,7 @@ fn base_credit_card_params(
         kind: AccountKind::CreditCard,
         currency: usd()?,
         opening_balance: signed_money(-25_000, usd()?)?,
-        credit_limit: Some(money(500_000, usd()?)?),
+        credit_limit: Some(pos_money(500_000, usd()?)?),
         last_four: Some(LastFour::try_new("4242")?),
         bank_name: Some(BankName::try_new("Chase")?),
         color: Some(HexColor::try_new("#1A2B3C")?),
@@ -537,7 +539,7 @@ fn assert_ac_01_credit_card_registration(
     );
     assert_eq!(
         account.credit_limit(),
-        Some(&money(500_000, usd()?)?),
+        Some(&pos_money(500_000, usd()?)?),
         "AC-01"
     );
     assert_eq!(
@@ -596,7 +598,7 @@ fn assert_ac_02_rejects_kind(kind: AccountKind) -> Result<(), DomainError> {
     let member_id = MemberId::new_v4();
     let mut bad_reg = base_credit_card_params(member_id, member_id, Role::Member, &[])?;
     bad_reg.kind = kind;
-    bad_reg.credit_limit = Some(money(100_000, usd()?)?);
+    bad_reg.credit_limit = Some(pos_money(100_000, usd()?)?);
     assert_eq!(
         PaymentAccount::register(bad_reg).err(),
         Some(DomainError::CreditLimitNotAllowed { kind }),
@@ -614,7 +616,7 @@ fn assert_ac_02_rejects_kind(kind: AccountKind) -> Result<(), DomainError> {
         caller_role: Role::Member,
         caller_permissions: vec![],
         name: AccountName::try_new("Renamed")?,
-        credit_limit: Some(money(100_000, usd()?)?),
+        credit_limit: Some(pos_money(100_000, usd()?)?),
         last_four: None,
         bank_name: None,
         color: None,
@@ -662,7 +664,7 @@ fn assert_ac_03_opening_balance_mismatch() -> Result<(), DomainError> {
 fn assert_ac_03_credit_limit_mismatch_on_register() -> Result<(), DomainError> {
     let member_id = MemberId::new_v4();
     let mut params = base_credit_card_params(member_id, member_id, Role::Member, &[])?;
-    params.credit_limit = Some(money(500_000, eur()?)?);
+    params.credit_limit = Some(pos_money(500_000, eur()?)?);
     assert_eq!(
         PaymentAccount::register(params).err(),
         Some(DomainError::CurrencyMismatch {
@@ -683,7 +685,7 @@ fn assert_ac_03_credit_limit_mismatch_on_update() -> Result<(), DomainError> {
         caller_role: Role::Member,
         caller_permissions: vec![],
         name: AccountName::try_new("Updated Card")?,
-        credit_limit: Some(money(500_000, eur()?)?),
+        credit_limit: Some(pos_money(500_000, eur()?)?),
         last_four: None,
         bank_name: None,
         color: None,
@@ -728,7 +730,7 @@ fn assert_ac_05_update_succeeds(spec: &CallerSpec) -> Result<(), DomainError> {
     let before = account.clone();
 
     let new_name = AccountName::try_new("Amex Platinum")?;
-    let new_limit = money(1_200_000, usd()?)?;
+    let new_limit = pos_money(1_200_000, usd()?)?;
     let new_last_four = LastFour::try_new("9999")?;
     let new_bank = BankName::try_new("American Express")?;
     let new_color = HexColor::try_new("#FF00AA")?;
@@ -913,7 +915,7 @@ fn assert_ac_07_rejects_mutations_on_reconstituted_deleted() -> Result<(), Domai
         kind: AccountKind::CreditCard,
         currency: usd()?,
         opening_balance: signed_money(0, usd()?)?,
-        credit_limit: Some(money(100_000, usd()?)?),
+        credit_limit: Some(pos_money(100_000, usd()?)?),
         last_four: None,
         bank_name: None,
         color: None,
@@ -990,6 +992,31 @@ fn mdl() -> Result<CurrencyCode, DomainError> {
 
 fn pos_money(cents: i64, currency: CurrencyCode) -> Result<PositiveMoney, DomainError> {
     PositiveMoney::new(Decimal::new(cents, 2), currency)
+}
+
+fn assert_ac_22_non_positive_credit_limit_rejected() -> Result<(), DomainError> {
+    for cents in [0, -100] {
+        let amount = Decimal::new(cents, 2);
+        assert_eq!(
+            pos_money(cents, usd()?),
+            Err(DomainError::NonPositiveAmount { amount }),
+            "AC-22: credit_limit of {amount} USD must be rejected"
+        );
+    }
+    Ok(())
+}
+
+fn assert_ac_22_none_credit_limit_registers() -> Result<(), DomainError> {
+    let member_id = MemberId::new_v4();
+    let mut params = base_credit_card_params(member_id, member_id, Role::Member, &[])?;
+    params.credit_limit = None;
+    let (account, _) = PaymentAccount::register(params)?;
+    assert_eq!(account.kind(), AccountKind::CreditCard, "AC-22");
+    assert!(
+        account.credit_limit().is_none(),
+        "AC-22: no credit limit is None"
+    );
+    Ok(())
 }
 
 fn utc_rfc3339(ts: &str) -> Result<DateTime<Utc>, DomainError> {

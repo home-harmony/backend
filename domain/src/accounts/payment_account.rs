@@ -3,7 +3,8 @@
 //! # Invariants enforced:
 //! - Registration requires `Permission::ManageOwnAccounts`; only `Role::Owner` may register an
 //!   account on behalf of another member (`owner_member_id != caller_member_id`).
-//! - `credit_limit` is permitted only when `kind == AccountKind::CreditCard`.
+//! - `credit_limit` is permitted only when `kind == AccountKind::CreditCard`, and is strictly
+//!   positive (`PositiveMoney`): "no limit" is `None`, never `Some(0)` (`AC-22`).
 //! - `opening_balance` and `credit_limit` currencies must match the account's `currency`.
 //! - Soft-deleted accounts (`deleted_at.is_some()`) cannot be updated or deleted again.
 //! - Updating or soft-deleting requires `Role::Owner` or the account owner with
@@ -23,7 +24,7 @@ use crate::{
         currency_code::CurrencyCode,
         hex_color::HexColor,
         ids::{AccountId, FamilyId, MemberId},
-        money::Money,
+        positive_money::PositiveMoney,
         signed_money::SignedMoney,
     },
 };
@@ -40,7 +41,7 @@ pub struct RegisterAccountParams {
     pub kind: AccountKind,
     pub currency: CurrencyCode,
     pub opening_balance: SignedMoney,
-    pub credit_limit: Option<Money>,
+    pub credit_limit: Option<PositiveMoney>,
     pub last_four: Option<LastFour>,
     pub bank_name: Option<BankName>,
     pub color: Option<HexColor>,
@@ -54,7 +55,7 @@ pub struct UpdateAccountParams {
     pub caller_role: Role,
     pub caller_permissions: Vec<Permission>,
     pub name: AccountName,
-    pub credit_limit: Option<Money>,
+    pub credit_limit: Option<PositiveMoney>,
     pub last_four: Option<LastFour>,
     pub bank_name: Option<BankName>,
     pub color: Option<HexColor>,
@@ -71,7 +72,7 @@ pub struct PaymentAccountParams {
     pub kind: AccountKind,
     pub currency: CurrencyCode,
     pub opening_balance: SignedMoney,
-    pub credit_limit: Option<Money>,
+    pub credit_limit: Option<PositiveMoney>,
     pub last_four: Option<LastFour>,
     pub bank_name: Option<BankName>,
     pub color: Option<HexColor>,
@@ -94,7 +95,7 @@ pub struct PaymentAccount {
     kind: AccountKind,
     currency: CurrencyCode,
     opening_balance: SignedMoney,
-    credit_limit: Option<Money>,
+    credit_limit: Option<PositiveMoney>,
     last_four: Option<LastFour>,
     bank_name: Option<BankName>,
     color: Option<HexColor>,
@@ -273,7 +274,7 @@ impl PaymentAccount {
     }
 
     #[must_use]
-    pub fn credit_limit(&self) -> Option<&Money> {
+    pub fn credit_limit(&self) -> Option<&PositiveMoney> {
         self.credit_limit.as_ref()
     }
 
@@ -356,7 +357,7 @@ fn authorize_registration(
 fn validate_credit_limit(
     kind: AccountKind,
     expected_currency: &CurrencyCode,
-    credit_limit: Option<&Money>,
+    credit_limit: Option<&PositiveMoney>,
 ) -> Result<(), DomainError> {
     let Some(limit) = credit_limit else {
         return Ok(());

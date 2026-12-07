@@ -33,9 +33,6 @@ pub enum DomainError {
         actual: CurrencyCode,
     },
 
-    #[error("Amount cannot be negative: {amount}")]
-    NegativeAmount { amount: Decimal },
-
     #[error("Amount must be strictly positive: {amount}")]
     NonPositiveAmount { amount: Decimal },
 

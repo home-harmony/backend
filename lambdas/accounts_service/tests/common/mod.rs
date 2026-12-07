@@ -33,7 +33,7 @@ use domain::{
     events::DomainEvent,
     family::{MemberAccess, MembershipReader},
     shared_kernel::{
-        AccountId, CurrencyCode, FamilyId, HexColor, MemberId, Money, Permission, PositiveMoney,
+        AccountId, CurrencyCode, FamilyId, HexColor, MemberId, Permission, PositiveMoney,
         Role, SignedMoney, SnapshotId, Updated, UserId, YearMonth,
     },
 };
@@ -647,7 +647,7 @@ pub fn seed_account(
 ) -> Result<PaymentAccount> {
     let curr = CurrencyCode::try_new(currency)?;
     let limit = credit_limit
-        .map(|amt| Money::new(amt, curr.clone()))
+        .map(|amt| PositiveMoney::new(amt, curr.clone()))
         .transpose()?;
     let (account, _) = PaymentAccount::register(RegisterAccountParams {
         family_id,

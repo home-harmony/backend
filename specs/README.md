@@ -15,7 +15,7 @@ Prefixes are 2–4 uppercase ASCII letters, globally unique across all specifica
 
 | Prefix | Domain / Component | Layer | Format | Spec Document | Test Target (`backend/`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `VO` | Value Objects (`Money`, `SignedMoney`, `PositiveMoney`, `CurrencyCode`, etc.) | `domain` | `P` (Property) | [`domain/value-objects.md`](./domain/value-objects.md) | `domain/tests/vo_value_objects.rs` |
+| `VO` | Value Objects (`SignedMoney`, `PositiveMoney`, `CurrencyCode`, etc.) | `domain` | `P` (Property) | [`domain/value-objects.md`](./domain/value-objects.md) | `domain/tests/vo_value_objects.rs` |
 | `FM` | Family Workspace & RBAC Role Permissions | `domain` | `T` (Table) | [`domain/family-rbac.md`](./domain/family-rbac.md) | `domain/tests/fm_family_rbac.rs` |
 | `AC` | Payment Accounts, Derived Balances & Snapshots | `domain` | `T` (Table) | [`domain/payment-accounts.md`](./domain/payment-accounts.md) | `domain/tests/ac_payment_accounts.rs` |
 | `LD` | Ledger Categories, Transactions, FX & Amendments | `domain` | `T` (Table) | [`domain/ledger-immutability.md`](./domain/ledger-immutability.md) | `domain/tests/ld_ledger_immutability.rs` |

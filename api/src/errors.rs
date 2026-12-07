@@ -128,7 +128,6 @@ fn domain_error_status_and_code(err: &DomainError) -> (StatusCode, &'static str)
         E::IdempotencyConflict { .. } => (S::CONFLICT, "IDEMPOTENCY_CONFLICT"),
         E::Internal { .. } => (S::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"),
         E::CurrencyMismatch { .. } => (S::UNPROCESSABLE_ENTITY, "CURRENCY_MISMATCH"),
-        E::NegativeAmount { .. } => (S::UNPROCESSABLE_ENTITY, "NEGATIVE_AMOUNT"),
         E::NonPositiveAmount { .. } => (S::UNPROCESSABLE_ENTITY, "NON_POSITIVE_AMOUNT"),
         E::ArithmeticOverflow { .. } => (S::UNPROCESSABLE_ENTITY, "ARITHMETIC_OVERFLOW"),
         E::InvalidCurrencyCode { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_CURRENCY_CODE"),
@@ -179,9 +178,10 @@ mod tests {
     };
     use domain::accounts::AccountKind;
     use domain::shared_kernel::{
-        AccountId, CategoryId, CurrencyCode, FamilyId, MemberId, Money, Role, TransactionId,
-        UserId, YearMonth,
+        AccountId, CategoryId, CurrencyCode, FamilyId, MemberId, Role, TransactionId, UserId,
+        YearMonth,
     };
+    use rust_decimal::Decimal;
     use serde::Deserialize;
     use tower::ServiceExt;
     use uuid::Uuid;
@@ -398,17 +398,15 @@ mod tests {
         use DomainError as E;
         let expected = CurrencyCode::try_new("USD").unwrap();
         let actual = CurrencyCode::try_new("EUR").unwrap();
-        let neg = Money::from_str_parts("-1.00", "USD").unwrap_err();
         let r = |msg: &str| msg.to_owned();
         vec![
             (
                 E::CurrencyMismatch { expected, actual },
                 "CURRENCY_MISMATCH",
             ),
-            (neg, "NEGATIVE_AMOUNT"),
             (
                 E::NonPositiveAmount {
-                    amount: Money::from_str_parts("0", "USD").unwrap().amount(),
+                    amount: Decimal::ZERO,
                 },
                 "NON_POSITIVE_AMOUNT",
             ),

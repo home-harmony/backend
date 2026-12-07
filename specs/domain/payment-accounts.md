@@ -13,11 +13,11 @@
 
 | Term | Meaning / API Symbol | Concrete Representation |
 | :--- | :--- | :--- |
-| `PaymentAccount` | `domain::entities::PaymentAccount` | Aggregate root representing a family payment instrument (`AccountId`, `FamilyId`, `owner_member_id: MemberId`, `AccountName`, `AccountKind`, `CurrencyCode`, `opening_balance: SignedMoney`, `credit_limit: Option<Money>`, `last_four`, `bank_name`, `color`, `included_in_budget`, `created_at`, `deleted_at`) |
+| `PaymentAccount` | `domain::entities::PaymentAccount` | Aggregate root representing a family payment instrument (`AccountId`, `FamilyId`, `owner_member_id: MemberId`, `AccountName`, `AccountKind`, `CurrencyCode`, `opening_balance: SignedMoney`, `credit_limit: Option<PositiveMoney>` (absence of a limit is `None`, never `Some(0)`), `last_four`, `bank_name`, `color`, `included_in_budget`, `created_at`, `deleted_at`) |
 | `AccountKind` | `domain::value_objects::AccountKind` | `CreditCard`, `DebitCard`, `Cash`, `BankAccount` |
 | `AccountBalanceSnapshot` | `domain::entities::AccountBalanceSnapshot` | Watermarked month-end closing balance projection (`SnapshotId` UUID v7, `AccountId`, `FamilyId`, `YearMonth`, `closing_balance: SignedMoney`, `as_of: DateTime<Utc>`, `computed_at`). Satisfies SNAP-W (ADR-0006): includes exactly the rows dated `<= EOM(year_month)` with `created_at <= as_of` and not deleted by `as_of` |
 | `LedgerMovement` | `domain::ports::LedgerMovement` | Pure domain projection of a transaction leg (`occurred_at`, `created_at`, `deleted_at: Option<DateTime<Utc>>`, `source_account_id`, `destination_account_id`, `amount: PositiveMoney`, `destination_amount: Option<PositiveMoney>`). Rules `AC-09`–`AC-12` use active rows (`deleted_at == None`) created before any snapshot `as_of` |
-| `DomainError` | `domain::errors::DomainError` | Typed domain errors (`CreditLimitNotAllowed`, `CurrencyMismatch`, `AccountDeleted`, `AccountNotFound`, `InsufficientRole`, `InvariantViolation`, `MonthNotClosed`) |
+| `DomainError` | `domain::errors::DomainError` | Typed domain errors (`CreditLimitNotAllowed`, `CurrencyMismatch`, `NonPositiveAmount`, `AccountDeleted`, `AccountNotFound`, `InsufficientRole`, `InvariantViolation`, `MonthNotClosed`) |
 | `WATERMARK_LAG` | `domain::entities::WATERMARK_LAG` | `6 minutes` — minimum distance between `EOM(month)` and `now` for a snapshot, and between `as_of` and `now` (ADR-0006) |
 
 ---
@@ -47,6 +47,7 @@
 | `AC-19` | `Approved` | `adr:0006` | Target month `"2026-11"`, `WATERMARK_LAG = 6 min` | `compute_snapshots_forward(..., through = YearMonth("2026-11"), ..., now)` with `now = 2026-12-01T00:05:00Z` vs. `now = 2026-12-01T00:06:00Z` | `Err(DomainError::MonthNotClosed { year_month: "2026-11" })` for `00:05:00Z` (`EOM + lag >= now`); `Ok(..)` for `00:06:00Z` |
 | `AC-20` | `Approved` | `adr:0006` | Same inputs as `AC-18`, with `movements` supplied in reversed order and the call repeated twice | `compute_snapshots_forward(...)` ×2 | Identical `closing_balance` and `as_of` per month in both calls and regardless of input order (rebuild is deterministic and idempotent) |
 | `AC-21` | `Approved` | `adr:0015` | Accounts `A` (`MDL`) and `B` (`EUR`) with snapshots for `"2026-10"` (`as_of = 2026-11-01T00:04:00Z`); cross-currency `Transfer` `A → B` (`1950.00 MDL` / `100.00 EUR`) with `occurred_at = 2026-10-20`, `created_at = 2026-11-03` | `derive_current_balance` for `A` and `B` | `A` decreases by `1950.00 MDL` and `B` increases by `100.00 EUR` relative to their October snapshots: backdated legs are applied in each account's native currency |
+| `AC-22` | `Approved` | `human` | `kind = CreditCard`, `currency = USD`; requested `credit_limit` amount `0.00 USD` (or negative, e.g. `-1.00 USD`) | Building the `credit_limit` for `PaymentAccount::register(...)` / `update_details(...)` via `PositiveMoney::new(amount, USD)` | `Err(DomainError::NonPositiveAmount { amount })`; a zero limit is not representable. "No credit limit" is `credit_limit = None`, which `register(...)` accepts (`credit_limit() == None`) |
 
 ---
 
