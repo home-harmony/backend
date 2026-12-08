@@ -83,7 +83,8 @@ async fn get_loan_kinds_enforces_seven_actor_rbac_and_auth_guards() {
             .await
             .unwrap();
     }
-    assert_auth_guards(app, &fx).await.unwrap();
+    assert_claim_guards(app.clone(), &fx).await.unwrap();
+    assert_family_header_guards(app, &fx).await.unwrap();
 }
 
 #[tokio::test]
@@ -107,38 +108,27 @@ async fn loan_kinds_mutations_enforce_seven_actor_manage_loans_matrix() {
 }
 
 #[tokio::test]
-async fn loan_kinds_validates_path_ids_json_fields_and_vo_constraints() {
+async fn loan_kinds_rejects_malformed_and_v7_path_ids() {
+    let fx = RoleMatrixFixture::new();
+    let app = empty_app(&fx);
+    for bad in ["not-a-uuid".to_owned(), Uuid::now_v7().to_string()] {
+        assert_bad_path_id(app.clone(), &fx, &bad).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn loan_kinds_rejects_unknown_json_fields_and_invalid_vo_names() {
     let fx = RoleMatrixFixture::new();
     let app = empty_app(&fx);
     let fid = fx.family_header();
     let uid = fx.owner.user_id;
 
-    for bad in ["not-a-uuid".to_owned(), Uuid::now_v7().to_string()] {
-        let put = put_req(&format!("/loan-kinds/{bad}"), uid, &fid, r#"{"name":"A"}"#).unwrap();
-        let del = delete_req(&format!("/loan-kinds/{bad}"), uid, &fid).unwrap();
-        assert_problem(
-            app.clone(),
-            put,
-            StatusCode::BAD_REQUEST,
-            "INVALID_LOAN_KIND_ID",
-        )
-        .await
-        .unwrap();
-        assert_problem(
-            app.clone(),
-            del,
-            StatusCode::BAD_REQUEST,
-            "INVALID_LOAN_KIND_ID",
-        )
-        .await
-        .unwrap();
-    }
-    let bad_json = post_req("/loan-kinds", uid, &fid, r#"{"name":"A","code":"x"}"#).unwrap();
+    let unknown = post_req("/loan-kinds", uid, &fid, r#"{"name":"A","code":"x"}"#).unwrap();
     let blank = post_req("/loan-kinds", uid, &fid, r#"{"name":"   "}"#).unwrap();
     let bidi = post_req("/loan-kinds", uid, &fid, r#"{"name":"Kind\u202E"}"#).unwrap();
     assert_problem(
         app.clone(),
-        bad_json,
+        unknown,
         StatusCode::BAD_REQUEST,
         "INVALID_JSON",
     )
@@ -217,14 +207,11 @@ async fn loan_kinds_returns_404_for_foreign_or_unknown_targets() {
 }
 
 #[tokio::test]
-async fn post_loan_kinds_returns_500_on_repo_failure_and_201_when_publish_fails() {
+async fn post_loan_kinds_returns_500_with_masked_detail_on_repo_failure() {
     let fx = RoleMatrixFixture::new();
     let spy = Arc::new(SpyPublisher::new());
-    let fail_app = app_with(
-        &fx,
-        Arc::new(InMemoryLoanKindRepo::failing("secret sql host")),
-        Arc::clone(&spy),
-    );
+    let repo = Arc::new(InMemoryLoanKindRepo::failing("secret sql host"));
+    let app = app_with(&fx, repo, Arc::clone(&spy));
     let req = post_req(
         "/loan-kinds",
         fx.owner.user_id,
@@ -233,7 +220,7 @@ async fn post_loan_kinds_returns_500_on_repo_failure_and_201_when_publish_fails(
     )
     .unwrap();
     let problem = assert_problem(
-        fail_app,
+        app,
         req,
         StatusCode::INTERNAL_SERVER_ERROR,
         "INTERNAL_ERROR",
@@ -242,7 +229,11 @@ async fn post_loan_kinds_returns_500_on_repo_failure_and_201_when_publish_fails(
     .unwrap();
     assert!(!problem["detail"].as_str().unwrap().contains("secret sql"));
     assert!(spy.events().await.is_empty());
+}
 
+#[tokio::test]
+async fn post_loan_kinds_returns_201_when_event_publish_fails() {
+    let fx = RoleMatrixFixture::new();
     let healthy_repo = Arc::new(InMemoryLoanKindRepo::default());
     let app = app_with(
         &fx,
@@ -424,7 +415,7 @@ async fn assert_write_rbac_case(
     Ok(())
 }
 
-async fn assert_auth_guards(app: Router, fx: &RoleMatrixFixture) -> anyhow::Result<()> {
+async fn assert_claim_guards(app: Router, fx: &RoleMatrixFixture) -> anyhow::Result<()> {
     let fid = fx.family_header();
     let no_claims = request_with_auth(Method::GET, "/loan-kinds", None, Some(&fid), None)?;
     let no_family = request_with_auth(
@@ -434,6 +425,19 @@ async fn assert_auth_guards(app: Router, fx: &RoleMatrixFixture) -> anyhow::Resu
         None,
         None,
     )?;
+    assert_problem(
+        app.clone(),
+        no_claims,
+        StatusCode::UNAUTHORIZED,
+        "MISSING_CLAIMS",
+    )
+    .await?;
+    assert_problem(app, no_family, StatusCode::BAD_REQUEST, "MISSING_FAMILY_ID").await?;
+    Ok(())
+}
+
+async fn assert_family_header_guards(app: Router, fx: &RoleMatrixFixture) -> anyhow::Result<()> {
+    let fid = fx.family_header();
     let bad_family = request_with_auth(
         Method::GET,
         "/loan-kinds",
@@ -444,26 +448,28 @@ async fn assert_auth_guards(app: Router, fx: &RoleMatrixFixture) -> anyhow::Resu
     let outsider = get_req("/loan-kinds", fx.outsider_user_id, &fid)?;
     assert_problem(
         app.clone(),
-        no_claims,
-        StatusCode::UNAUTHORIZED,
-        "MISSING_CLAIMS",
-    )
-    .await?;
-    assert_problem(
-        app.clone(),
-        no_family,
-        StatusCode::BAD_REQUEST,
-        "MISSING_FAMILY_ID",
-    )
-    .await?;
-    assert_problem(
-        app.clone(),
         bad_family,
         StatusCode::BAD_REQUEST,
         "INVALID_FAMILY_ID",
     )
     .await?;
     assert_problem(app, outsider, StatusCode::FORBIDDEN, "USER_NOT_IN_FAMILY").await?;
+    Ok(())
+}
+
+async fn assert_bad_path_id(app: Router, fx: &RoleMatrixFixture, bad: &str) -> anyhow::Result<()> {
+    let fid = fx.family_header();
+    let uid = fx.owner.user_id;
+    let put = put_req(&format!("/loan-kinds/{bad}"), uid, &fid, r#"{"name":"A"}"#)?;
+    let del = delete_req(&format!("/loan-kinds/{bad}"), uid, &fid)?;
+    assert_problem(
+        app.clone(),
+        put,
+        StatusCode::BAD_REQUEST,
+        "INVALID_LOAN_KIND_ID",
+    )
+    .await?;
+    assert_problem(app, del, StatusCode::BAD_REQUEST, "INVALID_LOAN_KIND_ID").await?;
     Ok(())
 }
 

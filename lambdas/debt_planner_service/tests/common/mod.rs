@@ -22,12 +22,15 @@ use tower::ServiceExt;
 
 use debt_planner_service::{AppState, build_router};
 use domain::{
-    debt::{LoanKind, LoanKindName, LoanKindParams, LoanKindRepository},
+    debt::{
+        Loan, LoanKind, LoanKindName, LoanKindParams, LoanKindRepository, LoanRepository,
+        LoanWithKind,
+    },
     errors::DomainError,
     events::DomainEvent,
     family::{MemberAccess, MembershipReader},
     shared_kernel::{
-        FamilyActor, FamilyId, GuestPermission, LoanKindId, MemberId, Role, Updated, UserId,
+        FamilyActor, FamilyId, GuestPermission, LoanId, LoanKindId, MemberId, Role, Updated, UserId,
     },
 };
 use infrastructure::events::SpyPublisher;
@@ -68,6 +71,13 @@ pub struct RoleMatrixFixture {
 #[derive(Default)]
 pub struct InMemoryLoanKindRepo {
     kinds: Mutex<Vec<LoanKind>>,
+    fail_all: Option<String>,
+}
+
+/// In-memory [`LoanRepository`] fake backed by shared `InMemoryLoanKindRepo` for kind joins.
+#[derive(Default)]
+pub struct InMemoryLoanRepo {
+    loans: Mutex<Vec<(Loan, LoanKindName)>>,
     fail_all: Option<String>,
 }
 
@@ -188,6 +198,101 @@ impl LoanKindRepository for InMemoryLoanKindRepo {
     }
 }
 
+impl InMemoryLoanRepo {
+    pub fn with_loans(loans: Vec<(Loan, LoanKindName)>) -> Self {
+        Self {
+            loans: Mutex::new(loans),
+            fail_all: None,
+        }
+    }
+
+    pub fn failing(message: impl Into<String>) -> Self {
+        Self {
+            loans: Mutex::new(Vec::new()),
+            fail_all: Some(message.into()),
+        }
+    }
+
+    fn check_fail(&self) -> Result<(), DomainError> {
+        if let Some(message) = &self.fail_all {
+            return Err(DomainError::Internal {
+                message: message.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl LoanRepository for InMemoryLoanRepo {
+    async fn find_by_id(
+        &self,
+        family_id: FamilyId,
+        loan_id: LoanId,
+    ) -> Result<Option<LoanWithKind>, DomainError> {
+        self.check_fail()?;
+        Ok(self
+            .loans
+            .lock()
+            .await
+            .iter()
+            .find(|(l, _)| l.family_id() == family_id && l.id() == loan_id)
+            .map(|(loan, loan_kind_name)| LoanWithKind {
+                loan: loan.clone(),
+                loan_kind_name: loan_kind_name.clone(),
+            }))
+    }
+
+    async fn list_for_family(
+        &self,
+        family_id: FamilyId,
+        include_deleted: bool,
+    ) -> Result<Vec<LoanWithKind>, DomainError> {
+        self.check_fail()?;
+        let mut rows: Vec<LoanWithKind> = self
+            .loans
+            .lock()
+            .await
+            .iter()
+            .filter(|(l, _)| l.family_id() == family_id && (include_deleted || !l.is_deleted()))
+            .map(|(loan, loan_kind_name)| LoanWithKind {
+                loan: loan.clone(),
+                loan_kind_name: loan_kind_name.clone(),
+            })
+            .collect();
+        rows.sort_by_key(|r| (r.loan.created_at(), r.loan.id()));
+        Ok(rows)
+    }
+
+    async fn insert_new(&self, loan: &Loan) -> Result<(), DomainError> {
+        self.check_fail()?;
+        let fallback = LoanKindName::try_new("Mortgage")?;
+        self.loans.lock().await.push((loan.clone(), fallback));
+        Ok(())
+    }
+
+    async fn update<T, F>(
+        &self,
+        family_id: FamilyId,
+        loan_id: LoanId,
+        op: F,
+    ) -> Result<Updated<T>, DomainError>
+    where
+        T: Send,
+        F: Fn(&mut Loan) -> Result<(T, Vec<DomainEvent>), DomainError> + Send + Sync,
+    {
+        self.check_fail()?;
+        let mut guard = self.loans.lock().await;
+        let (existing, _) = guard
+            .iter_mut()
+            .find(|(l, _)| l.family_id() == family_id && l.id() == loan_id)
+            .ok_or(DomainError::LoanNotFound { loan_id })?;
+        let mut cloned = existing.clone();
+        let (value, events) = op(&mut cloned)?;
+        *existing = cloned;
+        Ok(Updated { value, events })
+    }
+}
+
 impl InMemoryMembershipReader {
     pub fn from_fixture(fx: &RoleMatrixFixture) -> Self {
         let members = vec![
@@ -272,11 +377,25 @@ impl RoleMatrixFixture {
 }
 
 pub fn test_app(
-    repo: Arc<InMemoryLoanKindRepo>,
+    kind_repo: Arc<InMemoryLoanKindRepo>,
     membership: Arc<InMemoryMembershipReader>,
     spy: Arc<SpyPublisher>,
 ) -> Router {
-    build_router(AppState::new(repo, membership, spy))
+    test_app_with_loans(
+        kind_repo,
+        Arc::new(InMemoryLoanRepo::default()),
+        membership,
+        spy,
+    )
+}
+
+pub fn test_app_with_loans(
+    kind_repo: Arc<InMemoryLoanKindRepo>,
+    loan_repo: Arc<InMemoryLoanRepo>,
+    membership: Arc<InMemoryMembershipReader>,
+    spy: Arc<SpyPublisher>,
+) -> Router {
+    build_router(AppState::new(kind_repo, loan_repo, membership, spy))
 }
 
 pub fn seed_system_kind(code: &str, name: &str, sort_order: i16) -> Result<LoanKind> {

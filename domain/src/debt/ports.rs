@@ -1,10 +1,8 @@
 //! Ports of the Debt Planner context (RPITIT static dispatch).
-//!
-//! `LoanRepository` (Slice B2) will be added here alongside `Loan`.
 
 use std::future::Future;
 
-use super::loan_kind::LoanKind;
+use super::{loan::Loan, loan_kind::LoanKind, value_objects::LoanKindName};
 use crate::errors::DomainError;
 use crate::events::DomainEvent;
 use crate::shared_kernel::{
@@ -13,6 +11,46 @@ use crate::shared_kernel::{
     money::NonNegativeMoney,
     ports::Updated,
 };
+
+/// Read projection pairing a [`Loan`] aggregate with its joined [`LoanKindName`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoanWithKind {
+    pub loan: Loan,
+    pub loan_kind_name: LoanKindName,
+}
+
+/// Persistence port for the [`Loan`] aggregate root (`debt_loans`).
+pub trait LoanRepository: Send + Sync {
+    /// Read-only lookup of a [`Loan`] in `family_id` with its joined `LoanKindName`
+    /// (includes soft-deleted loans so handlers can surface `410 LOAN_DELETED`).
+    fn find_by_id(
+        &self,
+        family_id: FamilyId,
+        loan_id: LoanId,
+    ) -> impl Future<Output = Result<Option<LoanWithKind>, DomainError>> + Send;
+
+    /// Lists loans belonging to `family_id`, excluding soft-deleted rows unless `include_deleted`
+    /// is `true`.
+    fn list_for_family(
+        &self,
+        family_id: FamilyId,
+        include_deleted: bool,
+    ) -> impl Future<Output = Result<Vec<LoanWithKind>, DomainError>> + Send;
+
+    /// Inserts a newly registered [`Loan`].
+    fn insert_new(&self, loan: &Loan) -> impl Future<Output = Result<(), DomainError>> + Send;
+
+    /// Atomic read -> mutate -> write of one [`Loan`] inside an OCC-retried transaction.
+    fn update<T, F>(
+        &self,
+        family_id: FamilyId,
+        loan_id: LoanId,
+        op: F,
+    ) -> impl Future<Output = Result<Updated<T>, DomainError>> + Send
+    where
+        T: Send,
+        F: Fn(&mut Loan) -> Result<(T, Vec<DomainEvent>), DomainError> + Send + Sync;
+}
 
 /// Persistence port for the [`LoanKind`] entity (global system + family custom loan kinds).
 pub trait LoanKindRepository: Send + Sync {

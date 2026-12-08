@@ -28,7 +28,7 @@ use infrastructure::{
 
 #[tokio::test]
 #[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
-async fn system_loan_kinds_seeder_is_idempotent_and_uses_valid_v4_ids() -> Result<()> {
+async fn ln_01_system_loan_kinds_seeder_is_idempotent_and_uses_valid_v4_ids() -> Result<()> {
     let (_container, pool) = start_migrated_postgres().await?;
     let (fam_repo, kind_repo) = repos(&pool);
     let (family_id, _) = seed_family(&fam_repo, "Seed Family").await?;
@@ -48,7 +48,7 @@ async fn system_loan_kinds_seeder_is_idempotent_and_uses_valid_v4_ids() -> Resul
 
 #[tokio::test]
 #[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
-async fn list_and_find_enforce_family_isolation_and_deleted_filtering() -> Result<()> {
+async fn ln_02_list_and_find_enforce_family_isolation_and_deleted_filtering() -> Result<()> {
     let (_container, pool) = start_migrated_postgres().await?;
     seed_system_loan_kinds(&pool).await?;
     let (fam_repo, kind_repo) = repos(&pool);
