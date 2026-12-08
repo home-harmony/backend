@@ -28,8 +28,8 @@ use domain::{
         TransactionKind, TransactionRepository,
     },
     shared_kernel::{
-        AccountId, CategoryId, CurrencyCode, FamilyId, MemberId, PositiveMoney, Role, SignedMoney,
-        TransactionId, UserId, YearMonth,
+        AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, MemberId, PositiveMoney, Role,
+        SignedMoney, TransactionId, UserId, YearMonth,
     },
 };
 use infrastructure::{
@@ -485,9 +485,7 @@ async fn register_account(
     let (account, _) = PaymentAccount::register_at(
         RegisterAccountParams {
             family_id: fam.family_id,
-            caller_member_id: fam.owner_member_id,
-            caller_role: Role::Owner,
-            caller_permissions: vec![],
+            actor: FamilyActor::new(fam.owner_member_id, Role::Owner, &[]),
             owner_member_id: fam.owner_member_id,
             name: AccountName::try_new(name)?,
             kind,
@@ -592,9 +590,7 @@ async fn record_income(
                 Transaction::record_income_at(
                     RecordIncomeParams {
                         family_id,
-                        caller_member_id: owner,
-                        caller_role: Role::Owner,
-                        caller_permissions: &[],
+                        actor: FamilyActor::new(owner, Role::Owner, &[]),
                         destination_account: dst,
                         category: ctx.category.as_ref(),
                         amount: amount.clone(),
@@ -654,9 +650,7 @@ async fn record_expense(
                 Transaction::record_expense_at(
                     RecordExpenseParams {
                         family_id,
-                        caller_member_id: owner,
-                        caller_role: Role::Owner,
-                        caller_permissions: &[],
+                        actor: FamilyActor::new(owner, Role::Owner, &[]),
                         source_account: src,
                         category: ctx.category.as_ref(),
                         amount: amount.clone(),
@@ -723,9 +717,7 @@ async fn record_fx_transfer(
                 Transaction::record_transfer_at(
                     RecordTransferParams {
                         family_id,
-                        caller_member_id: owner,
-                        caller_role: Role::Owner,
-                        caller_permissions: &[],
+                        actor: FamilyActor::new(owner, Role::Owner, &[]),
                         source_account: src,
                         destination_account: dst,
                         category: ctx.category.as_ref(),
@@ -787,9 +779,7 @@ async fn amend_expense(
                         original,
                         is_already_amended: state.is_already_amended,
                         original_accounts: &state.touched_accounts,
-                        caller_member_id: owner,
-                        caller_role: Role::Owner,
-                        caller_permissions: &[],
+                        actor: FamilyActor::new(owner, Role::Owner, &[]),
                         corrected_kind: TransactionKind::Expense,
                         source_account: ctx.source_account.as_ref(),
                         destination_account: ctx.destination_account.as_ref(),
@@ -821,9 +811,7 @@ async fn soft_delete_tx(
     let owner = fam.owner_member_id;
     repo.soft_delete(fam.family_id, target_id, move |tx, state| {
         tx.soft_delete_at(
-            owner,
-            Role::Owner,
-            &[],
+            FamilyActor::new(owner, Role::Owner, &[]),
             state.is_already_amended,
             &state.touched_accounts,
             now,

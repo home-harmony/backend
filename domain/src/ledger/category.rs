@@ -3,7 +3,7 @@
 //!
 //! # Invariants enforced:
 //! - Global system categories (`family_id == None`) cannot be updated or soft-deleted by any role (`LD-01`).
-//! - Creating, updating, or soft-deleting custom categories requires `Permission::RecordAnyTransaction` (`LD-02`).
+//! - Creating, updating, or soft-deleting custom categories requires `FamilyMemberCapability::RecordAnyTransaction` (`LD-02`).
 //! - Soft-deleted custom categories (`deleted_at.is_some()`) cannot be updated or deleted again.
 //! - `kind` and `family_id` are immutable after creation; mutations emit zero domain events.
 
@@ -15,7 +15,7 @@ use crate::{
     errors::DomainError,
     events::DomainEvent,
     shared_kernel::{
-        authz::{DomainAction, Permission, Role},
+        authz::{FamilyActor, FamilyMemberCapability},
         hex_color::HexColor,
         ids::{CategoryId, FamilyId},
     },
@@ -25,8 +25,7 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct CreateCategoryParams {
     pub family_id: FamilyId,
-    pub caller_role: Role,
-    pub caller_permissions: Vec<Permission>,
+    pub actor: FamilyActor,
     pub name: CategoryName,
     pub kind: CategoryKind,
     pub icon: Option<CategoryIcon>,
@@ -36,8 +35,7 @@ pub struct CreateCategoryParams {
 /// Parameters for updating mutable display fields on an active custom [`Category`].
 #[derive(Debug, Clone)]
 pub struct UpdateCategoryParams {
-    pub caller_role: Role,
-    pub caller_permissions: Vec<Permission>,
+    pub actor: FamilyActor,
     pub name: CategoryName,
     pub icon: Option<CategoryIcon>,
     pub color: Option<HexColor>,
@@ -90,7 +88,7 @@ impl Category {
 
     /// Creates a new family-scoped custom category (`family_id = Some(...)`).
     pub fn create_custom(params: CreateCategoryParams) -> Result<Self, DomainError> {
-        authorize_category_mutation(params.caller_role, &params.caller_permissions)?;
+        authorize_category_mutation(params.actor)?;
         Ok(Self {
             id: CategoryId::new_v4(),
             family_id: Some(params.family_id),
@@ -108,7 +106,7 @@ impl Category {
         params: UpdateCategoryParams,
     ) -> Result<Vec<DomainEvent>, DomainError> {
         self.ensure_custom()?;
-        authorize_category_mutation(params.caller_role, &params.caller_permissions)?;
+        authorize_category_mutation(params.actor)?;
         self.ensure_active()?;
 
         self.name = params.name;
@@ -118,23 +116,18 @@ impl Category {
     }
 
     /// Soft-deletes this custom category using `Utc::now()` as its deletion timestamp.
-    pub fn soft_delete(
-        &mut self,
-        caller_role: Role,
-        caller_permissions: &[Permission],
-    ) -> Result<Vec<DomainEvent>, DomainError> {
-        self.soft_delete_at(caller_role, caller_permissions, Utc::now())
+    pub fn soft_delete(&mut self, actor: FamilyActor) -> Result<Vec<DomainEvent>, DomainError> {
+        self.soft_delete_at(actor, Utc::now())
     }
 
     /// Soft-deletes this custom category at an explicit timestamp `now`.
     pub fn soft_delete_at(
         &mut self,
-        caller_role: Role,
-        caller_permissions: &[Permission],
+        actor: FamilyActor,
         now: DateTime<Utc>,
     ) -> Result<Vec<DomainEvent>, DomainError> {
         self.ensure_custom()?;
-        authorize_category_mutation(caller_role, caller_permissions)?;
+        authorize_category_mutation(actor)?;
         self.ensure_active()?;
 
         self.deleted_at = Some(now);
@@ -205,12 +198,6 @@ impl Category {
     }
 }
 
-fn authorize_category_mutation(
-    caller_role: Role,
-    caller_permissions: &[Permission],
-) -> Result<(), DomainError> {
-    caller_role.assert_can_perform(
-        caller_permissions,
-        DomainAction::Permission(Permission::RecordAnyTransaction),
-    )
+fn authorize_category_mutation(actor: FamilyActor) -> Result<(), DomainError> {
+    actor.require(FamilyMemberCapability::RecordAnyTransaction)
 }

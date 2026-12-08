@@ -22,8 +22,8 @@ use domain::{
     events::DomainEvent,
     family::MembershipReader,
     shared_kernel::{
-        AccountId, CurrencyCode, EventPublisher, FamilyId, HexColor, MemberId, PositiveMoney,
-        Role, SignedMoney,
+        AccountId, CurrencyCode, EventPublisher, FamilyId, HexColor, MemberId, PositiveMoney, Role,
+        SignedMoney,
     },
 };
 
@@ -216,9 +216,7 @@ fn build_register_params(
 
     Ok(RegisterAccountParams {
         family_id: claims.family_id,
-        caller_member_id: claims.member_id,
-        caller_role: claims.role,
-        caller_permissions: claims.permissions.clone(),
+        actor: claims.actor(),
         owner_member_id,
         name,
         kind: req.kind,
@@ -247,7 +245,7 @@ where
         .await?;
     let mut items = Vec::with_capacity(accounts.len());
     for account in accounts {
-        if !account.can_view(claims.member_id, claims.role, &claims.permissions) {
+        if !account.can_view(claims.actor()) {
             continue;
         }
         let balance = derive_balance_for_account(state, claims.family_id, &account).await?;
@@ -270,7 +268,7 @@ where
         .find_by_id(claims.family_id, account_id)
         .await?
         .ok_or(DomainError::AccountNotFound { account_id })?;
-    account.assert_can_view(claims.member_id, claims.role, &claims.permissions)?;
+    account.assert_can_view(claims.actor())?;
     if account.is_deleted() {
         return Err(DomainError::AccountDeleted { account_id });
     }
@@ -316,7 +314,7 @@ where
     let updated = state
         .repo
         .update(claims.family_id, account_id, |account| {
-            let events = account.soft_delete(claims.member_id, claims.role, &claims.permissions)?;
+            let events = account.soft_delete(claims.actor())?;
             Ok(((), events))
         })
         .await?;
@@ -351,9 +349,7 @@ fn apply_account_update(
         .transpose()?;
     // Cloned per attempt because OCC retries may re-execute this closure.
     let params = UpdateAccountParams {
-        caller_member_id: claims.member_id,
-        caller_role: claims.role,
-        caller_permissions: claims.permissions.clone(),
+        actor: claims.actor(),
         name: fields.name.clone(),
         credit_limit,
         last_four: fields.last_four.clone(),

@@ -12,14 +12,14 @@ use domain::accounts::{
 use domain::errors::DomainError;
 use domain::events::DomainEvent;
 use domain::shared_kernel::{
-    AccountId, CurrencyCode, FamilyId, HexColor, MemberId, Permission, PositiveMoney, Role,
-    SignedMoney, SnapshotId, YearMonth,
+    AccountId, CurrencyCode, FamilyActor, FamilyId, GuestPermission, HexColor, MemberId,
+    PositiveMoney, Role, SignedMoney, SnapshotId, YearMonth,
 };
 
 struct CallerSpec {
     is_owner: bool,
     role: Role,
-    permissions: &'static [Permission],
+    permissions: &'static [GuestPermission],
 }
 
 struct ViewCase {
@@ -28,17 +28,17 @@ struct ViewCase {
     expected_allowed: bool,
 }
 
-const AC_01_REGISTER_CALLERS: &[(Role, &[Permission])] = &[
+const AC_01_REGISTER_CALLERS: &[(Role, &[GuestPermission])] = &[
     (Role::Owner, &[]),
     (Role::Member, &[]),
     (Role::Child, &[]),
-    (Role::Guest, &[Permission::ManageOwnAccounts]),
+    (Role::Guest, &[GuestPermission::ManageOwnAccounts]),
 ];
 
-const AC_01_UNAUTHORIZED_REGISTER_CALLERS: &[(Role, &[Permission])] = &[
+const AC_01_UNAUTHORIZED_REGISTER_CALLERS: &[(Role, &[GuestPermission])] = &[
     (Role::Guest, &[]),
-    (Role::Guest, &[Permission::ViewAllAccounts]),
-    (Role::Guest, &[Permission::ViewBudget]),
+    (Role::Guest, &[GuestPermission::ViewAllAccounts]),
+    (Role::Guest, &[GuestPermission::ViewBudget]),
 ];
 
 const AC_02_NON_CREDIT_KINDS: &[AccountKind] = &[
@@ -47,13 +47,16 @@ const AC_02_NON_CREDIT_KINDS: &[AccountKind] = &[
     AccountKind::BankAccount,
 ];
 
-const AC_04_NON_OWNER_CALLERS: &[(Role, &[Permission])] = &[
+const AC_04_NON_OWNER_CALLERS: &[(Role, &[GuestPermission])] = &[
     (Role::Member, &[]),
     (Role::Child, &[]),
-    (Role::Guest, &[Permission::ManageOwnAccounts]),
+    (Role::Guest, &[GuestPermission::ManageOwnAccounts]),
     (
         Role::Guest,
-        &[Permission::ManageOwnAccounts, Permission::ViewAllAccounts],
+        &[
+            GuestPermission::ManageOwnAccounts,
+            GuestPermission::ViewAllAccounts,
+        ],
     ),
 ];
 
@@ -76,7 +79,7 @@ const AC_05_AUTHORIZED_MUTATORS: &[CallerSpec] = &[
     CallerSpec {
         is_owner: true,
         role: Role::Guest,
-        permissions: &[Permission::ManageOwnAccounts],
+        permissions: &[GuestPermission::ManageOwnAccounts],
     },
     CallerSpec {
         is_owner: false,
@@ -99,12 +102,15 @@ const AC_06_UNAUTHORIZED_MUTATORS: &[CallerSpec] = &[
     CallerSpec {
         is_owner: false,
         role: Role::Guest,
-        permissions: &[Permission::ViewAllAccounts, Permission::ManageOwnAccounts],
+        permissions: &[
+            GuestPermission::ViewAllAccounts,
+            GuestPermission::ManageOwnAccounts,
+        ],
     },
     CallerSpec {
         is_owner: false,
         role: Role::Guest,
-        permissions: &[Permission::ViewAllAccounts],
+        permissions: &[GuestPermission::ViewAllAccounts],
     },
     CallerSpec {
         is_owner: false,
@@ -119,7 +125,7 @@ const AC_06_UNAUTHORIZED_MUTATORS: &[CallerSpec] = &[
     CallerSpec {
         is_owner: true,
         role: Role::Guest,
-        permissions: &[Permission::ViewAllAccounts],
+        permissions: &[GuestPermission::ViewAllAccounts],
     },
 ];
 
@@ -138,7 +144,7 @@ const AC_08_VIEW_MATRIX: &[ViewCase] = &[
         caller: CallerSpec {
             is_owner: false,
             role: Role::Child,
-            permissions: &[Permission::ViewAllAccounts],
+            permissions: &[GuestPermission::ViewAllAccounts],
         },
         expected_allowed: false,
     },
@@ -147,7 +153,7 @@ const AC_08_VIEW_MATRIX: &[ViewCase] = &[
         caller: CallerSpec {
             is_owner: false,
             role: Role::Guest,
-            permissions: &[Permission::ManageOwnAccounts],
+            permissions: &[GuestPermission::ManageOwnAccounts],
         },
         expected_allowed: false,
     },
@@ -165,7 +171,10 @@ const AC_08_VIEW_MATRIX: &[ViewCase] = &[
         caller: CallerSpec {
             is_owner: false,
             role: Role::Guest,
-            permissions: &[Permission::ViewBudget, Permission::RecordOwnTransactions],
+            permissions: &[
+                GuestPermission::ViewBudget,
+                GuestPermission::RecordOwnTransactions,
+            ],
         },
         expected_allowed: false,
     },
@@ -183,7 +192,7 @@ const AC_08_VIEW_MATRIX: &[ViewCase] = &[
         caller: CallerSpec {
             is_owner: true,
             role: Role::Guest,
-            permissions: &[Permission::ViewBudget],
+            permissions: &[GuestPermission::ViewBudget],
         },
         expected_allowed: false,
     },
@@ -219,7 +228,7 @@ const AC_08_VIEW_MATRIX: &[ViewCase] = &[
         caller: CallerSpec {
             is_owner: true,
             role: Role::Guest,
-            permissions: &[Permission::ManageOwnAccounts],
+            permissions: &[GuestPermission::ManageOwnAccounts],
         },
         expected_allowed: true,
     },
@@ -228,7 +237,7 @@ const AC_08_VIEW_MATRIX: &[ViewCase] = &[
         caller: CallerSpec {
             is_owner: true,
             role: Role::Guest,
-            permissions: &[Permission::ViewAllAccounts],
+            permissions: &[GuestPermission::ViewAllAccounts],
         },
         expected_allowed: true,
     },
@@ -237,7 +246,10 @@ const AC_08_VIEW_MATRIX: &[ViewCase] = &[
         caller: CallerSpec {
             is_owner: true,
             role: Role::Guest,
-            permissions: &[Permission::ViewAllAccounts, Permission::ManageOwnAccounts],
+            permissions: &[
+                GuestPermission::ViewAllAccounts,
+                GuestPermission::ManageOwnAccounts,
+            ],
         },
         expected_allowed: true,
     },
@@ -264,7 +276,7 @@ const AC_08_VIEW_MATRIX: &[ViewCase] = &[
         caller: CallerSpec {
             is_owner: false,
             role: Role::Guest,
-            permissions: &[Permission::ViewAllAccounts],
+            permissions: &[GuestPermission::ViewAllAccounts],
         },
         expected_allowed: true,
     },
@@ -273,7 +285,10 @@ const AC_08_VIEW_MATRIX: &[ViewCase] = &[
         caller: CallerSpec {
             is_owner: false,
             role: Role::Guest,
-            permissions: &[Permission::ViewAllAccounts, Permission::ManageOwnAccounts],
+            permissions: &[
+                GuestPermission::ViewAllAccounts,
+                GuestPermission::ManageOwnAccounts,
+            ],
         },
         expected_allowed: true,
     },
@@ -367,9 +382,9 @@ fn ac_08_can_view_and_assert_can_view_enforce_visibility_matrix() {
         } else {
             other_id
         };
-        let can = account.can_view(caller_id, case.caller.role, case.caller.permissions);
-        let asserted =
-            account.assert_can_view(caller_id, case.caller.role, case.caller.permissions);
+        let actor = FamilyActor::new(caller_id, case.caller.role, case.caller.permissions);
+        let can = account.can_view(actor);
+        let asserted = account.assert_can_view(actor);
         assert_eq!(
             can, case.expected_allowed,
             "{}: can_view mismatch for is_owner={}, role={:?}, perms={:?}",
@@ -482,13 +497,11 @@ fn base_credit_card_params(
     caller_member_id: MemberId,
     owner_member_id: MemberId,
     caller_role: Role,
-    caller_permissions: &[Permission],
+    caller_permissions: &[GuestPermission],
 ) -> Result<RegisterAccountParams, DomainError> {
     Ok(RegisterAccountParams {
         family_id: FamilyId::new_v4(),
-        caller_member_id,
-        caller_role,
-        caller_permissions: caller_permissions.to_vec(),
+        actor: FamilyActor::new(caller_member_id, caller_role, caller_permissions),
         owner_member_id,
         name: AccountName::try_new("Sapphire Reserve")?,
         kind: AccountKind::CreditCard,
@@ -510,7 +523,7 @@ fn active_credit_card(owner_member_id: MemberId) -> Result<PaymentAccount, Domai
 
 fn assert_ac_01_credit_card_registration(
     role: Role,
-    perms: &[Permission],
+    perms: &[GuestPermission],
 ) -> Result<(), DomainError> {
     let member_id = MemberId::new_v4();
     let params = base_credit_card_params(member_id, member_id, role, perms)?;
@@ -612,9 +625,7 @@ fn assert_ac_02_rejects_kind(kind: AccountKind) -> Result<(), DomainError> {
     let snapshot = account.clone();
 
     let bad_update = UpdateAccountParams {
-        caller_member_id: member_id,
-        caller_role: Role::Member,
-        caller_permissions: vec![],
+        actor: FamilyActor::new(member_id, Role::Member, &[]),
         name: AccountName::try_new("Renamed")?,
         credit_limit: Some(pos_money(100_000, usd()?)?),
         last_four: None,
@@ -681,9 +692,7 @@ fn assert_ac_03_credit_limit_mismatch_on_update() -> Result<(), DomainError> {
     let mut account = active_credit_card(owner_id)?;
     let before = account.clone();
     let bad_update = UpdateAccountParams {
-        caller_member_id: owner_id,
-        caller_role: Role::Member,
-        caller_permissions: vec![],
+        actor: FamilyActor::new(owner_id, Role::Member, &[]),
         name: AccountName::try_new("Updated Card")?,
         credit_limit: Some(pos_money(500_000, eur()?)?),
         last_four: None,
@@ -735,9 +744,7 @@ fn assert_ac_05_update_succeeds(spec: &CallerSpec) -> Result<(), DomainError> {
     let new_bank = BankName::try_new("American Express")?;
     let new_color = HexColor::try_new("#FF00AA")?;
     let events = account.update_details(UpdateAccountParams {
-        caller_member_id: caller_id,
-        caller_role: spec.role,
-        caller_permissions: spec.permissions.to_vec(),
+        actor: FamilyActor::new(caller_id, spec.role, spec.permissions),
         name: new_name.clone(),
         credit_limit: Some(new_limit.clone()),
         last_four: Some(new_last_four.clone()),
@@ -765,9 +772,7 @@ fn assert_ac_05_clearing_optional_fields_succeeds() -> Result<(), DomainError> {
     let mut account = active_credit_card(owner_id)?;
     let before = account.clone();
     let events = account.update_details(UpdateAccountParams {
-        caller_member_id: owner_id,
-        caller_role: Role::Member,
-        caller_permissions: vec![],
+        actor: FamilyActor::new(owner_id, Role::Member, &[]),
         name: AccountName::try_new("Minimal Card")?,
         credit_limit: None,
         last_four: None,
@@ -829,10 +834,9 @@ fn assert_ac_06_unauthorized_update_and_delete(spec: &CallerSpec) -> Result<(), 
     let mut account = active_credit_card(owner_id)?;
     let before = account.clone();
 
+    let actor = FamilyActor::new(caller_id, spec.role, spec.permissions);
     let update_res = account.update_details(UpdateAccountParams {
-        caller_member_id: caller_id,
-        caller_role: spec.role,
-        caller_permissions: spec.permissions.to_vec(),
+        actor,
         name: AccountName::try_new("Unauthorized Edit")?,
         credit_limit: None,
         last_four: None,
@@ -850,7 +854,7 @@ fn assert_ac_06_unauthorized_update_and_delete(spec: &CallerSpec) -> Result<(), 
         "AC-06: rejected update must not mutate state"
     );
 
-    let del_res = account.soft_delete(caller_id, spec.role, spec.permissions);
+    let del_res = account.soft_delete(actor);
     assert_eq!(
         del_res,
         Err(DomainError::InsufficientRole { role: spec.role }),
@@ -870,10 +874,10 @@ fn assert_ac_06_authorized_soft_delete(spec: &CallerSpec) -> Result<(), DomainEr
     } else {
         MemberId::new_v4()
     };
+    let actor = FamilyActor::new(caller_id, spec.role, spec.permissions);
     let mut account_at = active_credit_card(owner_id)?;
     let deleted_ts = base_time() + Duration::hours(2);
-    let events_at =
-        account_at.soft_delete_at(caller_id, spec.role, spec.permissions, deleted_ts)?;
+    let events_at = account_at.soft_delete_at(actor, deleted_ts)?;
     assert!(
         events_at.is_empty(),
         "AC-06: soft_delete_at must emit 0 events"
@@ -882,7 +886,7 @@ fn assert_ac_06_authorized_soft_delete(spec: &CallerSpec) -> Result<(), DomainEr
     assert_eq!(account_at.deleted_at(), Some(deleted_ts), "AC-06");
 
     let mut account_now = active_credit_card(owner_id)?;
-    let events_now = account_now.soft_delete(caller_id, spec.role, spec.permissions)?;
+    let events_now = account_now.soft_delete(actor)?;
     assert!(
         events_now.is_empty(),
         "AC-06: soft_delete must emit 0 events"
@@ -899,7 +903,7 @@ fn assert_ac_07_rejects_mutations_after_soft_delete() -> Result<(), DomainError>
     let family_owner_id = MemberId::new_v4();
     let deleted_ts = base_time() + Duration::hours(1);
     let mut account = active_credit_card(owner_id)?;
-    account.soft_delete_at(owner_id, Role::Member, &[], deleted_ts)?;
+    account.soft_delete_at(FamilyActor::new(owner_id, Role::Member, &[]), deleted_ts)?;
     assert_deleted_account_rejects_all(&mut account, owner_id, family_owner_id, deleted_ts)
 }
 
@@ -946,15 +950,13 @@ fn assert_deleted_account_rejects_all(
         "AC-07: family owner update on deleted account"
     );
     assert_eq!(
-        account.soft_delete(owner_id, Role::Member, &[]),
+        account.soft_delete(FamilyActor::new(owner_id, Role::Member, &[])),
         expected,
         "AC-07: owner soft_delete on deleted account"
     );
     assert_eq!(
         account.soft_delete_at(
-            family_owner_id,
-            Role::Owner,
-            &[],
+            FamilyActor::new(family_owner_id, Role::Owner, &[]),
             deleted_ts + Duration::minutes(5)
         ),
         expected,
@@ -974,9 +976,7 @@ fn attempt_minimal_update(
     caller_role: Role,
 ) -> Result<Vec<DomainEvent>, DomainError> {
     account.update_details(UpdateAccountParams {
-        caller_member_id,
-        caller_role,
-        caller_permissions: vec![],
+        actor: FamilyActor::new(caller_member_id, caller_role, &[]),
         name: AccountName::try_new("Should Fail")?,
         credit_limit: None,
         last_four: None,
@@ -1036,9 +1036,7 @@ fn account_with_opening(
     let owner_id = MemberId::new_v4();
     let params = RegisterAccountParams {
         family_id,
-        caller_member_id: owner_id,
-        caller_role: Role::Member,
-        caller_permissions: vec![],
+        actor: FamilyActor::new(owner_id, Role::Member, &[]),
         owner_member_id: owner_id,
         name: AccountName::try_new("Primary Account")?,
         kind,

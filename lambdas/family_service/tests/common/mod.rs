@@ -31,7 +31,7 @@ use domain::{
         UserFamilySummary,
     },
     shared_kernel::{
-        CurrencyCode, FamilyId, InviteTokenId, MemberId, Permission, Role, Updated, UserId,
+        CurrencyCode, FamilyId, GuestPermission, InviteTokenId, MemberId, Role, Updated, UserId,
     },
 };
 use family_service::{AppState, build_router};
@@ -270,7 +270,7 @@ pub fn build_family_with_all_roles() -> Result<(Family, RoleUsers)> {
     let (member, member_id) = add_member(&mut fam, owner, Role::Member, vec![], "Member")?;
     let (child, _) = add_member(&mut fam, owner, Role::Child, vec![], "Child")?;
     let (other, _) = add_member(&mut fam, owner, Role::Guest, vec![], "Guest")?;
-    let all = Permission::all().to_vec();
+    let all = GuestPermission::all().to_vec();
     let (other_all_perms, other_all_perms_id) =
         add_member(&mut fam, owner, Role::Guest, all, "GuestAll")?;
     let (removed_member, removed_member_id) = add_removed_member(&mut fam, owner)?;
@@ -293,7 +293,7 @@ pub fn add_member(
     family: &mut Family,
     owner: UserId,
     role: Role,
-    permissions: Vec<Permission>,
+    permissions: Vec<GuestPermission>,
     name: &str,
 ) -> Result<(UserId, MemberId)> {
     let uid = UserId::new_v4();
@@ -313,7 +313,7 @@ pub fn add_removed_member(family: &mut Family, owner: UserId) -> Result<(UserId,
 pub fn seed_other_invite(
     family: &mut Family,
     owner: UserId,
-    perm: Permission,
+    perm: GuestPermission,
     relationship: &str,
 ) -> Result<InviteTokenId> {
     let (invite, _) = family.create_invite(

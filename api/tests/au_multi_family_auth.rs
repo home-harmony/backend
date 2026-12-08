@@ -18,8 +18,8 @@ use tower::ServiceExt;
 use api::{
     auth::{
         ACCOUNTS_ROUTE_POLICIES, AuthClaims, FAMILY_ID_HEADER, FAMILY_ROUTE_POLICIES,
-        FamilyAuthState, LEDGER_ROUTE_POLICIES, LocalJwtVerifier, RoutePolicy, RouteScope,
-        UserIdentity, family_auth_middleware,
+        FamilyAuthState, LEDGER_ROUTE_POLICIES, LocalJwtVerifier, RouteAccessPolicy, RoutePolicy,
+        RouteScope, UserIdentity, family_auth_middleware,
     },
     response::{no_store_cache_layer, nosniff_layer},
 };
@@ -27,7 +27,7 @@ use axum::response::IntoResponse;
 use domain::{
     errors::DomainError,
     family::{MemberAccess, MembershipReader},
-    shared_kernel::{FamilyId, MemberId, Permission, Role, UserId},
+    shared_kernel::{FamilyId, FamilyMemberCapability, GuestPermission, MemberId, Role, UserId},
 };
 
 #[derive(Clone, Copy)]
@@ -68,7 +68,7 @@ struct AuthRuleCase {
     id: &'static str,
     has_identity: bool,
     membership: Option<(TargetFamily, Role)>,
-    permissions: &'static [Permission],
+    permissions: &'static [GuestPermission],
     header: HeaderSpec,
     route: RouteTarget,
     expected: ExpectedHttp,
@@ -79,15 +79,15 @@ struct FakeMembershipReader {
     memberships: BTreeMap<(FamilyId, UserId), MemberAccess>,
 }
 
-const ALL_EIGHT_PERMS: &[Permission] = &[
-    Permission::RecordOwnTransactions,
-    Permission::RecordAnyTransaction,
-    Permission::ViewAllTransactions,
-    Permission::ViewAllAccounts,
-    Permission::ManageOwnAccounts,
-    Permission::ViewLoans,
-    Permission::ViewBudget,
-    Permission::ViewReports,
+const ALL_EIGHT_PERMS: &[GuestPermission] = &[
+    GuestPermission::RecordOwnTransactions,
+    GuestPermission::RecordAnyTransaction,
+    GuestPermission::ViewAllTransactions,
+    GuestPermission::ViewAllAccounts,
+    GuestPermission::ManageOwnAccounts,
+    GuestPermission::ViewLoans,
+    GuestPermission::ViewBudget,
+    GuestPermission::ViewReports,
 ];
 
 const AUTH_RULE_TABLE: &[AuthRuleCase] = &[
@@ -403,10 +403,12 @@ fn route_handler(policy: &RoutePolicy, reader: Arc<FakeMembershipReader>) -> Met
     };
     match policy.scope {
         RouteScope::IdentityOnly => identity_method_router(policy.method, success_status),
-        RouteScope::FamilyScoped { required_action } => {
+        RouteScope::FamilyScoped {
+            policy: access_policy,
+        } => {
             let state = FamilyAuthState {
                 membership_reader: reader,
-                required_action,
+                policy: access_policy,
             };
             family_method_router(policy.method, success_status).route_layer(
                 middleware::from_fn_with_state(state, family_auth_middleware),
@@ -736,14 +738,14 @@ async fn au_11_auth_claims_populates_member_id_and_permissions() {
             member_id,
             role: Role::Guest,
             permissions: vec![
-                Permission::ViewAllAccounts,
-                Permission::RecordOwnTransactions,
+                GuestPermission::ViewAllAccounts,
+                GuestPermission::RecordOwnTransactions,
             ],
         },
     );
     let state = FamilyAuthState {
         membership_reader: Arc::new(reader),
-        required_action: domain::shared_kernel::DomainAction::ViewFamilyWorkspace,
+        policy: RouteAccessPolicy::Require(FamilyMemberCapability::ViewFamilyWorkspace),
     };
     let app = Router::new()
         .route(
@@ -790,7 +792,7 @@ async fn au_12_guest_without_accounts_or_ledger_flags_gets_403() {
         MemberAccess {
             member_id: MemberId::new_v4(),
             role: Role::Guest,
-            permissions: vec![Permission::ViewBudget],
+            permissions: vec![GuestPermission::ViewBudget],
         },
     );
     let reader = Arc::new(reader);

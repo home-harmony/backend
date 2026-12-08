@@ -28,8 +28,8 @@ use domain::{
         TransactionRepository, validate_tags,
     },
     shared_kernel::{
-        AccountId, CategoryId, CurrencyCode, EventPublisher, FamilyId, MemberId, Permission,
-        PositiveMoney, TransactionId,
+        AccountId, CategoryId, CurrencyCode, EventPublisher, FamilyId, FamilyMemberCapability,
+        MemberId, PositiveMoney, TransactionId,
     },
 };
 use infrastructure::db::pagination::{Page, PageCursor, PageLimit};
@@ -245,9 +245,7 @@ fn to_list_item(
     let capabilities = row.transaction.capabilities_for(
         row.state.is_already_amended,
         &row.state.touched_accounts,
-        claims.member_id,
-        claims.role,
-        &claims.permissions,
+        claims.actor(),
     );
     TransactionListItem {
         transaction,
@@ -420,9 +418,7 @@ where
         .tx_repo
         .soft_delete(claims.family_id, target_id, |tx, target_state| {
             tx.soft_delete(
-                claims.member_id,
-                claims.role,
-                &claims.permissions,
+                claims.actor(),
                 target_state.is_already_amended,
                 &target_state.touched_accounts,
             )
@@ -466,10 +462,10 @@ fn parse_list_transactions_query(
     Ok(ParsedListQuery { filter, limit })
 }
 
-fn resolve_member_scope(claims: &AuthClaims) -> Option<domain::shared_kernel::MemberId> {
+fn resolve_member_scope(claims: &AuthClaims) -> Option<MemberId> {
     if claims
-        .role
-        .has_permission(&claims.permissions, Permission::ViewAllTransactions)
+        .actor()
+        .can(FamilyMemberCapability::ViewAllTransactions)
     {
         None
     } else {
@@ -689,9 +685,7 @@ fn build_income(
     let category = resolve_loaded_category(input.category_id, ctx.category.as_ref())?;
     Transaction::record_income(RecordIncomeParams {
         family_id: claims.family_id,
-        caller_member_id: claims.member_id,
-        caller_role: claims.role,
-        caller_permissions: &claims.permissions,
+        actor: claims.actor(),
         destination_account,
         category,
         amount: input.amount.clone(),
@@ -712,9 +706,7 @@ fn build_expense(
     let category = resolve_loaded_category(input.category_id, ctx.category.as_ref())?;
     Transaction::record_expense(RecordExpenseParams {
         family_id: claims.family_id,
-        caller_member_id: claims.member_id,
-        caller_role: claims.role,
-        caller_permissions: &claims.permissions,
+        actor: claims.actor(),
         source_account,
         category,
         amount: input.amount.clone(),
@@ -740,9 +732,7 @@ fn build_two_account(
     let category = resolve_loaded_category(input.category_id, ctx.category.as_ref())?;
     let params = RecordTransferParams {
         family_id: claims.family_id,
-        caller_member_id: claims.member_id,
-        caller_role: claims.role,
-        caller_permissions: &claims.permissions,
+        actor: claims.actor(),
         source_account,
         destination_account,
         category,
@@ -778,9 +768,7 @@ fn build_amendment(
         original,
         is_already_amended: target_state.is_already_amended,
         original_accounts: &target_state.touched_accounts,
-        caller_member_id: claims.member_id,
-        caller_role: claims.role,
-        caller_permissions: &claims.permissions,
+        actor: claims.actor(),
         corrected_kind: input.kind,
         source_account,
         destination_account,

@@ -8,13 +8,16 @@ use axum::{
 };
 
 use api::{
-    auth::{FamilyAuthState, family_auth_middleware, lambda_identity_middleware},
+    auth::{
+        ACCESS_LEDGER_POLICY, FamilyAuthState, RECORD_TRANSACTIONS_POLICY, RouteAccessPolicy,
+        family_auth_middleware, lambda_identity_middleware,
+    },
     response::{no_store_cache_layer, nosniff_layer},
 };
 use domain::{
     family::MembershipReader,
     ledger::{CategoryRepository, ExchangeRateReader, FamilyCurrencyReader, TransactionRepository},
-    shared_kernel::{DomainAction, EventPublisher, Permission},
+    shared_kernel::{EventPublisher, FamilyMemberCapability},
 };
 
 use crate::{app_state::AppState, handlers};
@@ -54,7 +57,7 @@ where
             "/categories",
             with_family_auth(
                 state,
-                DomainAction::AccessLedger,
+                ACCESS_LEDGER_POLICY,
                 get(handlers::get_categories::<C, T, M, E, P>),
             ),
         )
@@ -62,7 +65,7 @@ where
             "/categories",
             with_family_auth(
                 state,
-                DomainAction::Permission(Permission::RecordAnyTransaction),
+                RouteAccessPolicy::Require(FamilyMemberCapability::RecordAnyTransaction),
                 post(handlers::post_categories::<C, T, M, E, P>),
             ),
         )
@@ -79,7 +82,7 @@ where
     E: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
-    let mutate_action = DomainAction::Permission(Permission::RecordAnyTransaction);
+    let mutate_action = RouteAccessPolicy::Require(FamilyMemberCapability::RecordAnyTransaction);
     router
         .route(
             "/categories/{id}",
@@ -115,7 +118,7 @@ where
             "/transactions",
             with_family_auth(
                 state,
-                DomainAction::AccessLedger,
+                ACCESS_LEDGER_POLICY,
                 get(handlers::get_transactions::<C, T, M, E, P>),
             ),
         )
@@ -123,7 +126,7 @@ where
             "/transactions",
             with_family_auth(
                 state,
-                DomainAction::RecordTransactions,
+                RECORD_TRANSACTIONS_POLICY,
                 post(handlers::post_transactions::<C, T, M, E, P>),
             ),
         )
@@ -149,7 +152,7 @@ where
             "/transactions/{id}",
             with_family_auth(
                 state,
-                DomainAction::RecordTransactions,
+                RECORD_TRANSACTIONS_POLICY,
                 delete(handlers::delete_transaction::<C, T, M, E, P>),
             ),
         )
@@ -157,7 +160,7 @@ where
             "/transactions/{id}/amend",
             with_family_auth(
                 state,
-                DomainAction::RecordTransactions,
+                RECORD_TRANSACTIONS_POLICY,
                 post(handlers::post_amend_transaction::<C, T, M, E, P>),
             ),
         )
@@ -165,7 +168,7 @@ where
 
 fn with_family_auth<C, T, M, E, P>(
     state: &AppState<C, T, M, E, P>,
-    required_action: DomainAction,
+    policy: RouteAccessPolicy,
     method_router: MethodRouter<AppState<C, T, M, E, P>>,
 ) -> MethodRouter<AppState<C, T, M, E, P>>
 where
@@ -177,7 +180,7 @@ where
 {
     let auth_state = FamilyAuthState {
         membership_reader: Arc::clone(&state.membership_reader),
-        required_action,
+        policy,
     };
     method_router.route_layer(middleware::from_fn_with_state(
         auth_state,

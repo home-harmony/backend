@@ -24,8 +24,8 @@ use domain::{
     events::DomainEvent,
     ledger::{CategoryKind, Transaction, TransactionKind, TransactionParams},
     shared_kernel::{
-        AccountId, CategoryId, CurrencyCode, FamilyId, MemberId, PositiveMoney, SignedMoney,
-        TransactionId,
+        AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, MemberId, PositiveMoney,
+        SignedMoney, TransactionId,
     },
 };
 use infrastructure::{db::pagination::PageCursor, events::SpyPublisher};
@@ -2972,9 +2972,7 @@ async fn post_amend_enforces_error_paths_400_404_409_410_422_and_500() {
     .unwrap();
     deleted_tx
         .soft_delete(
-            fx.owner.member_id,
-            fx.owner.role,
-            &fx.owner.permissions,
+            FamilyActor::new(fx.owner.member_id, fx.owner.role, &fx.owner.permissions),
             false,
             std::slice::from_ref(&bank),
         )

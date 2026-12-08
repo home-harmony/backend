@@ -33,8 +33,8 @@ use domain::{
     events::DomainEvent,
     family::{MemberAccess, MembershipReader},
     shared_kernel::{
-        AccountId, CurrencyCode, FamilyId, HexColor, MemberId, Permission, PositiveMoney,
-        Role, SignedMoney, SnapshotId, Updated, UserId, YearMonth,
+        AccountId, CurrencyCode, FamilyActor, FamilyId, GuestPermission, HexColor, MemberId,
+        PositiveMoney, Role, SignedMoney, SnapshotId, Updated, UserId, YearMonth,
     },
 };
 use infrastructure::events::SpyPublisher;
@@ -52,7 +52,7 @@ pub struct TestActor {
     pub user_id: UserId,
     pub member_id: MemberId,
     pub role: Role,
-    pub permissions: Vec<Permission>,
+    pub permissions: Vec<GuestPermission>,
 }
 
 /// Complete 4-role + Guest permission matrix fixture for one family workspace.
@@ -289,11 +289,14 @@ impl RoleMatrixFixture {
             member: actor(Role::Member, vec![]),
             child: actor(Role::Child, vec![]),
             guest_none: actor(Role::Guest, vec![]),
-            guest_view: actor(Role::Guest, vec![Permission::ViewAllAccounts]),
-            guest_manage: actor(Role::Guest, vec![Permission::ManageOwnAccounts]),
+            guest_view: actor(Role::Guest, vec![GuestPermission::ViewAllAccounts]),
+            guest_manage: actor(Role::Guest, vec![GuestPermission::ManageOwnAccounts]),
             guest_both: actor(
                 Role::Guest,
-                vec![Permission::ViewAllAccounts, Permission::ManageOwnAccounts],
+                vec![
+                    GuestPermission::ViewAllAccounts,
+                    GuestPermission::ManageOwnAccounts,
+                ],
             ),
             removed_member: actor(Role::Member, vec![]),
             outsider_user_id: UserId::new_v4(),
@@ -651,9 +654,7 @@ pub fn seed_account(
         .transpose()?;
     let (account, _) = PaymentAccount::register(RegisterAccountParams {
         family_id,
-        caller_member_id: owner.member_id,
-        caller_role: owner.role,
-        caller_permissions: owner.permissions.clone(),
+        actor: FamilyActor::new(owner.member_id, owner.role, &owner.permissions),
         owner_member_id: owner.member_id,
         name: AccountName::try_new(name)?,
         kind,
@@ -669,7 +670,11 @@ pub fn seed_account(
 }
 
 pub fn soft_delete_seed(account: &mut PaymentAccount, owner: &TestActor) -> Result<()> {
-    account.soft_delete(owner.member_id, owner.role, &owner.permissions)?;
+    account.soft_delete(FamilyActor::new(
+        owner.member_id,
+        owner.role,
+        &owner.permissions,
+    ))?;
     Ok(())
 }
 
@@ -811,7 +816,7 @@ pub fn assert_security_headers(headers: &HeaderMap) -> Result<()> {
     Ok(())
 }
 
-fn actor(role: Role, permissions: Vec<Permission>) -> TestActor {
+fn actor(role: Role, permissions: Vec<GuestPermission>) -> TestActor {
     TestActor {
         user_id: UserId::new_v4(),
         member_id: MemberId::new_v4(),

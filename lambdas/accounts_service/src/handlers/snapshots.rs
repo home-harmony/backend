@@ -74,7 +74,7 @@ where
         .find_by_id(claims.family_id, account_id)
         .await?
         .ok_or(DomainError::AccountNotFound { account_id })?;
-    account.assert_can_view(claims.member_id, claims.role, &claims.permissions)?;
+    account.assert_can_view(claims.actor())?;
     if account.is_deleted() {
         return Err(DomainError::AccountDeleted { account_id });
     }

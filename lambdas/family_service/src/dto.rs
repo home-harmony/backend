@@ -9,7 +9,9 @@ use domain::{
         Family, FamilyMember, FamilyName, FamilySummary, InviteToken, MemberDisplayName,
         MemberSummary, Relationship, UserFamilySummary,
     },
-    shared_kernel::{CurrencyCode, FamilyId, InviteTokenId, MemberId, Permission, Role, UserId},
+    shared_kernel::{
+        CurrencyCode, FamilyId, GuestPermission, InviteTokenId, MemberId, Role, UserId,
+    },
 };
 
 /// Request body for `POST /families`.
@@ -32,7 +34,7 @@ pub struct UpdateFamilyRequest {
 pub struct CreateInviteRequest {
     pub role: Role,
     #[serde(default)]
-    pub permissions: Vec<Permission>,
+    pub permissions: Vec<GuestPermission>,
     #[serde(default)]
     pub relationship: Option<String>,
     #[serde(default)]
@@ -51,7 +53,7 @@ pub struct AcceptInviteRequest {
 pub struct ChangeMemberRoleRequest {
     pub role: Role,
     #[serde(default)]
-    pub permissions: Vec<Permission>,
+    pub permissions: Vec<GuestPermission>,
 }
 
 /// Response body for `POST /families` (`201 Created`).
@@ -79,7 +81,7 @@ pub struct InviteResponse {
     pub token: InviteTokenId,
     pub family_id: FamilyId,
     pub role: Role,
-    pub permissions: Vec<Permission>,
+    pub permissions: Vec<GuestPermission>,
     pub relationship: Option<Relationship>,
     pub created_by: MemberId,
     pub created_at: DateTime<Utc>,
@@ -95,7 +97,7 @@ pub struct MemberResponse {
     pub user_id: UserId,
     pub display_name: MemberDisplayName,
     pub role: Role,
-    pub permissions: Vec<Permission>,
+    pub permissions: Vec<GuestPermission>,
     pub relationship: Option<Relationship>,
     pub joined_at: DateTime<Utc>,
 }
@@ -119,7 +121,7 @@ pub struct FamilySummaryDto {
 pub struct MemberSummaryDto {
     pub member_id: MemberId,
     pub role: Role,
-    pub permissions: Vec<Permission>,
+    pub permissions: Vec<GuestPermission>,
     pub display_name: MemberDisplayName,
 }
 

@@ -18,7 +18,7 @@ use domain::{
     },
     ledger::FamilyCurrencyReader,
     shared_kernel::{
-        CurrencyCode, FamilyId, InviteId, MemberId, Permission, Role, Updated, UserId,
+        CurrencyCode, FamilyId, GuestPermission, InviteId, MemberId, Role, Updated, UserId,
     },
 };
 
@@ -516,7 +516,7 @@ fn reconstitute_invite_token(row: InviteTokenRow) -> Result<InviteToken, DomainE
     }))
 }
 
-fn parse_permissions(value: Value) -> Result<Vec<Permission>, DomainError> {
+fn parse_permissions(value: Value) -> Result<Vec<GuestPermission>, DomainError> {
     serde_json::from_value(value)
         .map_err(|err| internal_err("Invalid persisted permissions JSONB", err))
 }

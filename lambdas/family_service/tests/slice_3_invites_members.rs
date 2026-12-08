@@ -12,7 +12,7 @@ use serde_json::json;
 use domain::{
     events::DomainEvent,
     family::{Family, InviteTtl},
-    shared_kernel::{FamilyId, InviteTokenId, Permission, Role, UserId},
+    shared_kernel::{FamilyId, GuestPermission, InviteTokenId, Role, UserId},
 };
 use family_service::{AppState, build_router};
 use infrastructure::events::SpyPublisher;
@@ -325,7 +325,12 @@ async fn post_invite_rejects_non_member_and_path_mismatch() -> Result<()> {
 #[tokio::test]
 async fn post_member_accepts_invite_without_family_header_and_emits_member_joined() -> Result<()> {
     let (mut family, roles) = build_family_with_all_roles()?;
-    let token = seed_other_invite(&mut family, roles.owner, Permission::ViewBudget, "Cousin")?;
+    let token = seed_other_invite(
+        &mut family,
+        roles.owner,
+        GuestPermission::ViewBudget,
+        "Cousin",
+    )?;
     let fid = family.id().to_string();
     let spy = Arc::new(SpyPublisher::new());
     let app = build_router(AppState::new(
@@ -359,7 +364,12 @@ async fn post_member_accepts_invite_without_family_header_and_emits_member_joine
 #[tokio::test]
 async fn post_member_marks_token_used_and_returns_201_when_publish_fails() -> Result<()> {
     let (mut family, roles) = build_family_with_all_roles()?;
-    let token = seed_other_invite(&mut family, roles.owner, Permission::ViewBudget, "Sibling")?;
+    let token = seed_other_invite(
+        &mut family,
+        roles.owner,
+        GuestPermission::ViewBudget,
+        "Sibling",
+    )?;
     let family_id = family.id();
     let fid = family_id.to_string();
     let repo = Arc::new(InMemoryFamilyRepo::with_families(vec![family]));
@@ -392,7 +402,7 @@ async fn post_member_marks_token_used_and_returns_201_when_publish_fails() -> Re
 #[tokio::test]
 async fn post_member_reactivates_soft_deleted_member_preserving_member_id() -> Result<()> {
     let (mut family, roles) = build_family_with_all_roles()?;
-    let token = seed_other_invite(&mut family, roles.owner, Permission::ViewLoans, "Aunt")?;
+    let token = seed_other_invite(&mut family, roles.owner, GuestPermission::ViewLoans, "Aunt")?;
     let fid = family.id().to_string();
     let app = test_app(
         InMemoryFamilyRepo::with_families(vec![family]),
@@ -528,7 +538,12 @@ async fn post_member_rejects_already_active_member_without_consuming_token() -> 
 async fn post_member_rejects_valid_token_from_another_family() -> Result<()> {
     let (mut family_a, roles_a) = build_family_with_all_roles()?;
     let (family_b, _) = build_family_with_all_roles()?;
-    let token_a = seed_other_invite(&mut family_a, roles_a.owner, Permission::ViewBudget, "Aunt")?;
+    let token_a = seed_other_invite(
+        &mut family_a,
+        roles_a.owner,
+        GuestPermission::ViewBudget,
+        "Aunt",
+    )?;
     let (id_a, id_b) = (family_a.id(), family_b.id());
     let repo = Arc::new(InMemoryFamilyRepo::with_families(vec![family_a, family_b]));
     let spy = Arc::new(SpyPublisher::new());

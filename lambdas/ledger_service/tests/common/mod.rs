@@ -41,8 +41,8 @@ use domain::{
         TransactionListFilter, TransactionRepository, derive_reversal_idempotency_key,
     },
     shared_kernel::{
-        AccountId, CategoryId, CurrencyCode, FamilyId, HexColor, MemberId, Permission, Role,
-        TransactionId, Updated, UserId,
+        AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, GuestPermission, HexColor,
+        MemberId, Role, TransactionId, Updated, UserId,
     },
 };
 use infrastructure::events::SpyPublisher;
@@ -61,7 +61,7 @@ pub struct TestActor {
     pub user_id: UserId,
     pub member_id: MemberId,
     pub role: Role,
-    pub permissions: Vec<Permission>,
+    pub permissions: Vec<GuestPermission>,
 }
 
 /// Complete 7-actor RBAC matrix fixture for one family workspace.
@@ -753,9 +753,9 @@ impl RoleMatrixFixture {
             member: actor(Role::Member, vec![]),
             child: actor(Role::Child, vec![]),
             guest_none: actor(Role::Guest, vec![]),
-            guest_view: actor(Role::Guest, vec![Permission::ViewAllTransactions]),
-            guest_record_own: actor(Role::Guest, vec![Permission::RecordOwnTransactions]),
-            guest_record_any: actor(Role::Guest, vec![Permission::RecordAnyTransaction]),
+            guest_view: actor(Role::Guest, vec![GuestPermission::ViewAllTransactions]),
+            guest_record_own: actor(Role::Guest, vec![GuestPermission::RecordOwnTransactions]),
+            guest_record_any: actor(Role::Guest, vec![GuestPermission::RecordAnyTransaction]),
             removed_member: actor(Role::Member, vec![]),
             outsider_user_id: UserId::new_v4(),
         }
@@ -817,8 +817,7 @@ pub fn seed_custom_category(
 ) -> Result<Category> {
     Ok(Category::create_custom(CreateCategoryParams {
         family_id,
-        caller_role: owner.role,
-        caller_permissions: owner.permissions.clone(),
+        actor: FamilyActor::new(owner.member_id, owner.role, &owner.permissions),
         name: CategoryName::try_new(name)?,
         kind,
         icon: Some(CategoryIcon::try_new("tag")?),
@@ -827,7 +826,11 @@ pub fn seed_custom_category(
 }
 
 pub fn soft_delete_category_seed(category: &mut Category, owner: &TestActor) -> Result<()> {
-    category.soft_delete(owner.role, &owner.permissions)?;
+    category.soft_delete(FamilyActor::new(
+        owner.member_id,
+        owner.role,
+        &owner.permissions,
+    ))?;
     Ok(())
 }
 
@@ -1051,7 +1054,7 @@ fn is_visible_category(category: &Category, family_id: FamilyId) -> bool {
     category.family_id().is_none() || category.family_id() == Some(family_id)
 }
 
-fn actor(role: Role, permissions: Vec<Permission>) -> TestActor {
+fn actor(role: Role, permissions: Vec<GuestPermission>) -> TestActor {
     TestActor {
         user_id: UserId::new_v4(),
         member_id: MemberId::new_v4(),

@@ -13,7 +13,7 @@ use crate::accounts::AccountKind;
 use crate::family::value_objects::{FamilyName, InviteTokenHash};
 use crate::ledger::TransactionKind;
 use crate::shared_kernel::{
-    CurrencyCode, Permission, PositiveMoney, Role, SignedMoney, YearMonth,
+    CurrencyCode, GuestPermission, PositiveMoney, Role, SignedMoney, YearMonth,
     ids::{AccountId, CategoryId, FamilyId, InviteId, MemberId, SnapshotId, TransactionId, UserId},
 };
 
@@ -33,7 +33,7 @@ pub enum DomainEvent {
         invite_id: InviteId,
         invite_token_hash: InviteTokenHash,
         role: Role,
-        permissions: Vec<Permission>,
+        permissions: Vec<GuestPermission>,
         created_by: MemberId,
         occurred_at: DateTime<Utc>,
     },
@@ -49,7 +49,7 @@ pub enum DomainEvent {
         member_id: MemberId,
         old_role: Role,
         new_role: Role,
-        permissions: Vec<Permission>,
+        permissions: Vec<GuestPermission>,
         changed_by: MemberId,
         occurred_at: DateTime<Utc>,
     },

@@ -20,8 +20,8 @@ use domain::{
     events::DomainEvent,
     family::{Family, FamilyName, FamilyRepository, InviteTtl, MemberDisplayName, TokenScope},
     shared_kernel::{
-        AccountId, CurrencyCode, FamilyId, HexColor, MemberId, PositiveMoney, Role, SignedMoney,
-        UserId,
+        AccountId, CurrencyCode, FamilyActor, FamilyId, HexColor, MemberId, PositiveMoney, Role,
+        SignedMoney, UserId,
     },
 };
 use infrastructure::{
@@ -153,7 +153,8 @@ async fn cross_tenant_isolation_blocks_reads_and_updates_from_other_family() -> 
 
     let err = acct_repo
         .update(fam_b.family_id, account_a.id(), |acct| {
-            let events = acct.soft_delete(fam_b.owner_member_id, Role::Owner, &[])?;
+            let events =
+                acct.soft_delete(FamilyActor::new(fam_b.owner_member_id, Role::Owner, &[]))?;
             Ok(((), events))
         })
         .await
@@ -397,9 +398,7 @@ fn build_credit_card(
     let (account, _) = PaymentAccount::register_at(
         RegisterAccountParams {
             family_id: fixture.family_id,
-            caller_member_id: fixture.owner_member_id,
-            caller_role: Role::Owner,
-            caller_permissions: vec![],
+            actor: FamilyActor::new(fixture.owner_member_id, Role::Owner, &[]),
             owner_member_id: fixture.owner_member_id,
             name: AccountName::try_new(name)?,
             kind: AccountKind::CreditCard,
@@ -425,9 +424,7 @@ fn build_cash_account(
     let (account, _) = PaymentAccount::register_at(
         RegisterAccountParams {
             family_id: fixture.family_id,
-            caller_member_id: fixture.member_id,
-            caller_role: Role::Member,
-            caller_permissions: vec![],
+            actor: FamilyActor::new(fixture.member_id, Role::Member, &[]),
             owner_member_id: fixture.member_id,
             name: AccountName::try_new(name)?,
             kind: AccountKind::Cash,
@@ -453,9 +450,7 @@ fn build_debit_account(
     let (account, _) = PaymentAccount::register_at(
         RegisterAccountParams {
             family_id: fixture.family_id,
-            caller_member_id: fixture.owner_member_id,
-            caller_role: Role::Owner,
-            caller_permissions: vec![],
+            actor: FamilyActor::new(fixture.owner_member_id, Role::Owner, &[]),
             owner_member_id: fixture.owner_member_id,
             name: AccountName::try_new(name)?,
             kind: AccountKind::DebitCard,
@@ -482,9 +477,7 @@ fn build_account_for_owner(
     let (account, _) = PaymentAccount::register_at(
         RegisterAccountParams {
             family_id: fixture.family_id,
-            caller_member_id: fixture.owner_member_id,
-            caller_role: Role::Owner,
-            caller_permissions: vec![],
+            actor: FamilyActor::new(fixture.owner_member_id, Role::Owner, &[]),
             owner_member_id,
             name: AccountName::try_new(name)?,
             kind: AccountKind::BankAccount,
@@ -504,9 +497,7 @@ fn build_account_for_owner(
 fn build_updated_card_params(caller_member_id: MemberId) -> Result<UpdateAccountParams> {
     let usd = CurrencyCode::try_new("USD")?;
     Ok(UpdateAccountParams {
-        caller_member_id,
-        caller_role: Role::Owner,
-        caller_permissions: vec![],
+        actor: FamilyActor::new(caller_member_id, Role::Owner, &[]),
         name: AccountName::try_new("Renamed Reserve")?,
         credit_limit: Some(PositiveMoney::new(Decimal::new(850000, 2), usd)?),
         last_four: Some(LastFour::try_new("9999")?),
@@ -551,7 +542,7 @@ async fn soft_delete_account_raw(
 ) -> Result<(), DomainError> {
     let caller = fixture.owner_member_id;
     repo.update(fixture.family_id, account_id, move |acct| {
-        let events = acct.soft_delete_at(caller, Role::Owner, &[], now)?;
+        let events = acct.soft_delete_at(FamilyActor::new(caller, Role::Owner, &[]), now)?;
         Ok(((), events))
     })
     .await

@@ -1,16 +1,15 @@
 //! `PaymentAccount` aggregate root — manages family payment instruments and ownership RBAC.
 //!
 //! # Invariants enforced:
-//! - Registration requires `Permission::ManageOwnAccounts`; only `Role::Owner` may register an
-//!   account on behalf of another member (`owner_member_id != caller_member_id`).
+//! - Registration requires `ManageOwnAccounts` for self, or `ManageAnyAccount` (`Owner`) when
+//!   registering on behalf of another member (`owner_member_id != actor.member_id()`).
 //! - `credit_limit` is permitted only when `kind == AccountKind::CreditCard`, and is strictly
 //!   positive (`PositiveMoney`): "no limit" is `None`, never `Some(0)` (`AC-22`).
 //! - `opening_balance` and `credit_limit` currencies must match the account's `currency`.
 //! - Soft-deleted accounts (`deleted_at.is_some()`) cannot be updated or deleted again.
-//! - Updating or soft-deleting requires `Role::Owner` or the account owner with
-//!   `Permission::ManageOwnAccounts`; neither operation emits domain events.
-//! - Viewing requires `Permission::ViewAllAccounts` or being the account owner with
-//!   `Permission::ManageOwnAccounts`.
+//! - Updating or soft-deleting requires `ManageAnyAccount` (`Owner`) or being the account owner
+//!   with `ManageOwnAccounts`; neither operation emits domain events.
+//! - Viewing requires `ViewAllAccounts` or being the account owner with `ManageOwnAccounts`.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -20,7 +19,7 @@ use crate::{
     errors::DomainError,
     events::DomainEvent,
     shared_kernel::{
-        authz::{DomainAction, Permission, Role},
+        authz::{FamilyActor, FamilyMemberCapability},
         currency_code::CurrencyCode,
         hex_color::HexColor,
         ids::{AccountId, FamilyId, MemberId},
@@ -33,9 +32,7 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct RegisterAccountParams {
     pub family_id: FamilyId,
-    pub caller_member_id: MemberId,
-    pub caller_role: Role,
-    pub caller_permissions: Vec<Permission>,
+    pub actor: FamilyActor,
     pub owner_member_id: MemberId,
     pub name: AccountName,
     pub kind: AccountKind,
@@ -51,9 +48,7 @@ pub struct RegisterAccountParams {
 /// Parameters for updating mutable metadata on an active [`PaymentAccount`].
 #[derive(Debug, Clone)]
 pub struct UpdateAccountParams {
-    pub caller_member_id: MemberId,
-    pub caller_role: Role,
-    pub caller_permissions: Vec<Permission>,
+    pub actor: FamilyActor,
     pub name: AccountName,
     pub credit_limit: Option<PositiveMoney>,
     pub last_four: Option<LastFour>,
@@ -139,12 +134,7 @@ impl PaymentAccount {
         params: RegisterAccountParams,
         now: DateTime<Utc>,
     ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
-        authorize_registration(
-            params.caller_member_id,
-            params.caller_role,
-            &params.caller_permissions,
-            params.owner_member_id,
-        )?;
+        authorize_registration(params.actor, params.owner_member_id)?;
         validate_credit_limit(params.kind, &params.currency, params.credit_limit.as_ref())?;
         validate_currency(&params.currency, params.opening_balance.currency())?;
 
@@ -167,11 +157,7 @@ impl PaymentAccount {
         params: UpdateAccountParams,
     ) -> Result<Vec<DomainEvent>, DomainError> {
         self.ensure_active()?;
-        self.authorize_mutation(
-            params.caller_member_id,
-            params.caller_role,
-            &params.caller_permissions,
-        )?;
+        self.authorize_mutation(params.actor)?;
         validate_credit_limit(self.kind, &self.currency, params.credit_limit.as_ref())?;
 
         self.name = params.name;
@@ -184,58 +170,36 @@ impl PaymentAccount {
     }
 
     /// Soft-deletes this account using `Utc::now()` as its deletion timestamp.
-    pub fn soft_delete(
-        &mut self,
-        caller_member_id: MemberId,
-        caller_role: Role,
-        caller_permissions: &[Permission],
-    ) -> Result<Vec<DomainEvent>, DomainError> {
-        self.soft_delete_at(
-            caller_member_id,
-            caller_role,
-            caller_permissions,
-            Utc::now(),
-        )
+    pub fn soft_delete(&mut self, actor: FamilyActor) -> Result<Vec<DomainEvent>, DomainError> {
+        self.soft_delete_at(actor, Utc::now())
     }
 
     /// Soft-deletes this account at an explicit timestamp `now`.
     pub fn soft_delete_at(
         &mut self,
-        caller_member_id: MemberId,
-        caller_role: Role,
-        caller_permissions: &[Permission],
+        actor: FamilyActor,
         now: DateTime<Utc>,
     ) -> Result<Vec<DomainEvent>, DomainError> {
         self.ensure_active()?;
-        self.authorize_mutation(caller_member_id, caller_role, caller_permissions)?;
+        self.authorize_mutation(actor)?;
         self.deleted_at = Some(now);
         Ok(Vec::new())
     }
 
-    /// Returns `true` if the caller may view this account.
+    /// Returns `true` if `actor` may view this account.
     #[must_use]
-    pub fn can_view(
-        &self,
-        caller_member_id: MemberId,
-        caller_role: Role,
-        caller_permissions: &[Permission],
-    ) -> bool {
-        caller_role.has_permission(caller_permissions, Permission::ViewAllAccounts)
-            || (caller_member_id == self.owner_member_id
-                && caller_role.has_permission(caller_permissions, Permission::ManageOwnAccounts))
+    pub fn can_view(&self, actor: FamilyActor) -> bool {
+        actor.can(FamilyMemberCapability::ViewAllAccounts)
+            || (actor.is_member(self.owner_member_id)
+                && actor.can(FamilyMemberCapability::ManageOwnAccounts))
     }
 
-    /// Asserts that the caller may view this account, returning [`DomainError::InsufficientRole`] otherwise.
-    pub fn assert_can_view(
-        &self,
-        caller_member_id: MemberId,
-        caller_role: Role,
-        caller_permissions: &[Permission],
-    ) -> Result<(), DomainError> {
-        if self.can_view(caller_member_id, caller_role, caller_permissions) {
+    /// Asserts that `actor` may view this account, returning [`DomainError::InsufficientRole`] otherwise.
+    pub fn assert_can_view(&self, actor: FamilyActor) -> Result<(), DomainError> {
+        if self.can_view(actor) {
             return Ok(());
         }
-        Err(DomainError::InsufficientRole { role: caller_role })
+        Err(DomainError::InsufficientRole { role: actor.role() })
     }
 
     #[must_use]
@@ -322,36 +286,25 @@ impl PaymentAccount {
         Ok(())
     }
 
-    fn authorize_mutation(
-        &self,
-        caller_member_id: MemberId,
-        caller_role: Role,
-        caller_permissions: &[Permission],
-    ) -> Result<(), DomainError> {
-        let is_owner = caller_role == Role::Owner;
-        let is_own_manager = caller_member_id == self.owner_member_id
-            && caller_role.has_permission(caller_permissions, Permission::ManageOwnAccounts);
-        if is_owner || is_own_manager {
+    fn authorize_mutation(&self, actor: FamilyActor) -> Result<(), DomainError> {
+        let can_manage_any = actor.can(FamilyMemberCapability::ManageAnyAccount);
+        let can_manage_own = actor.is_member(self.owner_member_id)
+            && actor.can(FamilyMemberCapability::ManageOwnAccounts);
+        if can_manage_any || can_manage_own {
             return Ok(());
         }
-        Err(DomainError::InsufficientRole { role: caller_role })
+        Err(DomainError::InsufficientRole { role: actor.role() })
     }
 }
 
 fn authorize_registration(
-    caller_member_id: MemberId,
-    caller_role: Role,
-    caller_permissions: &[Permission],
+    actor: FamilyActor,
     owner_member_id: MemberId,
 ) -> Result<(), DomainError> {
-    caller_role.assert_can_perform(
-        caller_permissions,
-        DomainAction::Permission(Permission::ManageOwnAccounts),
-    )?;
-    if owner_member_id != caller_member_id && caller_role != Role::Owner {
-        return Err(DomainError::InsufficientRole { role: caller_role });
+    if actor.is_member(owner_member_id) {
+        return actor.require(FamilyMemberCapability::ManageOwnAccounts);
     }
-    Ok(())
+    actor.require(FamilyMemberCapability::ManageAnyAccount)
 }
 
 fn validate_credit_limit(

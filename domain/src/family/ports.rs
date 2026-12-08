@@ -9,7 +9,7 @@ use super::{
 use crate::errors::DomainError;
 use crate::events::DomainEvent;
 use crate::shared_kernel::{
-    authz::{Permission, Role},
+    authz::{FamilyActor, GuestPermission, Role},
     currency_code::CurrencyCode,
     ids::{FamilyId, InviteTokenId, MemberId, UserId},
     ports::Updated,
@@ -20,7 +20,15 @@ use crate::shared_kernel::{
 pub struct MemberAccess {
     pub member_id: MemberId,
     pub role: Role,
-    pub permissions: Vec<Permission>,
+    pub permissions: Vec<GuestPermission>,
+}
+
+impl MemberAccess {
+    /// Builds a resolved [`FamilyActor`] from this membership record, enforcing Invariant 10.
+    #[must_use]
+    pub fn to_actor(&self) -> FamilyActor {
+        FamilyActor::new(self.member_id, self.role, &self.permissions)
+    }
 }
 
 /// Summary of a family workspace in a [`UserFamilySummary`].
@@ -36,7 +44,7 @@ pub struct FamilySummary {
 pub struct MemberSummary {
     pub member_id: MemberId,
     pub role: Role,
-    pub permissions: Vec<Permission>,
+    pub permissions: Vec<GuestPermission>,
     pub display_name: MemberDisplayName,
 }
 

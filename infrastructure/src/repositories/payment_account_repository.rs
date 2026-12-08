@@ -13,8 +13,7 @@ use domain::{
     errors::DomainError,
     events::DomainEvent,
     shared_kernel::{
-        AccountId, CurrencyCode, FamilyId, HexColor, MemberId, PositiveMoney, SignedMoney,
-        Updated,
+        AccountId, CurrencyCode, FamilyId, HexColor, MemberId, PositiveMoney, SignedMoney, Updated,
     },
 };
 

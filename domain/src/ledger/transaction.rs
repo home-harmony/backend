@@ -4,8 +4,8 @@
 //! - Every transaction leg carries strictly positive money (`PositiveMoney > 0`).
 //! - `occurred_at` is normalized to microsecond precision (`trunc_subsecs(6)`) so
 //!   PostgreSQL/Aurora DSQL `TIMESTAMPTZ` values round-trip identically on idempotent replays.
-//! - Recording requires `DomainAction::RecordTransactions`; callers without
-//!   `Permission::RecordAnyTransaction` may reference only accounts they own (`LD-12`).
+//! - Recording requires `RecordOwnTransactions` or `RecordAnyTransaction`; callers without
+//!   `RecordAnyTransaction` may reference only accounts they own (`LD-12`).
 //! - Referenced accounts and categories must be active (`deleted_at == None`, `LD-11`).
 //! - `Income` requires `CategoryKind::Income`; `Expense` requires `CategoryKind::Expense`;
 //!   `Transfer` and `CashWithdrawal` accept `None` or `Some(CategoryKind::Transfer)` (`LD-05`).
@@ -41,7 +41,7 @@ use crate::{
     errors::DomainError,
     events::DomainEvent,
     shared_kernel::{
-        authz::{DomainAction, Permission, Role},
+        authz::{FamilyActor, FamilyMemberCapability},
         currency_code::CurrencyCode,
         ids::{AccountId, CategoryId, FamilyId, MemberId, TransactionId},
         positive_money::PositiveMoney,
@@ -51,6 +51,10 @@ use crate::{
 
 const REVERSAL_IDEMPOTENCY_DOMAIN: &[u8] = b"home-harmony:reversal-idempotency:v1:";
 const TIMESTAMPTZ_SUBSEC_DIGITS: u16 = 6;
+const RECORD_CAPABILITIES: [FamilyMemberCapability; 2] = [
+    FamilyMemberCapability::RecordOwnTransactions,
+    FamilyMemberCapability::RecordAnyTransaction,
+];
 
 /// Parameters for reconstituting a persisted [`Transaction`] aggregate.
 #[derive(Debug, Clone)]
@@ -77,9 +81,7 @@ pub struct TransactionParams {
 #[derive(Debug, Clone)]
 pub struct RecordIncomeParams<'a> {
     pub family_id: FamilyId,
-    pub caller_member_id: MemberId,
-    pub caller_role: Role,
-    pub caller_permissions: &'a [Permission],
+    pub actor: FamilyActor,
     pub destination_account: &'a AccountAccess,
     pub category: Option<&'a Category>,
     pub amount: PositiveMoney,
@@ -93,9 +95,7 @@ pub struct RecordIncomeParams<'a> {
 #[derive(Debug, Clone)]
 pub struct RecordExpenseParams<'a> {
     pub family_id: FamilyId,
-    pub caller_member_id: MemberId,
-    pub caller_role: Role,
-    pub caller_permissions: &'a [Permission],
+    pub actor: FamilyActor,
     pub source_account: &'a AccountAccess,
     pub category: Option<&'a Category>,
     pub amount: PositiveMoney,
@@ -110,9 +110,7 @@ pub struct RecordExpenseParams<'a> {
 #[derive(Debug, Clone)]
 pub struct RecordTransferParams<'a> {
     pub family_id: FamilyId,
-    pub caller_member_id: MemberId,
-    pub caller_role: Role,
-    pub caller_permissions: &'a [Permission],
+    pub actor: FamilyActor,
     pub source_account: &'a AccountAccess,
     pub destination_account: &'a AccountAccess,
     pub category: Option<&'a Category>,
@@ -135,9 +133,7 @@ pub struct AmendTransactionParams<'a> {
     pub is_already_amended: bool,
     /// Accounts the **original** touches (source/destination), soft-deleted ones included (`LD-21`).
     pub original_accounts: &'a [AccountAccess],
-    pub caller_member_id: MemberId,
-    pub caller_role: Role,
-    pub caller_permissions: &'a [Permission],
+    pub actor: FamilyActor,
     pub corrected_kind: TransactionKind,
     pub source_account: Option<&'a AccountAccess>,
     pub destination_account: Option<&'a AccountAccess>,
@@ -271,12 +267,7 @@ impl Transaction {
         params: RecordIncomeParams<'_>,
         now: DateTime<Utc>,
     ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
-        authorize_account_recording(
-            params.caller_member_id,
-            params.caller_role,
-            params.caller_permissions,
-            params.destination_account,
-        )?;
+        authorize_account_recording(params.actor, params.destination_account)?;
         ensure_account_active(params.destination_account)?;
         let category_id = validate_required_category(params.category, CategoryKind::Income)?;
         validate_currency(
@@ -286,7 +277,7 @@ impl Transaction {
 
         Ok(build_recorded_transaction(RecordedSpec {
             family_id: params.family_id,
-            recorded_by: params.caller_member_id,
+            recorded_by: params.actor.member_id(),
             kind: TransactionKind::Income,
             amount: params.amount,
             destination_amount: None,
@@ -314,19 +305,14 @@ impl Transaction {
         params: RecordExpenseParams<'_>,
         now: DateTime<Utc>,
     ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
-        authorize_account_recording(
-            params.caller_member_id,
-            params.caller_role,
-            params.caller_permissions,
-            params.source_account,
-        )?;
+        authorize_account_recording(params.actor, params.source_account)?;
         ensure_account_active(params.source_account)?;
         let category_id = validate_required_category(params.category, CategoryKind::Expense)?;
         validate_currency(&params.source_account.currency, params.amount.currency())?;
 
         Ok(build_recorded_transaction(RecordedSpec {
             family_id: params.family_id,
-            recorded_by: params.caller_member_id,
+            recorded_by: params.actor.member_id(),
             kind: TransactionKind::Expense,
             amount: params.amount,
             destination_amount: None,
@@ -396,11 +382,7 @@ impl Transaction {
             params.original,
             params.is_already_amended,
             params.original_accounts,
-            &Caller {
-                member_id: params.caller_member_id,
-                role: params.caller_role,
-                permissions: params.caller_permissions,
-            },
+            params.actor,
         )?;
         let validated = validate_corrected_payload(&params)?;
         let (reversal_id, corrected_id) = mint_ordered_transaction_ids();
@@ -411,7 +393,7 @@ impl Transaction {
         let reversal = build_reversal_transaction(
             reversal_id,
             params.original,
-            params.caller_member_id,
+            params.actor.member_id(),
             params.idempotency_key,
             created_at,
         );
@@ -433,43 +415,23 @@ impl Transaction {
     /// touches, soft-deleted ones included.
     pub fn soft_delete(
         &mut self,
-        caller_member_id: MemberId,
-        caller_role: Role,
-        caller_permissions: &[Permission],
+        actor: FamilyActor,
         is_already_amended: bool,
         target_accounts: &[AccountAccess],
     ) -> Result<Vec<DomainEvent>, DomainError> {
-        self.soft_delete_at(
-            caller_member_id,
-            caller_role,
-            caller_permissions,
-            is_already_amended,
-            target_accounts,
-            Utc::now(),
-        )
+        self.soft_delete_at(actor, is_already_amended, target_accounts, Utc::now())
     }
 
     /// Soft-deletes this active, un-amended non-reversal transaction at an explicit `now`
     /// timestamp (`LD-16`, `LD-17`, `LD-21`, `LD-27`).
     pub fn soft_delete_at(
         &mut self,
-        caller_member_id: MemberId,
-        caller_role: Role,
-        caller_permissions: &[Permission],
+        actor: FamilyActor,
         is_already_amended: bool,
         target_accounts: &[AccountAccess],
         now: DateTime<Utc>,
     ) -> Result<Vec<DomainEvent>, DomainError> {
-        guard_mutable_target(
-            self,
-            is_already_amended,
-            target_accounts,
-            &Caller {
-                member_id: caller_member_id,
-                role: caller_role,
-                permissions: caller_permissions,
-            },
-        )?;
+        guard_mutable_target(self, is_already_amended, target_accounts, actor)?;
         let deleted_at = normalize_timestamp(now);
         self.deleted_at = Some(deleted_at);
         Ok(vec![DomainEvent::TransactionDeleted {
@@ -482,29 +444,22 @@ impl Transaction {
             source_account_id: self.source_account_id,
             destination_account_id: self.destination_account_id,
             original_occurred_at: self.occurred_at,
-            deleted_by: caller_member_id,
+            deleted_by: actor.member_id(),
             occurred_at: deleted_at,
         }])
     }
 
-    /// Projects the mutation guard for `caller` onto this row without changing it (`LD-25`, `LD-26`).
+    /// Projects the mutation guard for `actor` onto this row without changing it (`LD-25`, `LD-26`).
     /// `touched_accounts` are the accounts this transaction touches, soft-deleted ones included.
     #[must_use]
     pub fn capabilities_for(
         &self,
         is_already_amended: bool,
         touched_accounts: &[AccountAccess],
-        caller_member_id: MemberId,
-        caller_role: Role,
-        caller_permissions: &[Permission],
+        actor: FamilyActor,
     ) -> TransactionCapabilities {
-        let caller = Caller {
-            member_id: caller_member_id,
-            role: caller_role,
-            permissions: caller_permissions,
-        };
         let allowed =
-            guard_mutable_target(self, is_already_amended, touched_accounts, &caller).is_ok();
+            guard_mutable_target(self, is_already_amended, touched_accounts, actor).is_ok();
         TransactionCapabilities {
             can_amend: allowed,
             can_delete: allowed,
@@ -693,9 +648,7 @@ fn record_two_account_movement(
     now: DateTime<Utc>,
 ) -> Result<(Transaction, Vec<DomainEvent>), DomainError> {
     validate_two_accounts(
-        params.caller_member_id,
-        params.caller_role,
-        params.caller_permissions,
+        params.actor,
         params.source_account,
         params.destination_account,
         require_cash_withdrawal,
@@ -710,7 +663,7 @@ fn record_two_account_movement(
 
     Ok(build_recorded_transaction(RecordedSpec {
         family_id: params.family_id,
-        recorded_by: params.caller_member_id,
+        recorded_by: params.actor.member_id(),
         kind,
         amount: params.amount,
         destination_amount: params.destination_amount,
@@ -726,20 +679,13 @@ fn record_two_account_movement(
     }))
 }
 
-/// Verified caller identity (from `AuthClaims`) for mutation guards.
-struct Caller<'a> {
-    member_id: MemberId,
-    role: Role,
-    permissions: &'a [Permission],
-}
-
 /// Shared original-row guard of `amend_at` and `soft_delete_at` (`LD-15`–`LD-17`, `LD-21`, `LD-27`).
 /// `capabilities_for` projects the same guard, so the two can never disagree (`LD-26`).
 fn guard_mutable_target(
     target: &Transaction,
     is_already_amended: bool,
     target_accounts: &[AccountAccess],
-    caller: &Caller<'_>,
+    actor: FamilyActor,
 ) -> Result<(), DomainError> {
     match target.kind {
         TransactionKind::Reversal => return Err(DomainError::CannotAmendReversal),
@@ -756,7 +702,7 @@ fn guard_mutable_target(
             transaction_id: target.id,
         });
     }
-    authorize_transaction_mutation(target, target_accounts, caller)
+    authorize_transaction_mutation(target, target_accounts, actor)
 }
 
 /// `RecordAnyTransaction` callers may mutate any row; others only rows they recorded **and** whose
@@ -765,25 +711,20 @@ fn guard_mutable_target(
 fn authorize_transaction_mutation(
     target: &Transaction,
     target_accounts: &[AccountAccess],
-    caller: &Caller<'_>,
+    actor: FamilyActor,
 ) -> Result<(), DomainError> {
-    let denied = DomainError::InsufficientRole { role: caller.role };
-    caller
-        .role
-        .assert_can_perform(caller.permissions, DomainAction::RecordTransactions)?;
-    if caller
-        .role
-        .has_permission(caller.permissions, Permission::RecordAnyTransaction)
-    {
+    let denied = DomainError::InsufficientRole { role: actor.role() };
+    actor.require_any(&RECORD_CAPABILITIES)?;
+    if actor.can(FamilyMemberCapability::RecordAnyTransaction) {
         return Ok(());
     }
-    if target.recorded_by != caller.member_id {
+    if !actor.is_member(target.recorded_by) {
         return Err(denied);
     }
     let owns_all_touched = touched_account_ids(target).all(|account_id| {
         target_accounts
             .iter()
-            .any(|acc| acc.account_id == account_id && acc.owner_member_id == caller.member_id)
+            .any(|acc| acc.account_id == account_id && actor.is_member(acc.owner_member_id))
     });
     if owns_all_touched {
         Ok(())
@@ -831,12 +772,7 @@ fn validate_corrected_income(
             message: "Income transaction requires destination_account".to_owned(),
         });
     };
-    authorize_account_recording(
-        params.caller_member_id,
-        params.caller_role,
-        params.caller_permissions,
-        destination_account,
-    )?;
+    authorize_account_recording(params.actor, destination_account)?;
     ensure_account_active(destination_account)?;
     let category_id = validate_required_category(params.category, CategoryKind::Income)?;
     validate_currency(&destination_account.currency, params.amount.currency())?;
@@ -862,12 +798,7 @@ fn validate_corrected_expense(
             message: "Expense transaction requires source_account".to_owned(),
         });
     };
-    authorize_account_recording(
-        params.caller_member_id,
-        params.caller_role,
-        params.caller_permissions,
-        source_account,
-    )?;
+    authorize_account_recording(params.actor, source_account)?;
     ensure_account_active(source_account)?;
     let category_id = validate_required_category(params.category, CategoryKind::Expense)?;
     validate_currency(&source_account.currency, params.amount.currency())?;
@@ -891,9 +822,7 @@ fn validate_corrected_transfer(
         });
     };
     validate_two_accounts(
-        params.caller_member_id,
-        params.caller_role,
-        params.caller_permissions,
+        params.actor,
         source_account,
         destination_account,
         require_cash_withdrawal,
@@ -913,25 +842,13 @@ fn validate_corrected_transfer(
 }
 
 fn validate_two_accounts(
-    caller_member_id: MemberId,
-    caller_role: Role,
-    caller_permissions: &[Permission],
+    actor: FamilyActor,
     source_account: &AccountAccess,
     destination_account: &AccountAccess,
     require_cash_withdrawal: bool,
 ) -> Result<(), DomainError> {
-    authorize_account_recording(
-        caller_member_id,
-        caller_role,
-        caller_permissions,
-        source_account,
-    )?;
-    authorize_account_recording(
-        caller_member_id,
-        caller_role,
-        caller_permissions,
-        destination_account,
-    )?;
+    authorize_account_recording(actor, source_account)?;
+    authorize_account_recording(actor, destination_account)?;
     ensure_account_active(source_account)?;
     ensure_account_active(destination_account)?;
     ensure_distinct_accounts(source_account.account_id, destination_account.account_id)?;
@@ -942,19 +859,16 @@ fn validate_two_accounts(
 }
 
 fn authorize_account_recording(
-    caller_member_id: MemberId,
-    caller_role: Role,
-    caller_permissions: &[Permission],
+    actor: FamilyActor,
     account: &AccountAccess,
 ) -> Result<(), DomainError> {
-    caller_role.assert_can_perform(caller_permissions, DomainAction::RecordTransactions)?;
-    if caller_role.has_permission(caller_permissions, Permission::RecordAnyTransaction) {
+    actor.require_any(&RECORD_CAPABILITIES)?;
+    if actor.can(FamilyMemberCapability::RecordAnyTransaction)
+        || actor.is_member(account.owner_member_id)
+    {
         return Ok(());
     }
-    if account.owner_member_id == caller_member_id {
-        return Ok(());
-    }
-    Err(DomainError::InsufficientRole { role: caller_role })
+    Err(DomainError::InsufficientRole { role: actor.role() })
 }
 
 fn ensure_account_active(account: &AccountAccess) -> Result<(), DomainError> {
@@ -1117,7 +1031,7 @@ fn build_corrected_transaction(
 ) -> (Transaction, DomainEvent) {
     let spec = RecordedSpec {
         family_id: params.original.family_id,
-        recorded_by: params.caller_member_id,
+        recorded_by: params.actor.member_id(),
         kind: params.corrected_kind,
         amount: params.amount,
         destination_amount: params.destination_amount,
