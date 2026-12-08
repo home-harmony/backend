@@ -13,7 +13,7 @@
 
 | Term | Meaning / API Symbol | Concrete Representation |
 | :--- | :--- | :--- |
-| `Money` | *(removed 2026-12-07)* | Former non-negative (`>= 0`) amount type. Its only use, `PaymentAccount.credit_limit`, now uses `PositiveMoney` (`AC-22`); rules `VO-01`–`VO-03` and `VO-06` are `Deprecated`. |
+| `Money` | *(removed 2026-12-07; superseded in Sprint 4 B0 by generic `Money<S>`)* | Former standalone non-negative (`>= 0`) struct; rules `VO-01`–`VO-03` and `VO-06` remain `Deprecated`. Sprint 4 B0 introduces generic `domain::shared_kernel::Money<S>` with sealed markers `AnySign`, `NonNegative` (`>= 0`, `VO-23`), and `Positive` (`> 0`) and type aliases `SignedMoney`, `NonNegativeMoney`, `PositiveMoney`. |
 | `CurrencyCode` | `domain::value_objects::CurrencyCode` | ISO 4217 3-letter uppercase ASCII string (`CurrencyCode::try_new`) |
 | `FamilyName` | `domain::value_objects::FamilyName` | Validated non-empty trimmed string ($\le 200$ Unicode chars) |
 | `MemberDisplayName` | `domain::value_objects::MemberDisplayName` | Validated non-empty trimmed string ($\le 100$ Unicode chars) |
@@ -21,8 +21,9 @@
 | `Relationship` | `domain::value_objects::Relationship` | Validated non-empty trimmed relationship label ($\le 50$ Unicode chars) |
 | `InviteTtl` | `domain::value_objects::InviteTtl` | Bounded positive expiration duration in seconds (`1..=2_592_000`, max 30 days) |
 | `InviteTokenHash` | `domain::value_objects::InviteTokenHash` | Validated 64-char lowercase ASCII hex SHA-256 digest of an `InviteTokenId` |
-| `SignedMoney` | `domain::value_objects::SignedMoney` | Signed float-free amount (`rust_decimal::Decimal`, `< 0 \| 0 \| > 0`) + `CurrencyCode` for account balances, snapshots, and `FXSpread` |
-| `PositiveMoney` | `domain::value_objects::PositiveMoney` | Strictly positive float-free amount (`rust_decimal::Decimal > 0`) + `CurrencyCode` for ledger transaction legs and `PaymentAccount.credit_limit` |
+| `SignedMoney` | `domain::shared_kernel::SignedMoney` (`Money<AnySign>` in B0) | Signed float-free amount (`rust_decimal::Decimal`, `< 0 \| 0 \| > 0`) + `CurrencyCode` for account balances, snapshots, and `FXSpread` |
+| `NonNegativeMoney` | `domain::shared_kernel::NonNegativeMoney` (`Money<NonNegative>`, *planned Sprint 4 B0*) | Zero-or-positive float-free amount (`rust_decimal::Decimal >= 0`) + `CurrencyCode` for loan balances, payment portions, `extra_budget`, and payoff projections (`DomainError::NegativeAmount` on `< 0`) |
+| `PositiveMoney` | `domain::shared_kernel::PositiveMoney` (`Money<Positive>` in B0) | Strictly positive float-free amount (`rust_decimal::Decimal > 0`) + `CurrencyCode` for ledger transaction legs, `PaymentAccount.credit_limit`, loan principal/monthly payment, and loan payment totals |
 | `AccountName` | `domain::value_objects::AccountName` | Trimmed non-empty string (`1..=200` Unicode chars, no control/BiDi chars) |
 | `BankName` | `domain::value_objects::BankName` | Trimmed non-empty string (`1..=100` Unicode chars, no control/BiDi chars) |
 | `LastFour` | `domain::value_objects::LastFour` | Trimmed 4-character ASCII digit string (`'0'..='9'`) |
@@ -295,6 +296,21 @@
   - `"24.99"` $\rightarrow$ fraction `0.2499`, string `"24.99"`; `"0"` $\rightarrow$ `0`, string `"0"`; `"5.00"` $\rightarrow$ string `"5"`
   - `"999.9999"` $\rightarrow$ `Ok` (fraction `9.999999`); `"1000"` $\rightarrow$ `Err`; `"-0.01"` $\rightarrow$ `Err`
   - `"24.99991"` $\rightarrow$ `Err` (fraction `0.2499991` has 7 decimal places)
+
+### VO-23 — Generic Money<S> enforces NonNegative bounds and type-safe sign conversions
+- **Status**: `Draft`
+- **Origin**: `adr:0008`
+- **For all**: `amount: Decimal`, valid `currency: CurrencyCode`, and `Money<S>` values across `Positive`, `NonNegative`, and `AnySign`.
+- **Then**:
+  - `NonNegativeMoney::new(amount, currency)` (and serde deserialization) returns `Ok(m)` with `m.amount() == amount` and `m.currency() == &currency` when `amount >= Decimal::ZERO`, and `Err(DomainError::NegativeAmount { amount })` when `amount < Decimal::ZERO`; `NonNegativeMoney::zero(currency)` constructs `0` with `is_zero() == true`.
+  - Currency-checked arithmetic on `Money<S>` rejects mismatched currencies (`DomainError::CurrencyMismatch`) and overflow (`DomainError::ArithmeticOverflow`); `NonNegativeMoney::checked_sub` returns `Err(DomainError::NegativeAmount { .. })` when `self.amount() < other.amount()`.
+  - Widening `PositiveMoney -> NonNegativeMoney -> SignedMoney` (`From`) is infallible and preserves `(amount, currency)`; narrowing `SignedMoney -> NonNegativeMoney` and `NonNegativeMoney -> PositiveMoney` (`TryFrom`) enforces `< 0` (`NegativeAmount`) and `<= 0` (`NonPositiveAmount`) respectively.
+  - Cross-sign equality compares `(amount, currency)` regardless of marker `S` (`PositiveMoney(10 USD) == NonNegativeMoney(10 USD)`).
+- **Oracle**: Sign predicates (`> 0`, `>= 0`, any), currency equality, and checked `Decimal` arithmetic.
+- **Boundary Examples**:
+  - `NonNegativeMoney::new(0.00, EUR)` $\rightarrow$ `Ok` (`TryInto::<PositiveMoney>` $\rightarrow$ `Err(NonPositiveAmount)`)
+  - `NonNegativeMoney::new(-0.01, EUR)` $\rightarrow$ `Err(DomainError::NegativeAmount { .. })`
+  - `serde_json::from_str::<NonNegativeMoney>(r#"{"amount":"-1.00","currency":"EUR"}"#)` $\rightarrow$ `Err`
 
 ---
 

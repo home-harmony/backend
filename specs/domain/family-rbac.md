@@ -2,7 +2,7 @@
 
 - **Prefix**: `FM`
 - **Layer**: `domain`
-- **Unit under test**: `domain::value_objects::{Role, Permission, DomainAction}` and `domain::entities::{Family, FamilyMember}`
+- **Unit under test**: `domain::shared_kernel::{Role, GuestPermission, FamilyMemberCapability, FamilyActor}` and `domain::family::{Family, FamilyMember}`
 - **Test seam**: `Layer 1 (Pure Domain)`
 - **Format**: `T` (Case Table)
 - **Test target**: `domain/tests/fm_family_rbac.rs`
@@ -13,9 +13,10 @@
 
 | Term | Meaning / API Symbol | Concrete Representation |
 | :--- | :--- | :--- |
-| `Role` | `domain::value_objects::Role` | `Owner`, `Member`, `Child`, `Guest` |
-| `Permission` | `domain::value_objects::Permission` | The 8 **ledger/view capability flags** (`RecordOwnTransactions`, `RecordAnyTransaction`, `ViewAllTransactions`, `ViewAllAccounts`, `ManageOwnAccounts`, `ViewLoans`, `ViewBudget`, `ViewReports`). Does **not** include family membership administration. |
-| `DomainAction` | `domain::value_objects::DomainAction` | Unified policy table key: `Permission(Permission)`, `ViewFamilyWorkspace` (any active member), `ManageFamily` (`Owner` only), or `ManageLoans` (*planned, Sprint 4 B0*: create/edit/delete loans and family loan kinds; `Owner`/`Member`) evaluated via exhaustive `action_policy` matrix |
+| `Role` | `domain::shared_kernel::Role` | `Owner`, `Member`, `Child`, `Guest` |
+| `Permission` / `GuestPermission` | `domain::shared_kernel::GuestPermission` | The 8 **Guest-delegatable ledger/view capability flags** (`RecordOwnTransactions`, `RecordAnyTransaction`, `ViewAllTransactions`, `ViewAllAccounts`, `ManageOwnAccounts`, `ViewLoans`, `ViewBudget`, `ViewReports`). Does **not** include family membership administration (`FM-01..32` cite the historical name `Permission`). |
+| `FamilyMemberCapability` | `domain::shared_kernel::FamilyMemberCapability` | Flat `u32` bitflag enum of all atomic workspace rights: the 8 `GuestPermission` capabilities plus role-fixed `ViewFamilyWorkspace` (any active member), `ManageFamily` (`Owner` only), `ManageAnyAccount` (`Owner` only), and `ManageLoans` (*planned, Sprint 4 B0*: create/edit/delete loans and family loan kinds; `Owner`/`Member`) evaluated via exhaustive `role_grants_capability` |
+| `FamilyActor` | `domain::shared_kernel::FamilyActor` | Immutable verified-caller value object `(member_id, role, capabilities)` resolving effective capabilities once at construction (Invariant 10) |
 | `FamilyManagement` | `Role::can_manage_family()` / `Role::assert_family_management()` | Exclusive **Owner-only** governance over `Family` membership (updating profile, inviting members, changing roles, removing members). |
 | `DomainError` | `domain::errors::DomainError` | Typed domain errors (`InsufficientRole`, `FamilyNotFound`, `FamilyDeleted`, `DuplicateOwner`, `CannotRemoveOwner`, `MemberAlreadyExists`, `MemberNotFound`, `UserNotInFamily`, `InviteTokenNotFound`, `TokenExpired`, `TokenAlreadyUsed`, `InvariantViolation`) |
 
