@@ -22,7 +22,7 @@
 | `InviteTtl` | `domain::value_objects::InviteTtl` | Bounded positive expiration duration in seconds (`1..=2_592_000`, max 30 days) |
 | `InviteTokenHash` | `domain::value_objects::InviteTokenHash` | Validated 64-char lowercase ASCII hex SHA-256 digest of an `InviteTokenId` |
 | `SignedMoney` | `domain::shared_kernel::SignedMoney` (`Money<AnySign>` in B0) | Signed float-free amount (`rust_decimal::Decimal`, `< 0 \| 0 \| > 0`) + `CurrencyCode` for account balances, snapshots, and `FXSpread` |
-| `NonNegativeMoney` | `domain::shared_kernel::NonNegativeMoney` (`Money<NonNegative>`, *planned Sprint 4 B0*) | Zero-or-positive float-free amount (`rust_decimal::Decimal >= 0`) + `CurrencyCode` for loan balances, payment portions, `extra_budget`, and payoff projections (`DomainError::NegativeAmount` on `< 0`) |
+| `NonNegativeMoney` | `domain::shared_kernel::NonNegativeMoney` (`Money<NonNegative>`) | Zero-or-positive float-free amount (`rust_decimal::Decimal >= 0`) + `CurrencyCode` for loan balances, payment portions, `extra_budget`, and payoff projections (`DomainError::NegativeAmount` on `< 0`) |
 | `PositiveMoney` | `domain::shared_kernel::PositiveMoney` (`Money<Positive>` in B0) | Strictly positive float-free amount (`rust_decimal::Decimal > 0`) + `CurrencyCode` for ledger transaction legs, `PaymentAccount.credit_limit`, loan principal/monthly payment, and loan payment totals |
 | `AccountName` | `domain::value_objects::AccountName` | Trimmed non-empty string (`1..=200` Unicode chars, no control/BiDi chars) |
 | `BankName` | `domain::value_objects::BankName` | Trimmed non-empty string (`1..=100` Unicode chars, no control/BiDi chars) |
@@ -33,8 +33,8 @@
 | `CategoryIcon` | `domain::value_objects::CategoryIcon` | Trimmed non-empty icon identifier (`1..=50` Unicode chars, no control/BiDi chars) |
 | `Tag` | `domain::value_objects::Tag` | Trimmed non-empty tag string (`1..=40` Unicode chars, no control/BiDi chars) |
 | `TransactionDescription` | `domain::value_objects::TransactionDescription` | Trimmed non-empty note (`1..=500` Unicode chars, no control/BiDi chars) |
-| `LoanName` / `LenderName` / `LoanKindName` | `domain::debt::value_objects::*` *(planned, Sprint 4 B0)* | Trimmed non-empty strings (`1..=200` Unicode chars, no control/BiDi chars) |
-| `AnnualInterestRate` | `domain::debt::value_objects::AnnualInterestRate` *(planned, Sprint 4 B0)* | Annual rate stored as a **fraction** (`Decimal`, `0 ..= 9.999999`, ≤ 6 decimal places; `0.2499` = 24.99 %), carried on the wire as a percent string |
+| `LoanName` / `LenderName` / `LoanKindName` | `domain::debt::value_objects::*` | Trimmed non-empty strings (`1..=200` Unicode chars, no control/BiDi chars) |
+| `AnnualInterestRate` | `domain::debt::value_objects::AnnualInterestRate` | Annual rate stored as a **fraction** (`Decimal`, `0 ..= 9.999999`, ≤ 6 decimal places; `0.2499` = 24.99 %), carried on the wire as a percent string |
 | `DomainError` | `domain::errors::DomainError` | Enum variants (`CurrencyMismatch`, `NonPositiveAmount`, `ArithmeticOverflow`, `InvalidCurrencyCode`, `InvalidFamilyName`, `InvalidDisplayName`, `InvalidEmail`, `InvalidRelationship`, `InvalidInviteTtl`, `InvalidAccountName`, `InvalidBankName`, `InvalidLastFour`, `InvalidHexColor`, `InvalidYearMonth`, `InvalidCategoryName`, `InvalidCategoryIcon`, `InvalidTag`, `InvalidDescription`) |
 
 ---
@@ -259,7 +259,7 @@
   - `TransactionDescription`: 500 chars $\rightarrow$ `Ok`, 501 or `"note\0"` $\rightarrow$ `Err`
 
 ### VO-19 — LoanName enforces trimmed bounds and hygiene
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `adr:0008`
 - **For all**: Input `&str` `raw`.
 - **Then**: `LoanName::try_new(raw)` trims whitespace, rejects control and Unicode BiDi override/isolate characters, and succeeds iff the trimmed length is `1..=200` Unicode chars; otherwise `Err(DomainError::InvalidLoanName)`.
@@ -267,15 +267,15 @@
 - **Boundary Examples**: `"  Mortgage  "` $\rightarrow$ `Ok("Mortgage")`; 200 chars $\rightarrow$ `Ok`; 201 chars, `""`, `"   "`, `"Car\u{202E}loan"` $\rightarrow$ `Err`
 
 ### VO-20 — LenderName enforces trimmed bounds and hygiene
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `adr:0008`
 - **For all**: Input `&str` `raw`.
 - **Then**: `LenderName::try_new(raw)` applies the same trimming, hygiene and `1..=200` bounds as `VO-19`; failure is `Err(DomainError::InvalidLenderName)`. (An absent lender is `Option::None` on the loan, not an empty `LenderName`.)
 - **Oracle**: As `VO-19`.
-- **Boundary Examples**: `"maib"` $\rightarrow$ `Ok`; 200 chars $\rightarrow$ `Ok`; 201 chars, `""`, `"Bank\n"` $\rightarrow$ `Err`
+- **Boundary Examples**: `"maib"` $\rightarrow$ `Ok`; 200 chars $\rightarrow$ `Ok`; 201 chars, `""`, `"Bank\nCorp"` $\rightarrow$ `Err`
 
 ### VO-21 — LoanKindName enforces trimmed bounds and hygiene
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `adr:0007`
 - **For all**: Input `&str` `raw`.
 - **Then**: `LoanKindName::try_new(raw)` applies the same trimming, hygiene and `1..=200` bounds as `VO-19`; failure is `Err(DomainError::InvalidLoanKindName)`.
@@ -283,7 +283,7 @@
 - **Boundary Examples**: `"Credit Prima Casa"` $\rightarrow$ `Ok`; 200 chars $\rightarrow$ `Ok`; 201 chars, `""` $\rightarrow$ `Err`
 
 ### VO-22 — AnnualInterestRate converts between percent and fraction exactly within bounds
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `adr:0008`
 - **For all**: `percent: Decimal`, or a percent string `raw`.
 - **Then**:
@@ -298,7 +298,7 @@
   - `"24.99991"` $\rightarrow$ `Err` (fraction `0.2499991` has 7 decimal places)
 
 ### VO-23 — Generic Money<S> enforces NonNegative bounds and type-safe sign conversions
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `adr:0008`
 - **For all**: `amount: Decimal`, valid `currency: CurrencyCode`, and `Money<S>` values across `Positive`, `NonNegative`, and `AnySign`.
 - **Then**:

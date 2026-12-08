@@ -274,6 +274,101 @@ pub const LEDGER_ROUTE_POLICIES: &[RoutePolicy] = &[
     },
 ];
 
+/// Static policy table governing all Debt Planner routes (`debt_planner_service`, `S4-P0-6`).
+pub const DEBT_ROUTE_POLICIES: &[RoutePolicy] = &[
+    RoutePolicy {
+        method: "GET",
+        path: "/loan-kinds",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ViewLoans),
+        },
+    },
+    RoutePolicy {
+        method: "POST",
+        path: "/loan-kinds",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
+        },
+    },
+    RoutePolicy {
+        method: "PUT",
+        path: "/loan-kinds/{id}",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
+        },
+    },
+    RoutePolicy {
+        method: "DELETE",
+        path: "/loan-kinds/{id}",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
+        },
+    },
+    RoutePolicy {
+        method: "GET",
+        path: "/loans",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ViewLoans),
+        },
+    },
+    RoutePolicy {
+        method: "POST",
+        path: "/loans",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
+        },
+    },
+    RoutePolicy {
+        method: "POST",
+        path: "/loans/repayment-plan/generate",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ViewLoans),
+        },
+    },
+    RoutePolicy {
+        method: "GET",
+        path: "/loans/{id}",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ViewLoans),
+        },
+    },
+    RoutePolicy {
+        method: "PUT",
+        path: "/loans/{id}",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
+        },
+    },
+    RoutePolicy {
+        method: "DELETE",
+        path: "/loans/{id}",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
+        },
+    },
+    RoutePolicy {
+        method: "POST",
+        path: "/loans/{id}/payments",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
+        },
+    },
+    RoutePolicy {
+        method: "GET",
+        path: "/loans/{id}/payments",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ViewLoans),
+        },
+    },
+    RoutePolicy {
+        method: "POST",
+        path: "/loans/{id}/payments/{payment_id}/reverse",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
+        },
+    },
+];
+
 /// Parsed state of the `X-Family-Id` HTTP header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FamilyHeaderState {
@@ -1168,5 +1263,32 @@ mod tests {
         req.extensions_mut()
             .insert(RequestContext::ApiGatewayV2(v2));
         Ok(req)
+    }
+
+    #[test]
+    fn debt_route_policies_cover_all_13_routes_with_expected_role_gates() {
+        assert_eq!(DEBT_ROUTE_POLICIES.len(), 13);
+        let member_id = MemberId::new_v4();
+        let owner = FamilyActor::new(member_id, Role::Owner, &[]);
+        let member = FamilyActor::new(member_id, Role::Member, &[]);
+        let child = FamilyActor::new(member_id, Role::Child, &GuestPermission::all());
+        let guest_view = FamilyActor::new(member_id, Role::Guest, &[GuestPermission::ViewLoans]);
+        let guest_none = FamilyActor::new(member_id, Role::Guest, &[]);
+
+        for row in DEBT_ROUTE_POLICIES {
+            let RouteScope::FamilyScoped { policy } = row.scope else {
+                panic!(
+                    "debt route {} {} must be family-scoped",
+                    row.method, row.path
+                );
+            };
+            assert!(policy.is_satisfied_by(owner));
+            assert!(policy.is_satisfied_by(member));
+            assert!(!policy.is_satisfied_by(child));
+            assert!(!policy.is_satisfied_by(guest_none));
+
+            let is_read = row.method == "GET" || row.path == "/loans/repayment-plan/generate";
+            assert_eq!(policy.is_satisfied_by(guest_view), is_read);
+        }
     }
 }

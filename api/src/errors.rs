@@ -114,11 +114,16 @@ fn domain_error_status_and_code(err: &DomainError) -> (StatusCode, &'static str)
         E::AccountNotFound { .. } => (S::NOT_FOUND, "ACCOUNT_NOT_FOUND"),
         E::CategoryNotFound { .. } => (S::NOT_FOUND, "CATEGORY_NOT_FOUND"),
         E::TransactionNotFound { .. } => (S::NOT_FOUND, "TRANSACTION_NOT_FOUND"),
+        E::LoanKindNotFound { .. } => (S::NOT_FOUND, "LOAN_KIND_NOT_FOUND"),
+        E::LoanNotFound { .. } => (S::NOT_FOUND, "LOAN_NOT_FOUND"),
+        E::LoanPaymentNotFound { .. } => (S::NOT_FOUND, "LOAN_PAYMENT_NOT_FOUND"),
         E::FamilyDeleted => (S::GONE, "FAMILY_DELETED"),
         E::TokenExpired => (S::GONE, "TOKEN_EXPIRED"),
         E::AccountDeleted { .. } => (S::GONE, "ACCOUNT_DELETED"),
         E::CategoryDeleted { .. } => (S::GONE, "CATEGORY_DELETED"),
         E::TransactionDeleted { .. } => (S::GONE, "TRANSACTION_DELETED"),
+        E::LoanKindDeleted { .. } => (S::GONE, "LOAN_KIND_DELETED"),
+        E::LoanDeleted { .. } => (S::GONE, "LOAN_DELETED"),
         E::TokenAlreadyUsed => (S::CONFLICT, "TOKEN_ALREADY_USED"),
         E::MemberAlreadyExists { .. } => (S::CONFLICT, "MEMBER_ALREADY_EXISTS"),
         E::DuplicateOwner => (S::CONFLICT, "DUPLICATE_OWNER"),
@@ -126,9 +131,15 @@ fn domain_error_status_and_code(err: &DomainError) -> (StatusCode, &'static str)
         E::CannotModifySystemCategory { .. } => (S::CONFLICT, "CANNOT_MODIFY_SYSTEM_CATEGORY"),
         E::TransactionAlreadyAmended { .. } => (S::CONFLICT, "TRANSACTION_ALREADY_AMENDED"),
         E::IdempotencyConflict { .. } => (S::CONFLICT, "IDEMPOTENCY_CONFLICT"),
+        E::CannotModifySystemLoanKind { .. } => (S::CONFLICT, "CANNOT_MODIFY_SYSTEM_LOAN_KIND"),
+        E::LoanNotActive { .. } => (S::CONFLICT, "LOAN_NOT_ACTIVE"),
+        E::InvalidStatusTransition { .. } => (S::CONFLICT, "INVALID_STATUS_TRANSITION"),
+        E::PaymentNotLatest { .. } => (S::CONFLICT, "PAYMENT_NOT_LATEST"),
+        E::PaymentAlreadyReversed { .. } => (S::CONFLICT, "PAYMENT_ALREADY_REVERSED"),
         E::Internal { .. } => (S::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"),
         E::CurrencyMismatch { .. } => (S::UNPROCESSABLE_ENTITY, "CURRENCY_MISMATCH"),
         E::NonPositiveAmount { .. } => (S::UNPROCESSABLE_ENTITY, "NON_POSITIVE_AMOUNT"),
+        E::NegativeAmount { .. } => (S::UNPROCESSABLE_ENTITY, "NEGATIVE_AMOUNT"),
         E::ArithmeticOverflow { .. } => (S::UNPROCESSABLE_ENTITY, "ARITHMETIC_OVERFLOW"),
         E::InvalidCurrencyCode { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_CURRENCY_CODE"),
         E::InvalidYearMonth { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_YEAR_MONTH"),
@@ -163,7 +174,14 @@ fn domain_error_status_and_code(err: &DomainError) -> (StatusCode, &'static str)
             S::UNPROCESSABLE_ENTITY,
             "SAME_CURRENCY_DESTINATION_FORBIDDEN",
         ),
+        E::InvalidLoanName { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_LOAN_NAME"),
+        E::InvalidLenderName { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_LENDER_NAME"),
+        E::InvalidLoanKindName { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_LOAN_KIND_NAME"),
+        E::InvalidInterestRate { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_INTEREST_RATE"),
+        E::LoanOverpayment { .. } => (S::UNPROCESSABLE_ENTITY, "LOAN_OVERPAYMENT"),
         E::InvalidPaymentSplit { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_PAYMENT_SPLIT"),
+        E::PlanHorizonExceeded { .. } => (S::UNPROCESSABLE_ENTITY, "PLAN_HORIZON_EXCEEDED"),
+        E::ExchangeRateUnavailable { .. } => (S::UNPROCESSABLE_ENTITY, "EXCHANGE_RATE_UNAVAILABLE"),
         E::InvariantViolation { .. } => (S::UNPROCESSABLE_ENTITY, "INVARIANT_VIOLATION"),
     }
 }
@@ -177,9 +195,10 @@ mod tests {
         routing::post,
     };
     use domain::accounts::AccountKind;
+    use domain::debt::LoanStatus;
     use domain::shared_kernel::{
-        AccountId, CategoryId, CurrencyCode, FamilyId, MemberId, Role, TransactionId, UserId,
-        YearMonth,
+        AccountId, CategoryId, CurrencyCode, FamilyId, LoanId, LoanKindId, LoanPaymentId, MemberId,
+        Role, TransactionId, UserId, YearMonth,
     };
     use rust_decimal::Decimal;
     use serde::Deserialize;
@@ -272,6 +291,7 @@ mod tests {
         let mut cases = family_non_validation_cases();
         cases.extend(sprint_3_account_category_error_cases());
         cases.extend(sprint_3_tx_idempotency_error_cases());
+        cases.extend(sprint_4_debt_non_validation_cases());
         cases
     }
 
@@ -391,6 +411,7 @@ mod tests {
         let mut cases = base_validation_cases();
         cases.extend(sprint_3_account_category_validation_cases());
         cases.extend(sprint_3_ledger_validation_cases());
+        cases.extend(sprint_4_debt_validation_cases());
         cases
     }
 
@@ -409,6 +430,12 @@ mod tests {
                     amount: Decimal::ZERO,
                 },
                 "NON_POSITIVE_AMOUNT",
+            ),
+            (
+                E::NegativeAmount {
+                    amount: Decimal::NEGATIVE_ONE,
+                },
+                "NEGATIVE_AMOUNT",
             ),
             (
                 E::ArithmeticOverflow {
@@ -512,6 +539,117 @@ mod tests {
             (
                 E::InvariantViolation { message: r("bad") },
                 "INVARIANT_VIOLATION",
+            ),
+        ]
+    }
+
+    fn sprint_4_debt_non_validation_cases() -> Vec<(DomainError, StatusCode, &'static str)> {
+        use DomainError as E;
+        use StatusCode as S;
+        let (lk_id, loan_id, pay_id) = (
+            LoanKindId::new_v4(),
+            LoanId::new_v4(),
+            LoanPaymentId::now_v7(),
+        );
+        vec![
+            (
+                E::LoanKindNotFound {
+                    loan_kind_id: lk_id,
+                },
+                S::NOT_FOUND,
+                "LOAN_KIND_NOT_FOUND",
+            ),
+            (E::LoanNotFound { loan_id }, S::NOT_FOUND, "LOAN_NOT_FOUND"),
+            (
+                E::LoanPaymentNotFound { payment_id: pay_id },
+                S::NOT_FOUND,
+                "LOAN_PAYMENT_NOT_FOUND",
+            ),
+            (
+                E::LoanKindDeleted {
+                    loan_kind_id: lk_id,
+                },
+                S::GONE,
+                "LOAN_KIND_DELETED",
+            ),
+            (E::LoanDeleted { loan_id }, S::GONE, "LOAN_DELETED"),
+            (
+                E::CannotModifySystemLoanKind {
+                    loan_kind_id: lk_id,
+                },
+                S::CONFLICT,
+                "CANNOT_MODIFY_SYSTEM_LOAN_KIND",
+            ),
+            (
+                E::LoanNotActive {
+                    loan_id,
+                    status: LoanStatus::Paused,
+                },
+                S::CONFLICT,
+                "LOAN_NOT_ACTIVE",
+            ),
+            (
+                E::InvalidStatusTransition {
+                    from: LoanStatus::PaidOff,
+                    to: LoanStatus::Paused,
+                },
+                S::CONFLICT,
+                "INVALID_STATUS_TRANSITION",
+            ),
+            (
+                E::PaymentNotLatest { payment_id: pay_id },
+                S::CONFLICT,
+                "PAYMENT_NOT_LATEST",
+            ),
+            (
+                E::PaymentAlreadyReversed { payment_id: pay_id },
+                S::CONFLICT,
+                "PAYMENT_ALREADY_REVERSED",
+            ),
+        ]
+    }
+
+    fn sprint_4_debt_validation_cases() -> Vec<(DomainError, &'static str)> {
+        use DomainError as E;
+        let r = |msg: &str| msg.to_owned();
+        vec![
+            (E::InvalidLoanName { reason: r("bad") }, "INVALID_LOAN_NAME"),
+            (
+                E::InvalidLenderName { reason: r("bad") },
+                "INVALID_LENDER_NAME",
+            ),
+            (
+                E::InvalidLoanKindName { reason: r("bad") },
+                "INVALID_LOAN_KIND_NAME",
+            ),
+            (
+                E::InvalidInterestRate { reason: r("bad") },
+                "INVALID_INTEREST_RATE",
+            ),
+            (
+                E::LoanOverpayment {
+                    principal: Decimal::new(1100, 0),
+                    balance: Decimal::new(1000, 0),
+                },
+                "LOAN_OVERPAYMENT",
+            ),
+            (
+                E::InvalidPaymentSplit {
+                    principal: Decimal::new(400, 0),
+                    interest: Decimal::new(99, 0),
+                    total: Decimal::new(500, 0),
+                },
+                "INVALID_PAYMENT_SPLIT",
+            ),
+            (
+                E::PlanHorizonExceeded { months: 600 },
+                "PLAN_HORIZON_EXCEEDED",
+            ),
+            (
+                E::ExchangeRateUnavailable {
+                    missing_pairs: vec!["USD/MDL".to_owned()],
+                },
+                "EXCHANGE_RATE_UNAVAILABLE",
             ),
         ]
     }

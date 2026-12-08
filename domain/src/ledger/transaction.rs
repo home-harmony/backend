@@ -44,8 +44,7 @@ use crate::{
         authz::{FamilyActor, FamilyMemberCapability},
         currency_code::CurrencyCode,
         ids::{AccountId, CategoryId, FamilyId, MemberId, TransactionId},
-        positive_money::PositiveMoney,
-        signed_money::SignedMoney,
+        money::{PositiveMoney, SignedMoney},
     },
 };
 
@@ -641,6 +640,23 @@ pub fn derive_reversal_idempotency_key(family_id: FamilyId, key: Uuid) -> Uuid {
     Uuid::from_bytes(bytes)
 }
 
+/// Verifies that `actor` has ledger recording rights on `account` (`LD-12`, `LD-21`).
+///
+/// Requires `RecordAnyTransaction`, or `RecordOwnTransactions` when `actor` owns `account`.
+/// Reused by the Debt context (`S4-P0-16`) when validating payer accounts on loan payments.
+pub fn authorize_account_recording(
+    actor: FamilyActor,
+    account: &AccountAccess,
+) -> Result<(), DomainError> {
+    actor.require_any(&RECORD_CAPABILITIES)?;
+    if actor.can(FamilyMemberCapability::RecordAnyTransaction)
+        || actor.is_member(account.owner_member_id)
+    {
+        return Ok(());
+    }
+    Err(DomainError::InsufficientRole { role: actor.role() })
+}
+
 fn record_two_account_movement(
     params: RecordTransferParams<'_>,
     kind: TransactionKind,
@@ -856,19 +872,6 @@ fn validate_two_accounts(
         ensure_cash_withdrawal_kinds(source_account.kind, destination_account.kind)?;
     }
     Ok(())
-}
-
-fn authorize_account_recording(
-    actor: FamilyActor,
-    account: &AccountAccess,
-) -> Result<(), DomainError> {
-    actor.require_any(&RECORD_CAPABILITIES)?;
-    if actor.can(FamilyMemberCapability::RecordAnyTransaction)
-        || actor.is_member(account.owner_member_id)
-    {
-        return Ok(());
-    }
-    Err(DomainError::InsufficientRole { role: actor.role() })
 }
 
 fn ensure_account_active(account: &AccountAccess) -> Result<(), DomainError> {

@@ -15,11 +15,12 @@ use uuid::Uuid;
 
 use infrastructure::db::{
     migrations::run_postgres_migrations,
-    seed::{SYSTEM_CATEGORIES, seed_system_categories},
+    seed::{SYSTEM_CATEGORIES, SYSTEM_LOAN_KINDS, seed_system_categories, seed_system_loan_kinds},
 };
 
 const EXPECTED_MIGRATION_COUNT: usize = 42;
 const EXPECTED_SYSTEM_CATEGORY_COUNT: u64 = 16;
+const EXPECTED_SYSTEM_LOAN_KIND_COUNT: u64 = 11;
 
 const EXPECTED_TABLES: [&str; 18] = [
     "family_families",
@@ -201,7 +202,8 @@ async fn assert_migration_runs_and_catalog(pool: &PgPool) -> Result<()> {
         EXPECTED_INDEXES.into_iter().map(str::to_owned).collect();
     assert_eq!(indexes, expected_indexes);
 
-    assert_payment_accounts_opening_balance(pool).await
+    assert_payment_accounts_opening_balance(pool).await?;
+    assert_debt_loan_payments_sprint4_columns(pool).await
 }
 
 async fn fetch_tables(pool: &PgPool) -> Result<BTreeSet<String>> {
@@ -243,6 +245,53 @@ async fn assert_payment_accounts_opening_balance(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
+async fn assert_debt_loan_payments_sprint4_columns(pool: &PgPool) -> Result<()> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT column_name::text, data_type::text, is_nullable::text \
+         FROM information_schema.columns \
+         WHERE table_schema = 'public' AND table_name = 'debt_loan_payments' \
+           AND column_name IN ( \
+             'source_account_id', 'recorded_by', 'prev_next_payment_date', \
+             'reversed_at', 'reversed_by', 'reversal_transaction_id' \
+           ) \
+         ORDER BY column_name",
+    )
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "prev_next_payment_date".to_owned(),
+                "date".to_owned(),
+                "NO".to_owned()
+            ),
+            ("recorded_by".to_owned(), "uuid".to_owned(), "NO".to_owned()),
+            (
+                "reversal_transaction_id".to_owned(),
+                "uuid".to_owned(),
+                "YES".to_owned()
+            ),
+            (
+                "reversed_at".to_owned(),
+                "timestamp with time zone".to_owned(),
+                "YES".to_owned()
+            ),
+            (
+                "reversed_by".to_owned(),
+                "uuid".to_owned(),
+                "YES".to_owned()
+            ),
+            (
+                "source_account_id".to_owned(),
+                "uuid".to_owned(),
+                "NO".to_owned()
+            ),
+        ]
+    );
+    Ok(())
+}
+
 async fn assert_post_migration_seed(pool: &PgPool) -> Result<()> {
     // Declared in CREATE TABLE, so validated from the start (no NOT VALID / VALIDATE step).
     assert_eq!(count_role_constraints(pool, true).await?, 2);
@@ -260,6 +309,20 @@ async fn assert_post_migration_seed(pool: &PgPool) -> Result<()> {
     assert_eq!(
         count_seeded_system_categories(pool).await?,
         i64::try_from(EXPECTED_SYSTEM_CATEGORY_COUNT)?
+    );
+
+    assert_eq!(
+        SYSTEM_LOAN_KINDS.len() as u64,
+        EXPECTED_SYSTEM_LOAN_KIND_COUNT
+    );
+    assert_eq!(
+        seed_system_loan_kinds(pool).await?,
+        EXPECTED_SYSTEM_LOAN_KIND_COUNT
+    );
+    assert_eq!(seed_system_loan_kinds(pool).await?, 0);
+    assert_eq!(
+        count_seeded_system_loan_kinds(pool).await?,
+        i64::try_from(EXPECTED_SYSTEM_LOAN_KIND_COUNT)?
     );
     Ok(())
 }
@@ -283,6 +346,16 @@ async fn count_seeded_system_categories(pool: &PgPool) -> Result<i64> {
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM ledger_categories \
          WHERE family_id IS NULL AND deleted_at IS NULL",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
+}
+
+async fn count_seeded_system_loan_kinds(pool: &PgPool) -> Result<i64> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM debt_loan_kinds \
+         WHERE family_id IS NULL AND is_system = true AND deleted_at IS NULL",
     )
     .fetch_one(pool)
     .await?;

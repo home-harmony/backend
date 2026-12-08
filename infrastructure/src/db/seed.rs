@@ -1,9 +1,9 @@
 //! Idempotent post-migration database seeding.
 //!
 //! Aurora DSQL DDL migrations (`backend/migrations/*.sql`) strictly disallow DML
-//! statements (`INSERT`, `UPDATE`, `DELETE`). Therefore, global system categories
-//! (`family_id IS NULL`) are inserted here inside a `retry_on_occ` transaction from
-//! `migrate_runner` (and PG16 test setups).
+//! statements (`INSERT`, `UPDATE`, `DELETE`). Therefore, global system defaults
+//! (`family_id IS NULL`) for `ledger_categories` and `debt_loan_kinds` are inserted here
+//! inside a `retry_on_occ` transaction from `migrate_runner` (and PG16 test setups).
 
 use std::collections::BTreeSet;
 
@@ -12,8 +12,9 @@ use aurora_dsql_sqlx_connector::{OCCRetryConfig, retry_on_occ};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use domain::debt::LoanKindName;
 use domain::ledger::{CategoryIcon, CategoryKind, CategoryName};
-use domain::shared_kernel::HexColor;
+use domain::shared_kernel::{HexColor, LoanKindId};
 
 /// Compile-time definition of a read-only global system category (`family_id IS NULL`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +142,85 @@ pub const SYSTEM_CATEGORIES: &[SystemCategorySeed] = &[
     },
 ];
 
+/// Compile-time definition of a read-only global system loan kind (`family_id IS NULL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemLoanKindSeed {
+    pub id: Uuid,
+    pub code: &'static str,
+    pub name: &'static str,
+    pub sort_order: i16,
+}
+
+/// Curated system default loan kinds shared across all family workspaces (`ADR-0007`).
+pub const SYSTEM_LOAN_KINDS: &[SystemLoanKindSeed] = &[
+    SystemLoanKindSeed {
+        id: Uuid::from_u128(0x2a7f3c10_8e4b_4d2a_9f1e_5c8a6b4d0101),
+        code: "mortgage",
+        name: "Mortgage",
+        sort_order: 1,
+    },
+    SystemLoanKindSeed {
+        id: Uuid::from_u128(0x2a7f3c10_8e4b_4d2a_9f1e_5c8a6b4d0102),
+        code: "car_loan",
+        name: "Car Loan",
+        sort_order: 2,
+    },
+    SystemLoanKindSeed {
+        id: Uuid::from_u128(0x2a7f3c10_8e4b_4d2a_9f1e_5c8a6b4d0103),
+        code: "personal_loan",
+        name: "Personal Loan",
+        sort_order: 3,
+    },
+    SystemLoanKindSeed {
+        id: Uuid::from_u128(0x2a7f3c10_8e4b_4d2a_9f1e_5c8a6b4d0104),
+        code: "credit_card",
+        name: "Credit Card",
+        sort_order: 4,
+    },
+    SystemLoanKindSeed {
+        id: Uuid::from_u128(0x2a7f3c10_8e4b_4d2a_9f1e_5c8a6b4d0105),
+        code: "student_loan",
+        name: "Student Loan",
+        sort_order: 5,
+    },
+    SystemLoanKindSeed {
+        id: Uuid::from_u128(0x2a7f3c10_8e4b_4d2a_9f1e_5c8a6b4d0106),
+        code: "medical_debt",
+        name: "Medical Debt",
+        sort_order: 6,
+    },
+    SystemLoanKindSeed {
+        id: Uuid::from_u128(0x2a7f3c10_8e4b_4d2a_9f1e_5c8a6b4d0107),
+        code: "payday_loan",
+        name: "Payday Loan",
+        sort_order: 7,
+    },
+    SystemLoanKindSeed {
+        id: Uuid::from_u128(0x2a7f3c10_8e4b_4d2a_9f1e_5c8a6b4d0108),
+        code: "heloc",
+        name: "Home Equity Line of Credit (HELOC)",
+        sort_order: 8,
+    },
+    SystemLoanKindSeed {
+        id: Uuid::from_u128(0x2a7f3c10_8e4b_4d2a_9f1e_5c8a6b4d0109),
+        code: "business_loan",
+        name: "Business Loan",
+        sort_order: 9,
+    },
+    SystemLoanKindSeed {
+        id: Uuid::from_u128(0x2a7f3c10_8e4b_4d2a_9f1e_5c8a6b4d010a),
+        code: "family_loan",
+        name: "Family Loan",
+        sort_order: 10,
+    },
+    SystemLoanKindSeed {
+        id: Uuid::from_u128(0x2a7f3c10_8e4b_4d2a_9f1e_5c8a6b4d010b),
+        code: "other",
+        name: "Other",
+        sort_order: 11,
+    },
+];
+
 /// Idempotently inserts all global system default categories (`family_id IS NULL`).
 pub async fn seed_system_categories(pool: &PgPool) -> Result<u64> {
     let occ = OCCRetryConfig::default();
@@ -189,6 +269,54 @@ pub fn validate_system_catalog() -> Result<()> {
     Ok(())
 }
 
+/// Idempotently inserts all global system default loan kinds (`family_id IS NULL`).
+pub async fn seed_system_loan_kinds(pool: &PgPool) -> Result<u64> {
+    let occ = OCCRetryConfig::default();
+    retry_on_occ(&occ, || async {
+        let mut tx = pool.begin().await?;
+        let mut inserted = 0u64;
+        for kind in SYSTEM_LOAN_KINDS {
+            let res = sqlx::query(
+                "INSERT INTO debt_loan_kinds (id, family_id, code, name, is_system, sort_order) \
+                 VALUES ($1, NULL, $2, $3, true, $4) ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(kind.id)
+            .bind(kind.code)
+            .bind(kind.name)
+            .bind(kind.sort_order)
+            .execute(&mut *tx)
+            .await?;
+            inserted += res.rows_affected();
+        }
+        tx.commit().await?;
+        Ok::<u64, sqlx::Error>(inserted)
+    })
+    .await
+    .context("Failed to seed system default debt_loan_kinds")
+}
+
+/// Validates static invariants of [`SYSTEM_LOAN_KINDS`] (unique RFC 9562 v4 UUIDs, codes, names).
+pub fn validate_system_loan_kind_catalog() -> Result<()> {
+    let mut ids = BTreeSet::new();
+    let mut codes = BTreeSet::new();
+    for kind in SYSTEM_LOAN_KINDS {
+        LoanKindId::try_from_uuid(kind.id)
+            .with_context(|| format!("System loan kind {} must be RFC 9562 UUID v4", kind.code))?;
+        ensure!(
+            ids.insert(kind.id),
+            "Duplicate system loan kind UUID: {}",
+            kind.id
+        );
+        ensure!(
+            codes.insert(kind.code),
+            "Duplicate system loan kind code: {}",
+            kind.code
+        );
+        LoanKindName::try_new(kind.name)?;
+    }
+    Ok(())
+}
+
 // ─── Tests ────────────────────────────────────────────────────────────────────
 #[cfg(test)]
 mod tests {
@@ -213,5 +341,14 @@ mod tests {
                 .iter()
                 .any(|c| c.kind == CategoryKind::Transfer)
         );
+    }
+
+    #[test]
+    fn system_loan_kind_catalog_has_11_valid_unique_rfc9562_v4_entries() {
+        validate_system_loan_kind_catalog().unwrap();
+        assert_eq!(SYSTEM_LOAN_KINDS.len(), 11);
+        assert!(SYSTEM_LOAN_KINDS.iter().any(|k| k.code == "credit_card"));
+        assert!(SYSTEM_LOAN_KINDS.iter().any(|k| k.code == "mortgage"));
+        assert!(SYSTEM_LOAN_KINDS.iter().any(|k| k.code == "other"));
     }
 }

@@ -23,8 +23,7 @@ use crate::{
         currency_code::CurrencyCode,
         hex_color::HexColor,
         ids::{AccountId, FamilyId, MemberId},
-        positive_money::PositiveMoney,
-        signed_money::SignedMoney,
+        money::{PositiveMoney, SignedMoney},
     },
 };
 

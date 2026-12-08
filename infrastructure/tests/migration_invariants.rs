@@ -162,6 +162,32 @@ fn table_migrations_match_schema_catalog_and_invite_check() {
         ),
         "budget_envelopes must enforce same-tenant composite FK to budget_monthly_budgets"
     );
+
+    let loan_payments_sql = migrations[9].sql.as_str();
+    for col in [
+        "source_account_id",
+        "recorded_by",
+        "prev_next_payment_date",
+        "reversed_at",
+        "reversed_by",
+        "reversal_transaction_id",
+    ] {
+        assert!(
+            loan_payments_sql.contains(col),
+            "debt_loan_payments must declare `{col}`"
+        );
+    }
+    for fk in [
+        "FOREIGN KEY (family_id, source_account_id) REFERENCES payment_accounts(family_id, id)",
+        "FOREIGN KEY (family_id, recorded_by) REFERENCES family_members(family_id, id)",
+        "FOREIGN KEY (family_id, reversed_by) REFERENCES family_members(family_id, id)",
+        "FOREIGN KEY (family_id, reversal_transaction_id) REFERENCES ledger_transactions(family_id, id)",
+    ] {
+        assert!(
+            loan_payments_sql.contains(fk),
+            "debt_loan_payments missing expected composite FK: {fk}"
+        );
+    }
 }
 
 #[test]
@@ -184,6 +210,13 @@ fn index_migrations_use_async_and_rewrite_cleanly_for_postgres() {
         );
     }
 
+    assert!(
+        migrations[26]
+            .sql
+            .as_str()
+            .contains("ON debt_loan_payments (family_id, loan_id, paid_at, id)"),
+        "idx_loan_payments must keyset-index (family_id, loan_id, paid_at, id)"
+    );
     assert!(
         migrations[3]
             .sql

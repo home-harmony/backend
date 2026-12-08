@@ -9,8 +9,8 @@ use crate::errors::DomainError;
 use crate::events::DomainEvent;
 use crate::shared_kernel::{
     ids::{AccountId, FamilyId},
+    money::PositiveMoney,
     ports::Updated,
-    positive_money::PositiveMoney,
     year_month::YearMonth,
 };
 

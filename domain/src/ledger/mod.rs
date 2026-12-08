@@ -17,7 +17,8 @@ pub use ports::{
 pub use transaction::{
     AmendTransactionParams, AmendedPair, RecordCashWithdrawalParams, RecordExpenseParams,
     RecordIncomeParams, RecordTransferParams, Transaction, TransactionCapabilities,
-    TransactionIdempotencyPayload, TransactionParams, derive_reversal_idempotency_key,
+    TransactionIdempotencyPayload, TransactionParams, authorize_account_recording,
+    derive_reversal_idempotency_key,
 };
 pub use value_objects::{
     CategoryIcon, CategoryKind, CategoryName, MAX_TAGS_PER_TRANSACTION, Tag,

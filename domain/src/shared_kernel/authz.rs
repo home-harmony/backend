@@ -5,13 +5,13 @@
 //!   `Role::Guest` at invite or role-change time (persisted as JSONB in `family_members.permissions`).
 //! - [`FamilyMemberCapability`]: Flat enum of every atomic authorization right held by a family
 //!   member — both the 8 Guest-delegatable rights and role-locked rights (`ViewFamilyWorkspace`,
-//!   `ManageFamily`, `ManageAnyAccount`).
+//!   `ManageFamily`, `ManageAnyAccount`, `ManageLoans`).
 //! - [`FamilyActor`]: Immutable, `Copy` value object representing a verified active member acting
 //!   in a Family Workspace, with Invariant 10 enforced once at construction.
 //!
 //! Composite HTTP route gates (`AnyOf` / `AllOf`) live in `api::auth::RouteAccessPolicy`, not here.
 //!
-//! # Baseline Capability Matrix (4 Roles × 11 Capabilities)
+//! # Baseline Capability Matrix (4 Roles × 12 Capabilities)
 //!
 //! | Capability               | `Owner` | `Member` | `Child` | `Guest` (base) |
 //! | :----------------------- | :-----: | :------: | :-----: | :------------: |
@@ -26,6 +26,7 @@
 //! | `ViewFamilyWorkspace`    | Allow   | Allow    | Allow   | Allow          |
 //! | `ManageFamily`           | Allow   | Deny     | Deny    | Deny           |
 //! | `ManageAnyAccount`       | Allow   | Deny     | Deny    | Deny           |
+//! | `ManageLoans`            | Allow   | Allow    | Deny    | Deny           |
 //!
 //! \* **Guest grant**: granted to `Role::Guest` only when the matching [`GuestPermission`] flag is
 //! present in `family_members.permissions`. Predefined roles (`Owner`, `Member`, `Child`) ignore
@@ -93,6 +94,8 @@ pub enum FamilyMemberCapability {
     ManageFamily = 1 << 9,
     /// Registering, updating, or soft-deleting any family member's payment account (`Owner` only).
     ManageAnyAccount = 1 << 10,
+    /// Creating, updating, or soft-deleting loans, loan kinds, and recording/reversing payments (`Owner` / `Member`).
+    ManageLoans = 1 << 11,
 }
 
 /// Compact `Copy` bitset storing resolved [`FamilyMemberCapability`] flags.
@@ -144,9 +147,9 @@ impl GuestPermission {
 }
 
 impl FamilyMemberCapability {
-    /// Returns all 11 defined atomic family member capabilities.
+    /// Returns all 12 defined atomic family member capabilities.
     #[must_use]
-    pub const fn all() -> [Self; 11] {
+    pub const fn all() -> [Self; 12] {
         [
             Self::RecordOwnTransactions,
             Self::RecordAnyTransaction,
@@ -159,6 +162,7 @@ impl FamilyMemberCapability {
             Self::ViewFamilyWorkspace,
             Self::ManageFamily,
             Self::ManageAnyAccount,
+            Self::ManageLoans,
         ]
     }
 }
@@ -428,6 +432,7 @@ const fn role_grants_capability(capability: FamilyMemberCapability, role: Role) 
         ViewFamilyWorkspace => (true, true, true, true),
         ManageFamily => (true, false, false, false),
         ManageAnyAccount => (true, false, false, false),
+        ManageLoans => (true, true, false, false),
     };
 
     match role {
@@ -578,6 +583,33 @@ mod tests {
     fn guest_permission_serializes_snake_case() {
         let json = serde_json::to_string(&GuestPermission::RecordOwnTransactions).unwrap();
         assert_eq!(json, "\"record_own_transactions\"");
+    }
+
+    #[test]
+    fn manage_loans_is_owner_and_member_only_and_implies_view_loans() {
+        let member_id = MemberId::new_v4();
+        for role in [Role::Owner, Role::Member] {
+            let actor = FamilyActor::new(member_id, role, &[]);
+            assert!(actor.can(FamilyMemberCapability::ManageLoans));
+            assert!(actor.can(FamilyMemberCapability::ViewLoans));
+            assert!(actor.require(FamilyMemberCapability::ManageLoans).is_ok());
+        }
+
+        let child = FamilyActor::new(member_id, Role::Child, &GuestPermission::all());
+        assert!(!child.can(FamilyMemberCapability::ManageLoans));
+        assert!(!child.can(FamilyMemberCapability::ViewLoans));
+        assert!(matches!(
+            child.require(FamilyMemberCapability::ManageLoans),
+            Err(DomainError::InsufficientRole { role: Role::Child })
+        ));
+
+        let guest = FamilyActor::new(member_id, Role::Guest, &GuestPermission::all());
+        assert!(guest.can(FamilyMemberCapability::ViewLoans));
+        assert!(!guest.can(FamilyMemberCapability::ManageLoans));
+        assert!(matches!(
+            guest.require(FamilyMemberCapability::ManageLoans),
+            Err(DomainError::InsufficientRole { role: Role::Guest })
+        ));
     }
 
     #[test]

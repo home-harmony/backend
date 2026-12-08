@@ -1,4 +1,4 @@
-//! Blind conformance tests for `backend/specs/domain/value-objects.md` (`VO-01`..`VO-18`).
+//! Blind conformance tests for `backend/specs/domain/value-objects.md` (`VO-01`..`VO-23`).
 
 use chrono::{Duration, TimeZone, Utc};
 use rust_decimal::Decimal;
@@ -8,6 +8,8 @@ use domain::accounts::value_objects::account_fields::{
     AccountNameError, BankNameError, LastFourError,
 };
 use domain::accounts::{AccountName, BankName, LastFour};
+use domain::debt::value_objects::loan_fields::{LenderNameError, LoanKindNameError, LoanNameError};
+use domain::debt::{AnnualInterestRate, LenderName, LoanKindName, LoanName};
 use domain::errors::DomainError;
 use domain::family::value_objects::email::EmailError;
 use domain::family::value_objects::family_name::FamilyNameError;
@@ -28,7 +30,7 @@ use domain::ledger::{
 use domain::shared_kernel::currency_code::CurrencyCodeError;
 use domain::shared_kernel::hex_color::HexColorError;
 use domain::shared_kernel::{
-    CurrencyCode, HexColor, InviteTokenId, PositiveMoney, SignedMoney, YearMonth,
+    CurrencyCode, HexColor, InviteTokenId, NonNegativeMoney, PositiveMoney, SignedMoney, YearMonth,
 };
 
 #[test]
@@ -486,4 +488,179 @@ fn vo_18_category_tag_and_description_vos_enforce_bounds_hygiene_and_tag_cap() {
     );
     let dedup = validate_tags([" food ", "food", "groceries"]).unwrap();
     assert_eq!(dedup.len(), 2);
+}
+
+#[test]
+fn vo_19_loan_name_enforces_trimmed_bounds_and_hygiene() {
+    assert_eq!(
+        LoanName::try_new("  Mortgage  ").unwrap().as_str(),
+        "Mortgage"
+    );
+    assert_eq!(
+        LoanName::try_new("a".repeat(200)).unwrap().as_str().len(),
+        200
+    );
+    for empty in ["", "   "] {
+        let err = LoanName::try_new(empty).unwrap_err();
+        assert!(matches!(err, LoanNameError::NotEmptyViolated));
+        assert!(matches!(
+            DomainError::from(err),
+            DomainError::InvalidLoanName { .. }
+        ));
+    }
+    let too_long = LoanName::try_new("a".repeat(201)).unwrap_err();
+    assert!(matches!(too_long, LoanNameError::LenCharMaxViolated));
+    assert!(matches!(
+        DomainError::from(too_long),
+        DomainError::InvalidLoanName { .. }
+    ));
+    let bad = LoanName::try_new("Car\u{202E}loan").unwrap_err();
+    assert!(matches!(bad, LoanNameError::PredicateViolated));
+    assert!(matches!(
+        DomainError::from(bad),
+        DomainError::InvalidLoanName { .. }
+    ));
+}
+
+#[test]
+fn vo_20_lender_name_enforces_trimmed_bounds_and_hygiene() {
+    assert_eq!(LenderName::try_new("  maib  ").unwrap().as_str(), "maib");
+    assert_eq!(
+        LenderName::try_new("b".repeat(200)).unwrap().as_str().len(),
+        200
+    );
+    let empty = LenderName::try_new("").unwrap_err();
+    assert!(matches!(empty, LenderNameError::NotEmptyViolated));
+    assert!(matches!(
+        DomainError::from(empty),
+        DomainError::InvalidLenderName { .. }
+    ));
+    let too_long = LenderName::try_new("b".repeat(201)).unwrap_err();
+    assert!(matches!(too_long, LenderNameError::LenCharMaxViolated));
+    assert!(matches!(
+        DomainError::from(too_long),
+        DomainError::InvalidLenderName { .. }
+    ));
+    let bad = LenderName::try_new("Bank\nCorp").unwrap_err();
+    assert!(matches!(bad, LenderNameError::PredicateViolated));
+    assert!(matches!(
+        DomainError::from(bad),
+        DomainError::InvalidLenderName { .. }
+    ));
+}
+
+#[test]
+fn vo_21_loan_kind_name_enforces_trimmed_bounds_and_hygiene() {
+    assert_eq!(
+        LoanKindName::try_new("Credit Prima Casa").unwrap().as_str(),
+        "Credit Prima Casa"
+    );
+    assert_eq!(
+        LoanKindName::try_new("c".repeat(200))
+            .unwrap()
+            .as_str()
+            .len(),
+        200
+    );
+    let empty = LoanKindName::try_new("").unwrap_err();
+    assert!(matches!(empty, LoanKindNameError::NotEmptyViolated));
+    assert!(matches!(
+        DomainError::from(empty),
+        DomainError::InvalidLoanKindName { .. }
+    ));
+    let too_long = LoanKindName::try_new("c".repeat(201)).unwrap_err();
+    assert!(matches!(too_long, LoanKindNameError::LenCharMaxViolated));
+    assert!(matches!(
+        DomainError::from(too_long),
+        DomainError::InvalidLoanKindName { .. }
+    ));
+    let bad = LoanKindName::try_new("Kind\0").unwrap_err();
+    assert!(matches!(bad, LoanKindNameError::PredicateViolated));
+    assert!(matches!(
+        DomainError::from(bad),
+        DomainError::InvalidLoanKindName { .. }
+    ));
+}
+
+#[test]
+fn vo_22_annual_interest_rate_converts_percent_and_fraction_exactly() {
+    let rate = AnnualInterestRate::from_percent_str("24.99").unwrap();
+    assert_eq!(rate.as_fraction(), dec!(0.2499));
+    assert_eq!(rate.to_percent_string(), "24.99");
+    assert_eq!(
+        AnnualInterestRate::from_percent_str(&rate.to_percent_string()),
+        Ok(rate)
+    );
+
+    let zero = AnnualInterestRate::from_percent(dec!(0)).unwrap();
+    assert_eq!(zero.as_fraction(), dec!(0));
+    assert_eq!(zero.to_percent_string(), "0");
+    assert_eq!(
+        AnnualInterestRate::from_percent_str("5.00")
+            .unwrap()
+            .to_percent_string(),
+        "5"
+    );
+
+    let max = AnnualInterestRate::from_percent(dec!(999.9999)).unwrap();
+    assert_eq!(max.as_fraction(), dec!(9.999999));
+    assert_eq!(AnnualInterestRate::from_fraction(dec!(9.999999)), Ok(max));
+
+    for bad_pct in ["1000", "-0.01", "24.99991"] {
+        assert!(matches!(
+            AnnualInterestRate::from_percent_str(bad_pct),
+            Err(DomainError::InvalidInterestRate { .. })
+        ));
+    }
+    for bad_frac in [dec!(10), dec!(-0.000001)] {
+        assert!(matches!(
+            AnnualInterestRate::from_fraction(bad_frac),
+            Err(DomainError::InvalidInterestRate { .. })
+        ));
+    }
+}
+
+#[test]
+fn vo_23_generic_money_enforces_non_negative_bounds_and_sign_conversions() {
+    let eur = CurrencyCode::try_new("EUR").unwrap();
+    let usd = CurrencyCode::try_new("USD").unwrap();
+    let zero = NonNegativeMoney::new(dec!(0.00), eur.clone()).unwrap();
+    assert!(zero.is_zero());
+    assert_eq!(NonNegativeMoney::zero(eur.clone()), zero);
+    assert_eq!(
+        NonNegativeMoney::new(dec!(-0.01), eur.clone()),
+        Err(DomainError::NegativeAmount {
+            amount: dec!(-0.01)
+        })
+    );
+    assert!(
+        serde_json::from_str::<NonNegativeMoney>(r#"{"amount":"-1.00","currency":"EUR"}"#).is_err()
+    );
+
+    let five = NonNegativeMoney::new(dec!(5.00), eur.clone()).unwrap();
+    let ten_pos = PositiveMoney::new(dec!(10.00), usd.clone()).unwrap();
+    let ten_nn = NonNegativeMoney::from(ten_pos.clone());
+    assert_eq!(ten_pos, ten_nn);
+    assert_eq!(SignedMoney::from(ten_nn.clone()).amount(), dec!(10.00));
+    assert!(matches!(
+        five.add(&ten_nn),
+        Err(DomainError::CurrencyMismatch { .. })
+    ));
+    let max_eur = NonNegativeMoney::new(Decimal::MAX, eur.clone()).unwrap();
+    assert!(matches!(
+        max_eur.add(&five),
+        Err(DomainError::ArithmeticOverflow { .. })
+    ));
+    assert!(matches!(
+        zero.checked_sub(&five),
+        Err(DomainError::NegativeAmount { .. })
+    ));
+    assert!(matches!(
+        NonNegativeMoney::try_from(SignedMoney::new(dec!(-0.01), eur)),
+        Err(DomainError::NegativeAmount { .. })
+    ));
+    assert!(matches!(
+        PositiveMoney::try_from(zero),
+        Err(DomainError::NonPositiveAmount { .. })
+    ));
 }

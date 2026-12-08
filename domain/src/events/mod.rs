@@ -6,15 +6,19 @@
 //!
 //! Events carry only the data needed to describe what happened — no logic.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::accounts::AccountKind;
+use crate::debt::{LoanKindName, LoanName};
 use crate::family::value_objects::{FamilyName, InviteTokenHash};
 use crate::ledger::TransactionKind;
 use crate::shared_kernel::{
-    CurrencyCode, GuestPermission, PositiveMoney, Role, SignedMoney, YearMonth,
-    ids::{AccountId, CategoryId, FamilyId, InviteId, MemberId, SnapshotId, TransactionId, UserId},
+    CurrencyCode, GuestPermission, NonNegativeMoney, PositiveMoney, Role, SignedMoney, YearMonth,
+    ids::{
+        AccountId, CategoryId, FamilyId, InviteId, LoanId, LoanKindId, LoanPaymentId, MemberId,
+        SnapshotId, TransactionId, UserId,
+    },
 };
 
 /// All domain events emitted across all bounded contexts.
@@ -126,14 +130,70 @@ pub enum DomainEvent {
         deleted_by: MemberId,
         occurred_at: DateTime<Utc>,
     },
-    // ── TODO: Sprint 4 — Debt Planner Context ────────────────────────────────────
-    // - LoanRegistered { family_id, loan_id, name, loan_kind_id, principal, occurred_at }
-    // - LoanKindCreated { family_id, loan_kind_id, code, name, occurred_at }
-    // - LoanPaymentRecorded { family_id, loan_id, payment_id, source_account_id, amount, principal_portion, interest_portion, remaining_balance, occurred_at }
-    // - LoanPaymentLedgerized { family_id, payment_id, transaction_id, occurred_at }
-    // - CreditCardSpendingUpdatedLoanBalance { family_id, loan_id, account_id, transaction_id, new_balance, occurred_at }
-    // - LoanPaidOff { family_id, loan_id, occurred_at }
-
+    // ── Sprint 4: Debt Planner Context ──────────────────────────────────────────
+    LoanKindCreated {
+        family_id: FamilyId,
+        loan_kind_id: LoanKindId,
+        code: String,
+        name: LoanKindName,
+        occurred_at: DateTime<Utc>,
+    },
+    LoanRegistered {
+        family_id: FamilyId,
+        loan_id: LoanId,
+        name: LoanName,
+        loan_kind_id: LoanKindId,
+        principal: PositiveMoney,
+        occurred_at: DateTime<Utc>,
+    },
+    LoanPaymentRecorded {
+        family_id: FamilyId,
+        loan_id: LoanId,
+        loan_name: LoanName,
+        payment_id: LoanPaymentId,
+        recorded_by: MemberId,
+        source_account_id: AccountId,
+        destination_account_id: Option<AccountId>,
+        paid_at: NaiveDate,
+        amount: PositiveMoney,
+        principal_portion: NonNegativeMoney,
+        interest_portion: NonNegativeMoney,
+        remaining_balance: NonNegativeMoney,
+        occurred_at: DateTime<Utc>,
+    },
+    LoanPaymentLedgerized {
+        family_id: FamilyId,
+        payment_id: LoanPaymentId,
+        transaction_id: TransactionId,
+        occurred_at: DateTime<Utc>,
+    },
+    LoanPaidOff {
+        family_id: FamilyId,
+        loan_id: LoanId,
+        occurred_at: DateTime<Utc>,
+    },
+    LoanPaymentReversed {
+        family_id: FamilyId,
+        loan_id: LoanId,
+        payment_id: LoanPaymentId,
+        source_account_id: AccountId,
+        amount: PositiveMoney,
+        principal_portion: NonNegativeMoney,
+        reversed_by: MemberId,
+        occurred_at: DateTime<Utc>,
+    },
+    LoanPaymentReversalLedgerized {
+        family_id: FamilyId,
+        payment_id: LoanPaymentId,
+        reversal_transaction_id: TransactionId,
+        amendment_of_id: TransactionId,
+        source_account_id: Option<AccountId>,
+        destination_account_id: Option<AccountId>,
+        amount: PositiveMoney,
+        original_occurred_at: DateTime<Utc>,
+        reversed_by: MemberId,
+        occurred_at: DateTime<Utc>,
+    },
     // ── TODO: Sprint 5 — Recurring, Budget, Planning & FX Contexts ───────────────
     // - RecurringPaymentRegistered { family_id, recurring_id, name, amount, frequency, occurred_at }
     // - RecurringPaymentRecorded { family_id, recurring_id, record_id, actual_amount, paid_at, occurred_at }
@@ -164,7 +224,14 @@ impl DomainEvent {
             | DomainEvent::AccountBalanceSnapshotted { family_id, .. }
             | DomainEvent::TransactionRecorded { family_id, .. }
             | DomainEvent::TransactionReversed { family_id, .. }
-            | DomainEvent::TransactionDeleted { family_id, .. } => *family_id,
+            | DomainEvent::TransactionDeleted { family_id, .. }
+            | DomainEvent::LoanKindCreated { family_id, .. }
+            | DomainEvent::LoanRegistered { family_id, .. }
+            | DomainEvent::LoanPaymentRecorded { family_id, .. }
+            | DomainEvent::LoanPaymentLedgerized { family_id, .. }
+            | DomainEvent::LoanPaidOff { family_id, .. }
+            | DomainEvent::LoanPaymentReversed { family_id, .. }
+            | DomainEvent::LoanPaymentReversalLedgerized { family_id, .. } => *family_id,
         }
     }
 
@@ -180,7 +247,14 @@ impl DomainEvent {
             | DomainEvent::AccountBalanceSnapshotted { occurred_at, .. }
             | DomainEvent::TransactionRecorded { occurred_at, .. }
             | DomainEvent::TransactionReversed { occurred_at, .. }
-            | DomainEvent::TransactionDeleted { occurred_at, .. } => *occurred_at,
+            | DomainEvent::TransactionDeleted { occurred_at, .. }
+            | DomainEvent::LoanKindCreated { occurred_at, .. }
+            | DomainEvent::LoanRegistered { occurred_at, .. }
+            | DomainEvent::LoanPaymentRecorded { occurred_at, .. }
+            | DomainEvent::LoanPaymentLedgerized { occurred_at, .. }
+            | DomainEvent::LoanPaidOff { occurred_at, .. }
+            | DomainEvent::LoanPaymentReversed { occurred_at, .. }
+            | DomainEvent::LoanPaymentReversalLedgerized { occurred_at, .. } => *occurred_at,
         }
     }
 
@@ -197,6 +271,13 @@ impl DomainEvent {
             DomainEvent::TransactionRecorded { .. } => "TransactionRecorded",
             DomainEvent::TransactionReversed { .. } => "TransactionReversed",
             DomainEvent::TransactionDeleted { .. } => "TransactionDeleted",
+            DomainEvent::LoanKindCreated { .. } => "LoanKindCreated",
+            DomainEvent::LoanRegistered { .. } => "LoanRegistered",
+            DomainEvent::LoanPaymentRecorded { .. } => "LoanPaymentRecorded",
+            DomainEvent::LoanPaymentLedgerized { .. } => "LoanPaymentLedgerized",
+            DomainEvent::LoanPaidOff { .. } => "LoanPaidOff",
+            DomainEvent::LoanPaymentReversed { .. } => "LoanPaymentReversed",
+            DomainEvent::LoanPaymentReversalLedgerized { .. } => "LoanPaymentReversalLedgerized",
         }
     }
 }
@@ -257,6 +338,7 @@ mod tests {
         events.extend(sample_member_events(family_id, member_id, occurred_at));
         events.extend(sample_account_events(family_id, member_id, occurred_at));
         events.extend(sample_ledger_events(family_id, member_id, occurred_at));
+        events.extend(sample_debt_events(family_id, member_id, occurred_at));
         events
     }
 
@@ -425,6 +507,113 @@ mod tests {
                     occurred_at,
                 },
                 "TransactionDeleted",
+            ),
+        ]
+    }
+
+    fn sample_debt_events(
+        family_id: FamilyId,
+        member_id: MemberId,
+        occurred_at: DateTime<Utc>,
+    ) -> Vec<(DomainEvent, &'static str)> {
+        let eur = CurrencyCode::try_new("EUR").unwrap();
+        let principal =
+            PositiveMoney::new(rust_decimal_macros::dec!(10000.00), eur.clone()).unwrap();
+        let amount = PositiveMoney::new(rust_decimal_macros::dec!(250.00), eur.clone()).unwrap();
+        let part = NonNegativeMoney::new(rust_decimal_macros::dec!(200.00), eur.clone()).unwrap();
+        let interest =
+            NonNegativeMoney::new(rust_decimal_macros::dec!(50.00), eur.clone()).unwrap();
+        let remaining = NonNegativeMoney::new(rust_decimal_macros::dec!(9800.00), eur).unwrap();
+        let loan_id = LoanId::new_v4();
+        let loan_kind_id = LoanKindId::new_v4();
+        let payment_id = LoanPaymentId::now_v7();
+        let account_id = AccountId::new_v4();
+        let tx_id = TransactionId::now_v7();
+        let loan_name = LoanName::try_new("Mortgage").unwrap();
+        vec![
+            (
+                DomainEvent::LoanKindCreated {
+                    family_id,
+                    loan_kind_id,
+                    code: "custom_0123456789ab".to_owned(),
+                    name: LoanKindName::try_new("Credit Prima Casa").unwrap(),
+                    occurred_at,
+                },
+                "LoanKindCreated",
+            ),
+            (
+                DomainEvent::LoanRegistered {
+                    family_id,
+                    loan_id,
+                    name: loan_name.clone(),
+                    loan_kind_id,
+                    principal,
+                    occurred_at,
+                },
+                "LoanRegistered",
+            ),
+            (
+                DomainEvent::LoanPaymentRecorded {
+                    family_id,
+                    loan_id,
+                    loan_name,
+                    payment_id,
+                    recorded_by: member_id,
+                    source_account_id: account_id,
+                    destination_account_id: None,
+                    paid_at: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
+                    amount: amount.clone(),
+                    principal_portion: part.clone(),
+                    interest_portion: interest,
+                    remaining_balance: remaining,
+                    occurred_at,
+                },
+                "LoanPaymentRecorded",
+            ),
+            (
+                DomainEvent::LoanPaymentLedgerized {
+                    family_id,
+                    payment_id,
+                    transaction_id: tx_id,
+                    occurred_at,
+                },
+                "LoanPaymentLedgerized",
+            ),
+            (
+                DomainEvent::LoanPaidOff {
+                    family_id,
+                    loan_id,
+                    occurred_at,
+                },
+                "LoanPaidOff",
+            ),
+            (
+                DomainEvent::LoanPaymentReversed {
+                    family_id,
+                    loan_id,
+                    payment_id,
+                    source_account_id: account_id,
+                    amount: amount.clone(),
+                    principal_portion: part,
+                    reversed_by: member_id,
+                    occurred_at,
+                },
+                "LoanPaymentReversed",
+            ),
+            (
+                DomainEvent::LoanPaymentReversalLedgerized {
+                    family_id,
+                    payment_id,
+                    reversal_transaction_id: TransactionId::now_v7(),
+                    amendment_of_id: tx_id,
+                    source_account_id: None,
+                    destination_account_id: Some(account_id),
+                    amount,
+                    original_occurred_at: occurred_at,
+                    reversed_by: member_id,
+                    occurred_at,
+                },
+                "LoanPaymentReversalLedgerized",
             ),
         ]
     }

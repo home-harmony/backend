@@ -35,7 +35,7 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberI
 use infrastructure::db::{
     migrations::{DsqlMigrationOptions, MigrationReport, run_dsql_migrations},
     pool::{PgPool, create_admin_pool},
-    seed::seed_system_categories,
+    seed::{seed_system_categories, seed_system_loan_kinds},
 };
 
 const MIGRATION_POOL_MAX_CONNECTIONS: u32 = 1;
@@ -95,6 +95,7 @@ async fn handler(pg_pool: &PgPool, event: LambdaEvent<Request>) -> Result<Respon
         .await
         .context("Migration run failed")?;
     let seeded_categories = seed_system_categories(pg_pool).await?;
+    let seeded_loan_kinds = seed_system_loan_kinds(pg_pool).await?;
 
     info!(
         total_migrations = report.total_migrations,
@@ -102,6 +103,7 @@ async fn handler(pg_pool: &PgPool, event: LambdaEvent<Request>) -> Result<Respon
         already_applied = report.already_applied,
         active_async_jobs = report.active_async_jobs,
         seeded_categories,
+        seeded_loan_kinds,
         "Schema migrations completed"
     );
 

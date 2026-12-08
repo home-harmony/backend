@@ -1,4 +1,4 @@
-//! Blind static-table conformance tests for `backend/specs/domain/family-rbac.md` (`FM-01`..`FM-27`).
+//! Blind static-table conformance tests for `backend/specs/domain/family-rbac.md` (`FM-01`..`FM-34`).
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -8,7 +8,10 @@ use domain::family::{
     Family, FamilyMember, FamilyName, FamilyParams, InviteToken, InviteTtl, MemberDisplayName,
     Relationship,
 };
-use domain::shared_kernel::{CurrencyCode, GuestPermission, InviteTokenId, MemberId, Role, UserId};
+use domain::shared_kernel::{
+    CurrencyCode, FamilyActor, FamilyMemberCapability, GuestPermission, InviteTokenId, MemberId,
+    Role, UserId,
+};
 
 #[derive(Clone, Copy)]
 enum RolePolicyAction {
@@ -1140,4 +1143,38 @@ fn fm_32_guest_role_rename_and_guest_only_custom_permissions() {
         now,
     );
     assert!(ok.is_ok());
+}
+
+#[test]
+fn fm_33_manage_loans_is_owner_and_member_only() {
+    for role in [Role::Owner, Role::Member] {
+        assert!(role.can(&[], FamilyMemberCapability::ManageLoans));
+        let actor = FamilyActor::new(MemberId::new_v4(), role, &[]);
+        assert_eq!(actor.require(FamilyMemberCapability::ManageLoans), Ok(()));
+    }
+    for (role, perms) in [
+        (Role::Child, &[] as &[GuestPermission]),
+        (Role::Guest, ALL_EIGHT_PERMS),
+    ] {
+        assert!(!role.can(perms, FamilyMemberCapability::ManageLoans));
+        let actor = FamilyActor::new(MemberId::new_v4(), role, perms);
+        assert_eq!(
+            actor.require(FamilyMemberCapability::ManageLoans),
+            Err(DomainError::InsufficientRole { role })
+        );
+    }
+}
+
+#[test]
+fn fm_34_manage_loans_implies_debt_read_access_and_guest_view_loans_is_read_only() {
+    let view_only: &[GuestPermission] = &[GuestPermission::ViewLoans];
+    for role in [Role::Owner, Role::Member, Role::Child, Role::Guest] {
+        for perms in [&[] as &[GuestPermission], view_only, ALL_EIGHT_PERMS] {
+            if role.can(perms, FamilyMemberCapability::ManageLoans) {
+                assert!(role.can_access_debt_features(perms), "{role:?} {perms:?}");
+            }
+        }
+    }
+    assert!(Role::Guest.can_access_debt_features(view_only));
+    assert!(!Role::Guest.can(view_only, FamilyMemberCapability::ManageLoans));
 }
