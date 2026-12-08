@@ -1,16 +1,58 @@
 //! Ports of the Debt Planner context (RPITIT static dispatch).
 //!
-//! `LoanKindRepository` (Slice B1) and `LoanRepository` (Slice B2) will be added here
-//! alongside their aggregate/entity types.
+//! `LoanRepository` (Slice B2) will be added here alongside `Loan`.
 
 use std::future::Future;
 
+use super::loan_kind::LoanKind;
 use crate::errors::DomainError;
+use crate::events::DomainEvent;
 use crate::shared_kernel::{
     currency_code::CurrencyCode,
-    ids::{FamilyId, LoanId},
+    ids::{FamilyId, LoanId, LoanKindId},
     money::NonNegativeMoney,
+    ports::Updated,
 };
+
+/// Persistence port for the [`LoanKind`] entity (global system + family custom loan kinds).
+pub trait LoanKindRepository: Send + Sync {
+    /// Read-only load of a [`LoanKind`] visible to `family_id` (custom row for `family_id` or
+    /// global system row where `family_id IS NULL`), including soft-deleted custom rows.
+    fn find_visible_by_id(
+        &self,
+        family_id: FamilyId,
+        loan_kind_id: LoanKindId,
+    ) -> impl Future<Output = Result<Option<LoanKind>, DomainError>> + Send;
+
+    /// Lists global system loan kinds and `family_id`'s custom loan kinds, excluding soft-deleted
+    /// rows unless `include_deleted` is `true`.
+    fn list_for_family(
+        &self,
+        family_id: FamilyId,
+        include_deleted: bool,
+    ) -> impl Future<Output = Result<Vec<LoanKind>, DomainError>> + Send;
+
+    /// Inserts a newly created family-scoped custom [`LoanKind`].
+    fn insert_new(
+        &self,
+        loan_kind: &LoanKind,
+    ) -> impl Future<Output = Result<(), DomainError>> + Send;
+
+    /// Atomic read -> mutate -> write of one [`LoanKind`] inside an OCC-retried transaction.
+    ///
+    /// Loads both custom (`family_id = $2`) and system (`family_id IS NULL`) rows so domain
+    /// methods surface [`DomainError::CannotModifySystemLoanKind`] (`409`) for system rows
+    /// and [`DomainError::LoanKindNotFound`] (`404`) when missing or owned by another family.
+    fn update<T, F>(
+        &self,
+        family_id: FamilyId,
+        loan_kind_id: LoanKindId,
+        op: F,
+    ) -> impl Future<Output = Result<Updated<T>, DomainError>> + Send
+    where
+        T: Send,
+        F: Fn(&mut LoanKind) -> Result<(T, Vec<DomainEvent>), DomainError> + Send + Sync;
+}
 
 /// Consumer-owned read port summing recurring obligations linked to a loan (`ADR-0010`).
 ///

@@ -1,0 +1,449 @@
+//! Shared Layer 2b HTTP test harness and in-memory fakes for `debt_planner_service`.
+#![allow(dead_code)]
+
+use std::{collections::HashMap, sync::Arc};
+
+use anyhow::{Context, Result};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{HeaderMap, Method, Request, StatusCode, header},
+};
+use lambda_http::{
+    aws_lambda_events::apigw::{
+        ApiGatewayRequestAuthorizer, ApiGatewayRequestAuthorizerJwtDescription,
+        ApiGatewayV2httpRequestContext,
+    },
+    request::RequestContext,
+};
+use serde_json::Value;
+use tokio::sync::Mutex;
+use tower::ServiceExt;
+
+use debt_planner_service::{AppState, build_router};
+use domain::{
+    debt::{LoanKind, LoanKindName, LoanKindParams, LoanKindRepository},
+    errors::DomainError,
+    events::DomainEvent,
+    family::{MemberAccess, MembershipReader},
+    shared_kernel::{
+        FamilyActor, FamilyId, GuestPermission, LoanKindId, MemberId, Role, Updated, UserId,
+    },
+};
+use infrastructure::events::SpyPublisher;
+
+/// Captured HTTP response metadata and body bytes for Layer 2b assertions.
+pub struct TestResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+}
+
+/// An authenticated test actor with its user/member IDs and RBAC role/permissions.
+#[derive(Debug, Clone)]
+pub struct TestActor {
+    pub user_id: UserId,
+    pub member_id: MemberId,
+    pub role: Role,
+    pub permissions: Vec<GuestPermission>,
+}
+
+/// Complete 4-role + Guest permission matrix fixture for one family workspace.
+#[derive(Debug, Clone)]
+pub struct RoleMatrixFixture {
+    pub family_id: FamilyId,
+    pub other_family_id: FamilyId,
+    pub owner: TestActor,
+    pub member: TestActor,
+    pub child: TestActor,
+    pub guest_none: TestActor,
+    pub guest_view_loans: TestActor,
+    pub guest_record_any: TestActor,
+    pub guest_all: TestActor,
+    pub removed_member: TestActor,
+    pub outsider_user_id: UserId,
+}
+
+/// In-memory [`LoanKindRepository`] fake for Layer 2b Axum handler tests.
+#[derive(Default)]
+pub struct InMemoryLoanKindRepo {
+    kinds: Mutex<Vec<LoanKind>>,
+    fail_all: Option<String>,
+}
+
+/// In-memory [`MembershipReader`] fake for Layer 2b Axum handler tests.
+#[derive(Default)]
+pub struct InMemoryMembershipReader {
+    members: Mutex<Vec<(FamilyId, TestActor)>>,
+    fail_all: Option<String>,
+}
+
+impl InMemoryLoanKindRepo {
+    pub fn with_kinds(kinds: Vec<LoanKind>) -> Self {
+        Self {
+            kinds: Mutex::new(kinds),
+            fail_all: None,
+        }
+    }
+
+    pub fn failing(message: impl Into<String>) -> Self {
+        Self {
+            kinds: Mutex::new(Vec::new()),
+            fail_all: Some(message.into()),
+        }
+    }
+
+    fn check_fail(&self) -> Result<(), DomainError> {
+        if let Some(message) = &self.fail_all {
+            return Err(DomainError::Internal {
+                message: message.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl LoanKindRepository for InMemoryLoanKindRepo {
+    async fn find_visible_by_id(
+        &self,
+        family_id: FamilyId,
+        loan_kind_id: LoanKindId,
+    ) -> Result<Option<LoanKind>, DomainError> {
+        self.check_fail()?;
+        Ok(self
+            .kinds
+            .lock()
+            .await
+            .iter()
+            .find(|k| {
+                k.id() == loan_kind_id
+                    && (k.family_id() == Some(family_id) || k.family_id().is_none())
+            })
+            .cloned())
+    }
+
+    async fn list_for_family(
+        &self,
+        family_id: FamilyId,
+        include_deleted: bool,
+    ) -> Result<Vec<LoanKind>, DomainError> {
+        self.check_fail()?;
+        let mut items: Vec<LoanKind> = self
+            .kinds
+            .lock()
+            .await
+            .iter()
+            .filter(|k| {
+                (k.family_id() == Some(family_id) || k.family_id().is_none())
+                    && (include_deleted || !k.is_deleted())
+            })
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            b.is_system()
+                .cmp(&a.is_system())
+                .then(a.sort_order().cmp(&b.sort_order()))
+                .then(a.name().as_str().cmp(b.name().as_str()))
+        });
+        Ok(items)
+    }
+
+    async fn insert_new(&self, loan_kind: &LoanKind) -> Result<(), DomainError> {
+        self.check_fail()?;
+        if loan_kind.is_system() {
+            return Err(DomainError::CannotModifySystemLoanKind {
+                loan_kind_id: loan_kind.id(),
+            });
+        }
+        self.kinds.lock().await.push(loan_kind.clone());
+        Ok(())
+    }
+
+    async fn update<T, F>(
+        &self,
+        family_id: FamilyId,
+        loan_kind_id: LoanKindId,
+        op: F,
+    ) -> Result<Updated<T>, DomainError>
+    where
+        T: Send,
+        F: Fn(&mut LoanKind) -> Result<(T, Vec<DomainEvent>), DomainError> + Send + Sync,
+    {
+        self.check_fail()?;
+        let mut guard = self.kinds.lock().await;
+        let existing = guard
+            .iter_mut()
+            .find(|k| {
+                k.id() == loan_kind_id
+                    && (k.family_id() == Some(family_id) || k.family_id().is_none())
+            })
+            .ok_or(DomainError::LoanKindNotFound { loan_kind_id })?;
+        let mut cloned = existing.clone();
+        let (value, events) = op(&mut cloned)?;
+        if cloned.is_system() {
+            return Err(DomainError::CannotModifySystemLoanKind { loan_kind_id });
+        }
+        *existing = cloned;
+        Ok(Updated { value, events })
+    }
+}
+
+impl InMemoryMembershipReader {
+    pub fn from_fixture(fx: &RoleMatrixFixture) -> Self {
+        let members = vec![
+            (fx.family_id, fx.owner.clone()),
+            (fx.family_id, fx.member.clone()),
+            (fx.family_id, fx.child.clone()),
+            (fx.family_id, fx.guest_none.clone()),
+            (fx.family_id, fx.guest_view_loans.clone()),
+            (fx.family_id, fx.guest_record_any.clone()),
+            (fx.family_id, fx.guest_all.clone()),
+        ];
+        Self {
+            members: Mutex::new(members),
+            fail_all: None,
+        }
+    }
+}
+
+impl MembershipReader for InMemoryMembershipReader {
+    async fn find_active_membership(
+        &self,
+        family_id: FamilyId,
+        user_id: UserId,
+    ) -> Result<Option<MemberAccess>, DomainError> {
+        if let Some(message) = &self.fail_all {
+            return Err(DomainError::Internal {
+                message: message.clone(),
+            });
+        }
+        Ok(self
+            .members
+            .lock()
+            .await
+            .iter()
+            .find(|(fid, actor)| *fid == family_id && actor.user_id == user_id)
+            .map(|(_, actor)| MemberAccess {
+                member_id: actor.member_id,
+                role: actor.role,
+                permissions: actor.permissions.clone(),
+            }))
+    }
+
+    async fn is_active_member(
+        &self,
+        family_id: FamilyId,
+        member_id: MemberId,
+    ) -> Result<bool, DomainError> {
+        if let Some(message) = &self.fail_all {
+            return Err(DomainError::Internal {
+                message: message.clone(),
+            });
+        }
+        Ok(self
+            .members
+            .lock()
+            .await
+            .iter()
+            .any(|(fid, actor)| *fid == family_id && actor.member_id == member_id))
+    }
+}
+
+impl RoleMatrixFixture {
+    pub fn new() -> Self {
+        Self {
+            family_id: FamilyId::new_v4(),
+            other_family_id: FamilyId::new_v4(),
+            owner: actor(Role::Owner, vec![]),
+            member: actor(Role::Member, vec![]),
+            child: actor(Role::Child, vec![]),
+            guest_none: actor(Role::Guest, vec![]),
+            guest_view_loans: actor(Role::Guest, vec![GuestPermission::ViewLoans]),
+            guest_record_any: actor(Role::Guest, vec![GuestPermission::RecordAnyTransaction]),
+            guest_all: actor(Role::Guest, GuestPermission::all().to_vec()),
+            removed_member: actor(Role::Member, vec![]),
+            outsider_user_id: UserId::new_v4(),
+        }
+    }
+
+    pub fn family_header(&self) -> String {
+        self.family_id.to_string()
+    }
+}
+
+pub fn test_app(
+    repo: Arc<InMemoryLoanKindRepo>,
+    membership: Arc<InMemoryMembershipReader>,
+    spy: Arc<SpyPublisher>,
+) -> Router {
+    build_router(AppState::new(repo, membership, spy))
+}
+
+pub fn seed_system_kind(code: &str, name: &str, sort_order: i16) -> Result<LoanKind> {
+    Ok(LoanKind::reconstitute(LoanKindParams {
+        id: LoanKindId::new_v4(),
+        family_id: None,
+        code: code.to_owned(),
+        name: LoanKindName::try_new(name)?,
+        is_system: true,
+        sort_order,
+        deleted_at: None,
+    }))
+}
+
+pub fn seed_custom_kind(family_id: FamilyId, name: &str) -> Result<LoanKind> {
+    let owner = FamilyActor::new(MemberId::new_v4(), Role::Owner, &[]);
+    let (kind, _) = LoanKind::create_custom(family_id, owner, LoanKindName::try_new(name)?)?;
+    Ok(kind)
+}
+
+pub fn get_req(uri: &str, user_id: UserId, family_header: &str) -> Result<Request<Body>> {
+    request_with_auth(Method::GET, uri, Some(user_id), Some(family_header), None)
+}
+
+pub fn post_req(
+    uri: &str,
+    user_id: UserId,
+    family_header: &str,
+    body: &str,
+) -> Result<Request<Body>> {
+    request_with_auth(
+        Method::POST,
+        uri,
+        Some(user_id),
+        Some(family_header),
+        Some(body),
+    )
+}
+
+pub fn put_req(
+    uri: &str,
+    user_id: UserId,
+    family_header: &str,
+    body: &str,
+) -> Result<Request<Body>> {
+    request_with_auth(
+        Method::PUT,
+        uri,
+        Some(user_id),
+        Some(family_header),
+        Some(body),
+    )
+}
+
+pub fn delete_req(uri: &str, user_id: UserId, family_header: &str) -> Result<Request<Body>> {
+    request_with_auth(
+        Method::DELETE,
+        uri,
+        Some(user_id),
+        Some(family_header),
+        None,
+    )
+}
+
+pub fn request_with_auth(
+    method: Method,
+    uri: &str,
+    user_id: Option<UserId>,
+    family_header: Option<&str>,
+    json_body: Option<&str>,
+) -> Result<Request<Body>> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(fid) = family_header {
+        builder = builder.header("x-family-id", fid);
+    }
+    let body = match json_body {
+        Some(raw) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(raw.to_owned())
+        }
+        None => Body::empty(),
+    };
+    let mut req = builder.body(body)?;
+    if let Some(uid) = user_id {
+        req.extensions_mut().insert(v2_jwt_context(uid));
+    }
+    Ok(req)
+}
+
+pub async fn send(app: Router, req: Request<Body>) -> Result<TestResponse> {
+    let resp = app.oneshot(req).await?;
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = to_bytes(resp.into_body(), 64 * 1024).await?.to_vec();
+    Ok(TestResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+pub async fn send_json(app: Router, req: Request<Body>) -> Result<(StatusCode, HeaderMap, Value)> {
+    let resp = send(app, req).await?;
+    let json = serde_json::from_slice(&resp.body)
+        .with_context(|| format!("invalid JSON body for status {}", resp.status))?;
+    Ok((resp.status, resp.headers, json))
+}
+
+pub async fn assert_problem(
+    app: Router,
+    req: Request<Body>,
+    expected_status: StatusCode,
+    expected_code: &str,
+) -> Result<Value> {
+    let (status, headers, body) = send_json(app, req).await?;
+    anyhow::ensure!(
+        status == expected_status,
+        "expected {expected_status}, got {status} (body: {body})"
+    );
+    assert_security_headers(&headers)?;
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    anyhow::ensure!(
+        content_type == Some("application/problem+json"),
+        "expected application/problem+json, got {content_type:?}"
+    );
+    anyhow::ensure!(
+        body["code"] == expected_code,
+        "expected code {expected_code}, got {} (body: {body})",
+        body["code"]
+    );
+    anyhow::ensure!(body["status"] == expected_status.as_u16());
+    Ok(body)
+}
+
+pub fn assert_security_headers(headers: &HeaderMap) -> Result<()> {
+    let nosniff = headers
+        .get(header::X_CONTENT_TYPE_OPTIONS)
+        .and_then(|v| v.to_str().ok());
+    let cache = headers
+        .get(header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok());
+    anyhow::ensure!(nosniff == Some("nosniff"), "missing nosniff: {nosniff:?}");
+    anyhow::ensure!(cache == Some("no-store"), "missing no-store: {cache:?}");
+    Ok(())
+}
+
+fn actor(role: Role, permissions: Vec<GuestPermission>) -> TestActor {
+    TestActor {
+        user_id: UserId::new_v4(),
+        member_id: MemberId::new_v4(),
+        role,
+        permissions,
+    }
+}
+
+fn v2_jwt_context(sub: UserId) -> RequestContext {
+    let claims = HashMap::from([
+        ("sub".to_owned(), sub.to_string()),
+        ("token_use".to_owned(), "access".to_owned()),
+    ]);
+    let mut jwt = ApiGatewayRequestAuthorizerJwtDescription::default();
+    jwt.claims = claims;
+    let mut authorizer = ApiGatewayRequestAuthorizer::default();
+    authorizer.jwt = Some(jwt);
+    let mut v2 = ApiGatewayV2httpRequestContext::default();
+    v2.authorizer = Some(authorizer);
+    RequestContext::ApiGatewayV2(v2)
+}

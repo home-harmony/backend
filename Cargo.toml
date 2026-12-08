@@ -7,6 +7,7 @@ members = [
     "lambdas/family_service",
     "lambdas/accounts_service",
     "lambdas/ledger_service",
+    "lambdas/debt_planner_service",
     "lambdas/cognito_pre_signup",
     "lambdas/snapshot_worker",
 ]

@@ -5,6 +5,7 @@ pub mod category_repository;
 pub mod exchange_rate_reader;
 pub mod family_repository;
 mod family_writes;
+pub mod loan_kind_repository;
 pub mod payment_account_repository;
 pub mod transaction_repository;
 
@@ -12,5 +13,6 @@ pub use account_snapshot_repository::DsqlAccountSnapshotRepository;
 pub use category_repository::DsqlCategoryRepository;
 pub use exchange_rate_reader::DsqlExchangeRateReader;
 pub use family_repository::DsqlFamilyRepository;
+pub use loan_kind_repository::DsqlLoanKindRepository;
 pub use payment_account_repository::DsqlPaymentAccountRepository;
 pub use transaction_repository::{DsqlAccountAccessReader, DsqlTransactionRepository};
