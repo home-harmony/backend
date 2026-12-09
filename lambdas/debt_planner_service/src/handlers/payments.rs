@@ -23,7 +23,8 @@ use domain::{
 use infrastructure::db::pagination::{Page, PageCursor, PageLimit};
 
 use super::{
-    parse_non_negative_money, parse_path_loan_id, parse_positive_money, publish_best_effort,
+    parse_non_negative_money, parse_path_loan_id, parse_path_loan_payment_id, parse_positive_money,
+    publish_best_effort,
 };
 use crate::{
     app_state::AppState,
@@ -90,6 +91,61 @@ where
         Ok(page) => ok(page).into_response(),
         Err(err) => domain_error_response(err),
     }
+}
+
+/// `POST /loans/{id}/payments/{payment_id}/reverse` — reverses the latest non-reversed payment
+/// (`ViewLoans` + payer ledger rights).
+pub async fn post_reverse_loan_payment<K, L, M, E, O, P>(
+    State(state): State<AppState<K, L, M, E, O, P>>,
+    claims: AuthClaims,
+    Path((raw_loan_id, raw_payment_id)): Path<(String, String)>,
+) -> Response
+where
+    K: Send + Sync + 'static,
+    L: LoanRepository + Send + Sync + 'static,
+    M: Send + Sync + 'static,
+    E: Send + Sync + 'static,
+    O: Send + Sync + 'static,
+    P: EventPublisher + Send + Sync + 'static,
+{
+    let loan_id = match parse_path_loan_id(&raw_loan_id) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    let payment_id = match parse_path_loan_payment_id(&raw_payment_id) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    match reverse_payment_workflow(&state, &claims, loan_id, payment_id).await {
+        Ok(resp) => ok(resp).into_response(),
+        Err(err) => domain_error_response(err),
+    }
+}
+
+async fn reverse_payment_workflow<K, L, M, E, O, P>(
+    state: &AppState<K, L, M, E, O, P>,
+    claims: &AuthClaims,
+    loan_id: LoanId,
+    payment_id: LoanPaymentId,
+) -> Result<LoanPaymentResponse, DomainError>
+where
+    L: LoanRepository,
+    P: EventPublisher,
+{
+    let actor = claims.actor();
+    let (payment, events) = state
+        .loan_repo
+        .reverse_payment(
+            claims.family_id,
+            loan_id,
+            payment_id,
+            move |loan, payment, latest_id, payer| {
+                loan.reverse_latest_payment(actor, payment, latest_id, payer)
+            },
+        )
+        .await?;
+    publish_best_effort(&*state.publisher, &events).await;
+    Ok(LoanPaymentResponse::from(&payment))
 }
 
 async fn record_payment_workflow<K, L, M, E, O, P>(

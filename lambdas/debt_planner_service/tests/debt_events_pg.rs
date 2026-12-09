@@ -143,6 +143,48 @@ impl LoanRepository for EmptyLoanRepo {
     ) -> Result<Vec<PendingLedgerizationPayment>, DomainError> {
         Ok(Vec::new())
     }
+
+    async fn reverse_payment<F>(
+        &self,
+        _family_id: FamilyId,
+        loan_id: LoanId,
+        _payment_id: LoanPaymentId,
+        _op: F,
+    ) -> Result<(domain::debt::LoanPayment, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(
+                &mut Loan,
+                &mut domain::debt::LoanPayment,
+                Option<LoanPaymentId>,
+                &AccountAccess,
+            ) -> Result<Vec<DomainEvent>, DomainError>
+            + Send
+            + Sync,
+    {
+        Err(DomainError::LoanNotFound { loan_id })
+    }
+
+    async fn link_payment_reversal_transaction(
+        &self,
+        _family_id: FamilyId,
+        _payment_id: LoanPaymentId,
+        _reversal_transaction_id: TransactionId,
+    ) -> Result<(), DomainError> {
+        if self.fail_link {
+            return Err(DomainError::Internal {
+                message: "simulated reversal link failure".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn find_pending_reversal_ledgerization(
+        &self,
+        _reversed_before: DateTime<Utc>,
+        _limit: u32,
+    ) -> Result<Vec<domain::debt::LoanPayment>, DomainError> {
+        Ok(Vec::new())
+    }
 }
 
 #[test]
@@ -189,9 +231,26 @@ async fn debt_events_acknowledges_unrelated_events_and_reports_malformed_or_link
         transaction_id: TransactionId::now_v7(),
         occurred_at: Utc::now(),
     };
+    let rev_ledgerized = DomainEvent::LoanPaymentReversalLedgerized {
+        family_id: FamilyId::new_v4(),
+        payment_id: LoanPaymentId::now_v7(),
+        reversal_transaction_id: TransactionId::now_v7(),
+        amendment_of_id: TransactionId::now_v7(),
+        source_account_id: None,
+        destination_account_id: Some(AccountId::new_v4()),
+        amount: PositiveMoney::new(
+            Decimal::new(25_000, 2),
+            CurrencyCode::try_new("EUR").unwrap(),
+        )
+        .unwrap(),
+        original_occurred_at: Utc::now(),
+        reversed_by: MemberId::new_v4(),
+        occurred_at: Utc::now(),
+    };
     let link_sqs = sqs_event(vec![
         sqs_record("ok-unrelated", &eventbridge_envelope(&unrelated)),
         sqs_record("link-fail", &eventbridge_envelope(&ledgerized)),
+        sqs_record("rev-link-fail", &eventbridge_envelope(&rev_ledgerized)),
     ]);
     let fail_res = handle_sqs_batch(&failing_repo, &link_sqs).await;
     let link_failed: Vec<&str> = fail_res
@@ -199,7 +258,214 @@ async fn debt_events_acknowledges_unrelated_events_and_reports_malformed_or_link
         .iter()
         .map(|item| item.item_identifier.as_str())
         .collect();
-    assert_eq!(link_failed, vec!["link-fail"]);
+    assert_eq!(link_failed, vec!["link-fail", "rev-link-fail"]);
+}
+
+struct PendingReversalStubRepo {
+    pending: Vec<domain::debt::LoanPayment>,
+}
+
+impl LoanRepository for PendingReversalStubRepo {
+    async fn find_by_id(
+        &self,
+        _family_id: FamilyId,
+        _loan_id: LoanId,
+    ) -> Result<Option<domain::debt::LoanWithKind>, DomainError> {
+        Ok(None)
+    }
+
+    async fn list_for_family(
+        &self,
+        _family_id: FamilyId,
+        _include_deleted: bool,
+    ) -> Result<Vec<domain::debt::LoanWithKind>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    async fn insert_new(&self, _loan: &Loan) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    async fn update<T, F>(
+        &self,
+        _family_id: FamilyId,
+        loan_id: LoanId,
+        _op: F,
+    ) -> Result<domain::shared_kernel::Updated<T>, DomainError>
+    where
+        T: Send,
+        F: Fn(&mut Loan) -> Result<(T, Vec<DomainEvent>), DomainError> + Send + Sync,
+    {
+        Err(DomainError::LoanNotFound { loan_id })
+    }
+
+    async fn record_payment<F>(
+        &self,
+        _family_id: FamilyId,
+        loan_id: LoanId,
+        _source_account_id: AccountId,
+        _idempotency_key: Uuid,
+        _expected: &LoanPaymentIdempotencyPayload,
+        _op: F,
+    ) -> Result<(RecordLoanPaymentOutcome, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(
+                &mut Loan,
+                &AccountAccess,
+            ) -> Result<(domain::debt::LoanPayment, Vec<DomainEvent>), DomainError>
+            + Send
+            + Sync,
+    {
+        Err(DomainError::LoanNotFound { loan_id })
+    }
+
+    async fn list_payments_keyset(
+        &self,
+        _family_id: FamilyId,
+        _loan_id: LoanId,
+        _filter: &LoanPaymentListFilter,
+    ) -> Result<Vec<domain::debt::LoanPayment>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    async fn link_payment_transaction(
+        &self,
+        _family_id: FamilyId,
+        _payment_id: LoanPaymentId,
+        _transaction_id: TransactionId,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    async fn find_pending_ledgerization(
+        &self,
+        _created_before: DateTime<Utc>,
+        _limit: u32,
+    ) -> Result<Vec<PendingLedgerizationPayment>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    async fn reverse_payment<F>(
+        &self,
+        _family_id: FamilyId,
+        loan_id: LoanId,
+        _payment_id: LoanPaymentId,
+        _op: F,
+    ) -> Result<(domain::debt::LoanPayment, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(
+                &mut Loan,
+                &mut domain::debt::LoanPayment,
+                Option<LoanPaymentId>,
+                &AccountAccess,
+            ) -> Result<Vec<DomainEvent>, DomainError>
+            + Send
+            + Sync,
+    {
+        Err(DomainError::LoanNotFound { loan_id })
+    }
+
+    async fn link_payment_reversal_transaction(
+        &self,
+        _family_id: FamilyId,
+        _payment_id: LoanPaymentId,
+        _reversal_transaction_id: TransactionId,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    async fn find_pending_reversal_ledgerization(
+        &self,
+        reversed_before: DateTime<Utc>,
+        _limit: u32,
+    ) -> Result<Vec<domain::debt::LoanPayment>, DomainError> {
+        Ok(self
+            .pending
+            .iter()
+            .filter(|p| p.reversed_at().is_some_and(|ts| ts <= reversed_before))
+            .cloned()
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn ln_31_offline_sweep_republishes_pending_reversals_and_counts_stale() -> Result<()> {
+    let eur = CurrencyCode::try_new("EUR")?;
+    let now = Utc::now().trunc_subsecs(6);
+    let rev_11m = domain::debt::LoanPayment::reconstitute(domain::debt::LoanPaymentParams {
+        id: LoanPaymentId::now_v7(),
+        loan_id: LoanId::new_v4(),
+        family_id: FamilyId::new_v4(),
+        source_account_id: AccountId::new_v4(),
+        recorded_by: MemberId::new_v4(),
+        paid_at: NaiveDate::from_ymd_opt(2026, 12, 10).context("date")?,
+        amount: PositiveMoney::new(Decimal::new(25_000, 2), eur.clone())?,
+        principal_portion: NonNegativeMoney::new(Decimal::new(24_000, 2), eur.clone())?,
+        interest_portion: NonNegativeMoney::new(Decimal::new(1_000, 2), eur.clone())?,
+        remaining_balance: NonNegativeMoney::new(Decimal::new(76_000, 2), eur.clone())?,
+        prev_next_payment_date: NaiveDate::from_ymd_opt(2026, 12, 15).context("date")?,
+        linked_transaction_id: Some(TransactionId::now_v7()),
+        idempotency_key: Uuid::new_v4(),
+        created_at: now - Duration::minutes(30),
+        reversed_at: Some(now - Duration::minutes(11)),
+        reversed_by: Some(MemberId::new_v4()),
+        reversal_transaction_id: None,
+    });
+    let rev_65m = domain::debt::LoanPayment::reconstitute(domain::debt::LoanPaymentParams {
+        id: LoanPaymentId::now_v7(),
+        loan_id: rev_11m.loan_id(),
+        family_id: rev_11m.family_id(),
+        source_account_id: rev_11m.source_account_id(),
+        recorded_by: rev_11m.recorded_by(),
+        paid_at: rev_11m.paid_at(),
+        amount: rev_11m.amount().clone(),
+        principal_portion: rev_11m.principal_portion().clone(),
+        interest_portion: rev_11m.interest_portion().clone(),
+        remaining_balance: rev_11m.remaining_balance().clone(),
+        prev_next_payment_date: rev_11m.prev_next_payment_date(),
+        linked_transaction_id: Some(TransactionId::now_v7()),
+        idempotency_key: Uuid::new_v4(),
+        created_at: now - Duration::minutes(90),
+        reversed_at: Some(now - Duration::minutes(65)),
+        reversed_by: rev_11m.reversed_by(),
+        reversal_transaction_id: None,
+    });
+    let rev_3m = domain::debt::LoanPayment::reconstitute(domain::debt::LoanPaymentParams {
+        id: LoanPaymentId::now_v7(),
+        loan_id: rev_11m.loan_id(),
+        family_id: rev_11m.family_id(),
+        source_account_id: rev_11m.source_account_id(),
+        recorded_by: rev_11m.recorded_by(),
+        paid_at: rev_11m.paid_at(),
+        amount: rev_11m.amount().clone(),
+        principal_portion: rev_11m.principal_portion().clone(),
+        interest_portion: rev_11m.interest_portion().clone(),
+        remaining_balance: rev_11m.remaining_balance().clone(),
+        prev_next_payment_date: rev_11m.prev_next_payment_date(),
+        linked_transaction_id: Some(TransactionId::now_v7()),
+        idempotency_key: Uuid::new_v4(),
+        created_at: now - Duration::minutes(20),
+        reversed_at: Some(now - Duration::minutes(3)),
+        reversed_by: rev_11m.reversed_by(),
+        reversal_transaction_id: None,
+    });
+
+    let repo = PendingReversalStubRepo {
+        pending: vec![rev_11m.clone(), rev_65m.clone(), rev_3m],
+    };
+    let spy = SpyPublisher::new();
+    let report = run_reconciliation_sweep(&repo, &spy, now).await?;
+    let expected: BTreeSet<LoanPaymentId> = [rev_11m.id(), rev_65m.id()].into_iter().collect();
+    let actual: BTreeSet<LoanPaymentId> = report
+        .republished_reversal_payment_ids
+        .iter()
+        .copied()
+        .collect();
+    assert_eq!(actual, expected);
+    assert_eq!(report.pending_count, 2);
+    assert_eq!(report.stale_count, 1);
+    assert_eq!(spy.events().await.len(), 2);
+    Ok(())
 }
 
 #[tokio::test]
@@ -747,6 +1013,158 @@ async fn set_payment_reversed(
         .bind(reversed_by.into_inner())
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p debt_planner_service --test debt_events_pg -- --ignored)"]
+async fn ln_31_reconciliation_sweep_and_debt_events_handle_pending_reversal_idempotently()
+-> Result<()> {
+    let (_container, pool) = start_migrated_postgres().await?;
+    let fam_repo = DsqlFamilyRepository::new(pool.clone());
+    let kind_repo = DsqlLoanKindRepository::new(pool.clone());
+    let acct_repo = DsqlPaymentAccountRepository::new(pool.clone());
+    let snap_repo = DsqlAccountSnapshotRepository::new(pool.clone());
+    let loan_repo = DsqlLoanRepository::new(pool.clone());
+    let tx_repo = DsqlTransactionRepository::new(pool.clone());
+
+    let (family_id, owner) = seed_family(&fam_repo, "Reversal E2E Family").await?;
+    let kind = system_mortgage(&kind_repo, family_id).await?;
+    let account = seed_eur_account(&acct_repo, family_id, owner, "Checking", 100_000).await?;
+    let loan = seed_loan(&loan_repo, family_id, owner, &kind, "Mortgage").await?;
+
+    // Step 1: Record payment P2 (not yet ledgerized).
+    let (payment, recorded_events) = record_eur_payment(
+        &loan_repo,
+        family_id,
+        loan.id(),
+        owner,
+        account.id(),
+        NaiveDate::from_ymd_opt(2026, 12, 10).context("valid date")?,
+        25_000,
+        24_000,
+        1_000,
+    )
+    .await?;
+
+    // Step 2: Reverse P2 BEFORE P2 is ledgerized -> ledger_events acks without failure & does nothing.
+    let (_reversed_payment, rev_events) = loan_repo
+        .reverse_payment(
+            family_id,
+            loan.id(),
+            payment.id(),
+            move |l, p, latest_id, payer| l.reverse_latest_payment(owner, p, latest_id, payer),
+        )
+        .await?;
+    let early_rev_spy = SpyPublisher::new();
+    let early_rev_sqs = sqs_event(vec![sqs_record(
+        "early-rev",
+        &eventbridge_envelope(&rev_events[0]),
+    )]);
+    let early_res = ledger_service::events::handle_sqs_batch(
+        &tx_repo,
+        &early_rev_spy,
+        &early_rev_sqs,
+        Utc::now().trunc_subsecs(6),
+    )
+    .await;
+    assert!(early_res.batch_item_failures.is_empty());
+    assert!(early_rev_spy.events().await.is_empty());
+
+    // Step 3: Ledgerize original payment P2 and link it on debt_loan_payments.
+    let ledger_spy = SpyPublisher::new();
+    let rec_sqs = sqs_event(vec![sqs_record(
+        "rec",
+        &eventbridge_envelope(&recorded_events[0]),
+    )]);
+    ledger_service::events::handle_sqs_batch(
+        &tx_repo,
+        &ledger_spy,
+        &rec_sqs,
+        Utc::now().trunc_subsecs(6),
+    )
+    .await;
+    let ledgerized_ev = ledger_spy
+        .events()
+        .await
+        .into_iter()
+        .find(|e| matches!(e, DomainEvent::LoanPaymentLedgerized { .. }))
+        .context("LoanPaymentLedgerized")?;
+    handle_sqs_batch(
+        &loan_repo,
+        &sqs_event(vec![sqs_record(
+            "link",
+            &eventbridge_envelope(&ledgerized_ev),
+        )]),
+    )
+    .await;
+
+    // Step 4: Sweep 11m after reversal -> republishes LoanPaymentReversed; ledger creates Reversal;
+    // debt_events links reversal_transaction_id idempotently (even if delivered twice); account balance returns to 1000.00!
+    let sweep_now = Utc::now().trunc_subsecs(6) + Duration::minutes(11);
+    let sweep_spy = SpyPublisher::new();
+    let report = run_reconciliation_sweep(&loan_repo, &sweep_spy, sweep_now).await?;
+    assert_eq!(report.republished_payment_ids, Vec::<LoanPaymentId>::new());
+    assert_eq!(report.republished_reversal_payment_ids, vec![payment.id()]);
+
+    let swept_rev = sweep_spy.events().await;
+    assert_eq!(swept_rev.len(), 1);
+    let rev_ledger_spy = SpyPublisher::new();
+    let rev_sqs = sqs_event(vec![sqs_record(
+        "swept-rev",
+        &eventbridge_envelope(&swept_rev[0]),
+    )]);
+    let rev_batch =
+        ledger_service::events::handle_sqs_batch(&tx_repo, &rev_ledger_spy, &rev_sqs, sweep_now)
+            .await;
+    assert!(rev_batch.batch_item_failures.is_empty());
+    let rev_ledgerized = rev_ledger_spy
+        .events()
+        .await
+        .into_iter()
+        .find(|e| matches!(e, DomainEvent::LoanPaymentReversalLedgerized { .. }))
+        .context("LoanPaymentReversalLedgerized")?;
+    let r_id = match rev_ledgerized {
+        DomainEvent::LoanPaymentReversalLedgerized {
+            reversal_transaction_id,
+            ..
+        } => reversal_transaction_id,
+        _ => unreachable!(),
+    };
+
+    for idx in 0..2 {
+        let res = handle_sqs_batch(
+            &loan_repo,
+            &sqs_event(vec![sqs_record(
+                &format!("rev-link-{idx}"),
+                &eventbridge_envelope(&rev_ledgerized),
+            )]),
+        )
+        .await;
+        assert!(res.batch_item_failures.is_empty());
+    }
+
+    let payments = loan_repo
+        .list_payments_keyset(
+            family_id,
+            loan.id(),
+            &LoanPaymentListFilter {
+                cursor: None,
+                fetch_limit: 10,
+            },
+        )
+        .await?;
+    assert_eq!(payments[0].reversal_transaction_id(), Some(r_id));
+
+    let after_inputs = snap_repo
+        .read_balance_inputs(family_id, account.id())
+        .await?;
+    let after_balance = derive_current_balance(
+        &account,
+        after_inputs.latest_snapshot.as_ref(),
+        &after_inputs.movements,
+    )?;
+    assert_eq!(after_balance.amount(), Decimal::new(100_000, 2));
     Ok(())
 }
 

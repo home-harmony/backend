@@ -14,13 +14,14 @@ use domain::{
     events::DomainEvent,
     ledger::{
         AccountAccess, AccountAccessReader, AmendOutcome, AmendedPair, Category, ListedTransaction,
-        MutationTargetState, RecordOutcome, RecordTransactionContext, Tag, Transaction,
-        TransactionDescription, TransactionIdempotencyPayload, TransactionKind,
+        MutationTargetState, RecordOutcome, RecordTransactionContext, ReverseLoanPaymentOutcome,
+        Tag, Transaction, TransactionDescription, TransactionIdempotencyPayload, TransactionKind,
         TransactionListFilter, TransactionParams, TransactionRepository,
         derive_reversal_idempotency_key,
     },
     shared_kernel::{
-        AccountId, CategoryId, CurrencyCode, FamilyId, MemberId, PositiveMoney, TransactionId,
+        AccountId, CategoryId, CurrencyCode, FamilyId, LoanPaymentId, MemberId, PositiveMoney,
+        TransactionId,
     },
 };
 
@@ -78,6 +79,15 @@ const SELECT_TX_BY_IDEMPOTENCY_SQL: &str = "\
            description, occurred_at, created_at, idempotency_key, deleted_at \
     FROM ledger_transactions \
     WHERE family_id = $1 AND idempotency_key = $2";
+
+const SELECT_TX_BY_IDEMPOTENCY_FOR_UPDATE_SQL: &str = "\
+    SELECT id, family_id, recorded_by, kind, amount_value, amount_currency, \
+           source_account_id, destination_account_id, destination_amount_value, \
+           destination_amount_currency, category_id, amendment_of_id, tags, \
+           description, occurred_at, created_at, idempotency_key, deleted_at \
+    FROM ledger_transactions \
+    WHERE family_id = $1 AND idempotency_key = $2 \
+    FOR UPDATE";
 
 const EXISTS_ACTIVE_AMENDMENT_SQL: &str = "\
     SELECT EXISTS(\
@@ -396,6 +406,24 @@ impl TransactionRepository for DsqlTransactionRepository {
         .await
         .map_err(|err| internal_err("Failed to soft-delete Transaction aggregate", err))?
     }
+
+    async fn reverse_loan_payment<F>(
+        &self,
+        family_id: FamilyId,
+        payment_id: LoanPaymentId,
+        build: F,
+    ) -> Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(&Transaction, bool) -> Result<(Transaction, Vec<DomainEvent>), DomainError>
+            + Send
+            + Sync,
+    {
+        retry_on_occ(&self.occ_config, || {
+            attempt_reverse_loan_payment(&self.pool, family_id, payment_id, &build)
+        })
+        .await
+        .map_err(|err| internal_err("Failed to reverse loan payment Transaction", err))?
+    }
 }
 
 fn build_list_keyset_query(
@@ -699,6 +727,112 @@ async fn try_replay_amendment(
     }))
 }
 
+async fn attempt_reverse_loan_payment<F>(
+    pool: &PgPool,
+    family_id: FamilyId,
+    payment_id: LoanPaymentId,
+    build: &F,
+) -> Result<Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error>
+where
+    F: Fn(&Transaction, bool) -> Result<(Transaction, Vec<DomainEvent>), DomainError>,
+{
+    let mut tx = pool.begin().await?;
+    let result = run_reverse_loan_payment(&mut tx, family_id, payment_id, build).await;
+    finish_reverse_loan_payment_tx(pool, tx, family_id, payment_id, result).await
+}
+
+async fn run_reverse_loan_payment<F>(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    payment_id: LoanPaymentId,
+    build: &F,
+) -> Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), TxFailure>
+where
+    F: Fn(&Transaction, bool) -> Result<(Transaction, Vec<DomainEvent>), DomainError>,
+{
+    let reversal_key = derive_reversal_idempotency_key(family_id, payment_id.into_inner());
+    if let Some(row) = fetch_tx_by_idempotency_key(conn, family_id, reversal_key).await? {
+        let existing = reconstitute_transaction(row)?;
+        return Ok((ReverseLoanPaymentOutcome::Replayed(existing), Vec::new()));
+    }
+    let Some(orig_row) =
+        fetch_tx_by_idempotency_key_for_update(conn, family_id, payment_id.into_inner()).await?
+    else {
+        return Ok((ReverseLoanPaymentOutcome::OriginalNotLedgerized, Vec::new()));
+    };
+    let original = reconstitute_transaction(orig_row)?;
+    let is_already_amended = has_active_amendment(conn, family_id, original.id()).await?;
+    if is_already_amended
+        && let Some(row) = fetch_tx_by_idempotency_key(conn, family_id, reversal_key).await?
+    {
+        let existing = reconstitute_transaction(row)?;
+        return Ok((ReverseLoanPaymentOutcome::Replayed(existing), Vec::new()));
+    }
+    let (reversal, events) = build(&original, is_already_amended)?;
+    insert_transaction_row(conn, &reversal).await?;
+    Ok((ReverseLoanPaymentOutcome::Created(reversal), events))
+}
+
+async fn finish_reverse_loan_payment_tx(
+    pool: &PgPool,
+    tx: SqlxTransaction<'_, Postgres>,
+    family_id: FamilyId,
+    payment_id: LoanPaymentId,
+    result: Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), TxFailure>,
+) -> Result<Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error> {
+    match result {
+        Ok(value) => commit_reverse_loan_payment_tx(pool, tx, family_id, payment_id, value).await,
+        Err(TxFailure::Domain(err)) => {
+            tx.rollback().await?;
+            Ok(Err(err))
+        }
+        Err(TxFailure::UniqueViolation(orig_err)) => {
+            let _ = tx.rollback().await;
+            resolve_reverse_loan_payment_race(pool, family_id, payment_id, orig_err).await
+        }
+        Err(TxFailure::Db(err)) => Err(err),
+    }
+}
+
+async fn commit_reverse_loan_payment_tx(
+    pool: &PgPool,
+    tx: SqlxTransaction<'_, Postgres>,
+    family_id: FamilyId,
+    payment_id: LoanPaymentId,
+    value: (ReverseLoanPaymentOutcome, Vec<DomainEvent>),
+) -> Result<Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error> {
+    match tx.commit().await {
+        Ok(()) => Ok(Ok(value)),
+        Err(err) if is_unique_violation(&err) => {
+            resolve_reverse_loan_payment_race(pool, family_id, payment_id, err).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn resolve_reverse_loan_payment_race(
+    pool: &PgPool,
+    family_id: FamilyId,
+    payment_id: LoanPaymentId,
+    original_err: sqlx::Error,
+) -> Result<Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error> {
+    let reversal_key = derive_reversal_idempotency_key(family_id, payment_id.into_inner());
+    let mut tx = pool.begin_with("BEGIN READ ONLY").await?;
+    let row = fetch_tx_by_idempotency_key(&mut tx, family_id, reversal_key).await?;
+    tx.commit().await?;
+
+    let Some(row) = row else {
+        return Err(original_err);
+    };
+    match reconstitute_transaction(row) {
+        Ok(existing) => Ok(Ok((
+            ReverseLoanPaymentOutcome::Replayed(existing),
+            Vec::new(),
+        ))),
+        Err(err) => Ok(Err(err)),
+    }
+}
+
 async fn attempt_soft_delete<F>(
     pool: &PgPool,
     family_id: FamilyId,
@@ -922,6 +1056,18 @@ async fn fetch_tx_by_idempotency_key(
     idempotency_key: Uuid,
 ) -> Result<Option<TransactionRow>, sqlx::Error> {
     sqlx::query_as::<_, TransactionRow>(SELECT_TX_BY_IDEMPOTENCY_SQL)
+        .bind(family_id.into_inner())
+        .bind(idempotency_key)
+        .fetch_optional(conn)
+        .await
+}
+
+async fn fetch_tx_by_idempotency_key_for_update(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    idempotency_key: Uuid,
+) -> Result<Option<TransactionRow>, sqlx::Error> {
+    sqlx::query_as::<_, TransactionRow>(SELECT_TX_BY_IDEMPOTENCY_FOR_UPDATE_SQL)
         .bind(family_id.into_inner())
         .bind(idempotency_key)
         .fetch_optional(conn)

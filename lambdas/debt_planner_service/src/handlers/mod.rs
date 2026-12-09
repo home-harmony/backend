@@ -18,7 +18,8 @@ use domain::{
     errors::DomainError,
     events::DomainEvent,
     shared_kernel::{
-        CurrencyCode, EventPublisher, LoanId, LoanKindId, NonNegativeMoney, PositiveMoney,
+        CurrencyCode, EventPublisher, LoanId, LoanKindId, LoanPaymentId, NonNegativeMoney,
+        PositiveMoney,
     },
 };
 
@@ -26,7 +27,7 @@ use crate::dto::MoneyInput;
 
 pub use loan_kinds::{delete_loan_kind, get_loan_kinds, post_loan_kinds, put_loan_kind};
 pub use loans::{delete_loan, get_loan, get_loans, post_loans, put_loan};
-pub use payments::{get_loan_payments, post_loan_payment};
+pub use payments::{get_loan_payments, post_loan_payment, post_reverse_loan_payment};
 pub use plans::post_generate_repayment_plan;
 
 const MAX_DECIMAL_SCALE: u32 = 4;
@@ -59,6 +60,19 @@ fn parse_path_loan_id(raw_id: &str) -> Result<LoanId, Box<Response>> {
                 StatusCode::BAD_REQUEST,
                 "INVALID_LOAN_ID",
                 "Invalid loan ID path parameter; expected UUID v4",
+            )
+            .into_response(),
+        )
+    })
+}
+
+fn parse_path_loan_payment_id(raw_id: &str) -> Result<LoanPaymentId, Box<Response>> {
+    raw_id.parse::<LoanPaymentId>().map_err(|_| {
+        Box::new(
+            ApiError::problem(
+                StatusCode::BAD_REQUEST,
+                "INVALID_LOAN_PAYMENT_ID",
+                "Invalid loan payment ID path parameter; expected UUID v7",
             )
             .into_response(),
         )

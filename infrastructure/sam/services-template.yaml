@@ -307,7 +307,7 @@ Resources:
         Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
       EventPattern:
         source: [familyledger.ledger_service, familyledger.ledger_events]
-        detail-type: [TransactionRecorded, TransactionReversed, TransactionDeleted]
+        detail-type: [TransactionRecorded, TransactionReversed, TransactionDeleted, LoanPaymentReversalLedgerized]
       Targets:
         - Id: SnapshotEventsQueue
           Arn: !GetAtt SnapshotEventsQueue.Arn
@@ -437,12 +437,12 @@ Resources:
     Type: AWS::Events::Rule
     Properties:
       Name: !Sub "familyledger-ledger-loan-payment-events-${Environment}"
-      Description: "Routes LoanPaymentRecorded events (live API + reconciliation sweep) to ledger_events"
+      Description: "Routes LoanPaymentRecorded and LoanPaymentReversed events to ledger_events"
       EventBusName:
         Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
       EventPattern:
         source: [familyledger.debt_planner_service, familyledger.debt_events]
-        detail-type: [LoanPaymentRecorded]
+        detail-type: [LoanPaymentRecorded, LoanPaymentReversed]
       Targets:
         - Id: LedgerEventsQueue
           Arn: !GetAtt LedgerEventsQueue.Arn
@@ -549,12 +549,12 @@ Resources:
     Type: AWS::Events::Rule
     Properties:
       Name: !Sub "familyledger-debt-ledger-events-${Environment}"
-      Description: "Routes LoanPaymentLedgerized events back to debt_events"
+      Description: "Routes LoanPaymentLedgerized and LoanPaymentReversalLedgerized events back to debt_events"
       EventBusName:
         Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
       EventPattern:
         source: [familyledger.ledger_events]
-        detail-type: [LoanPaymentLedgerized]
+        detail-type: [LoanPaymentLedgerized, LoanPaymentReversalLedgerized]
       Targets:
         - Id: DebtEventsQueue
           Arn: !GetAtt DebtEventsQueue.Arn
@@ -625,7 +625,7 @@ Resources:
           Type: ScheduleV2
           Properties:
             Name: !Sub "familyledger-debt-sweep-${Environment}"
-            Description: "Republishes LoanPaymentRecorded for payments pending ledgerization >= 10 min"
+            Description: "Republishes pending LoanPaymentRecorded and LoanPaymentReversed events (>= 10 min)"
             ScheduleExpression: "rate(15 minutes)"
             ScheduleExpressionTimezone: UTC
             Input: '{"job":"reconciliation_sweep"}'

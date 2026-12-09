@@ -482,6 +482,120 @@ impl LoanRepository for InMemoryLoanRepo {
         out.truncate(usize::try_from(limit.clamp(1, 500)).unwrap_or(500));
         Ok(out)
     }
+
+    async fn reverse_payment<F>(
+        &self,
+        family_id: FamilyId,
+        loan_id: LoanId,
+        payment_id: LoanPaymentId,
+        op: F,
+    ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(
+                &mut Loan,
+                &mut LoanPayment,
+                Option<LoanPaymentId>,
+                &AccountAccess,
+            ) -> Result<Vec<DomainEvent>, DomainError>
+            + Send
+            + Sync,
+    {
+        self.check_fail()?;
+        let mut loans = self.loans.lock().await;
+        let (existing_loan, _) = loans
+            .iter_mut()
+            .find(|(l, _)| l.family_id() == family_id && l.id() == loan_id)
+            .ok_or(DomainError::LoanNotFound { loan_id })?;
+        let mut payments = self.payments.lock().await;
+        let pay_idx = payments
+            .iter()
+            .position(|p| {
+                p.family_id() == family_id && p.loan_id() == loan_id && p.id() == payment_id
+            })
+            .ok_or(DomainError::LoanPaymentNotFound { payment_id })?;
+        let latest_id = payments
+            .iter()
+            .filter(|p| p.family_id() == family_id && p.loan_id() == loan_id && !p.is_reversed())
+            .max_by_key(|p| (p.created_at(), p.id()))
+            .map(LoanPayment::id);
+        let source_account_id = payments[pay_idx].source_account_id();
+        let payer = self
+            .accounts
+            .lock()
+            .await
+            .iter()
+            .find(|(fid, acct)| *fid == family_id && acct.account_id == source_account_id)
+            .map(|(_, acct)| acct.clone())
+            .ok_or(DomainError::AccountNotFound {
+                account_id: source_account_id,
+            })?;
+
+        let mut cloned_loan = existing_loan.clone();
+        let mut cloned_payment = payments[pay_idx].clone();
+        let events = op(&mut cloned_loan, &mut cloned_payment, latest_id, &payer)?;
+        *existing_loan = cloned_loan;
+        payments[pay_idx] = cloned_payment.clone();
+        Ok((cloned_payment, events))
+    }
+
+    async fn link_payment_reversal_transaction(
+        &self,
+        family_id: FamilyId,
+        payment_id: LoanPaymentId,
+        reversal_transaction_id: TransactionId,
+    ) -> Result<(), DomainError> {
+        self.check_fail()?;
+        let mut payments = self.payments.lock().await;
+        if let Some(slot) = payments.iter_mut().find(|p| {
+            p.family_id() == family_id
+                && p.id() == payment_id
+                && p.reversal_transaction_id().is_none()
+        }) {
+            *slot = LoanPayment::reconstitute(LoanPaymentParams {
+                id: slot.id(),
+                loan_id: slot.loan_id(),
+                family_id: slot.family_id(),
+                source_account_id: slot.source_account_id(),
+                recorded_by: slot.recorded_by(),
+                paid_at: slot.paid_at(),
+                amount: slot.amount().clone(),
+                principal_portion: slot.principal_portion().clone(),
+                interest_portion: slot.interest_portion().clone(),
+                remaining_balance: slot.remaining_balance().clone(),
+                prev_next_payment_date: slot.prev_next_payment_date(),
+                linked_transaction_id: slot.linked_transaction_id(),
+                idempotency_key: slot.idempotency_key(),
+                created_at: slot.created_at(),
+                reversed_at: slot.reversed_at(),
+                reversed_by: slot.reversed_by(),
+                reversal_transaction_id: Some(reversal_transaction_id),
+            });
+        }
+        Ok(())
+    }
+
+    async fn find_pending_reversal_ledgerization(
+        &self,
+        reversed_before: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<Vec<LoanPayment>, DomainError> {
+        self.check_fail()?;
+        let mut out: Vec<LoanPayment> = self
+            .payments
+            .lock()
+            .await
+            .iter()
+            .filter(|p| {
+                p.is_ledgerized()
+                    && p.reversal_transaction_id().is_none()
+                    && p.reversed_at().is_some_and(|ts| ts <= reversed_before)
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|p| (p.reversed_at(), p.id()));
+        out.truncate(usize::try_from(limit.clamp(1, 500)).unwrap_or(500));
+        Ok(out)
+    }
 }
 
 impl InMemoryMembershipReader {

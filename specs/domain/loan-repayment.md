@@ -9,7 +9,7 @@
 - **Sources**: [ADR-0007](../../../documentation/decisions/0007-loan-kind-dictionary.md), [ADR-0008](../../../documentation/decisions/0008-loan-payment-child-entity.md), [ADR-0009](../../../documentation/decisions/0009-event-driven-loan-payment-ledger.md) (all revised 2026-12-04), [`sprint_4_plan.md`](../../../documentation/roadmap/sprint-4/sprint_4_plan.md) §4 (`S4-P0-3` – `S4-P0-17`, decided 2026-12-04)
 - **Slices**: B1 `LN-01..05` · B2 `LN-06..12` · B3 `LN-13..20`, `LN-46..47` · B4 `LN-21`, `LN-48` · B6 (stretch) `LN-28..31` · B7 `LN-32..43` · B8 `LN-44..45`. **`LN-22..27` are reserved for Sprint 5** (credit-card linking, `S4-P0-2`/`-10`/`-18`) and intentionally not written.
 
-> `LN-01..21`, `LN-32..48` (Slices B1–B4, B7–B8) are `Approved`. Remaining rules (`B6` stretch `LN-28..31`) stay `Draft` until their slice starts, so `spec_traceability` stays green.
+> `LN-01..21`, `LN-28..48` (Slices B1–B4, B6–B8) are `Approved`. Remaining rules (`LN-22..27` reserved for Sprint 5) stay unwritten until Sprint 5.
 
 ---
 
@@ -88,10 +88,10 @@ All rows: loan `L` with non-reversed payments `P1` (older) and `P2` (latest, `pr
 
 | ID | Status | Origin | Given State | Action / Input | Expected Result / Next State |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `LN-28` | `Draft` | `adr:0008` | Defaults, caller `M1` with ledger rights on `P2`'s payer account | `L.reverse_latest_payment_at(P2, M1, now)` | `current_balance == 1000.00 EUR`, `next_payment_date == 2026-12-15`, `P2.reversed_at == Some(now)`, `P2.reversed_by == Some(M1)`; emits `[LoanPaymentReversed { family_id, loan_id, payment_id: P2, source_account_id, amount, principal_portion, reversed_by: M1, occurred_at: now }]`; `P1` becomes the latest non-reversed payment |
-| `LN-29` | `Draft` | `adr:0008` | Defaults; then `P2` already reversed | `reverse_latest_payment_at(P1, ..)` while `P2` is not reversed; then `reverse_latest_payment_at(P2, ..)` after `P2` was reversed | `Err(DomainError::PaymentNotLatest { payment_id: P1 })`; `Err(DomainError::PaymentAlreadyReversed { payment_id: P2 })`; state unchanged |
-| `LN-30` | `Draft` | `adr:0008` | `P2` paid the loan off (`status == PaidOff`, balance `0.00`); separately, a `Paused` loan; separately, a soft-deleted loan | `reverse_latest_payment_at(P2, ..)` | `PaidOff` loan: `status == Active`, balance restored, events `[LoanPaymentReversed]` only. `Paused` loan: reversal succeeds, status stays `Paused`. Deleted loan: `Err(DomainError::LoanDeleted { loan_id })` |
-| `LN-31` | `Draft` | `adr:0009` | **(2a)** `P2` reversed 11 min ago, `reversal_transaction_id IS NULL`, `P2.linked_transaction_id` set | Sweep run; then `debt_events` handles `LoanPaymentReversalLedgerized { family_id, payment_id: P2, reversal_transaction_id: R, .. }` twice | Sweep republishes `LoanPaymentReversed` for `P2`; after the first message `reversal_transaction_id == R`, the second changes nothing; both acknowledged |
+| `LN-28` | `Approved` | `adr:0008` | Defaults, caller `M1` with ledger rights on `P2`'s payer account | `L.reverse_latest_payment_at(P2, M1, now)` | `current_balance == 1000.00 EUR`, `next_payment_date == 2026-12-15`, `P2.reversed_at == Some(now)`, `P2.reversed_by == Some(M1)`; emits `[LoanPaymentReversed { family_id, loan_id, payment_id: P2, source_account_id, amount, principal_portion, reversed_by: M1, occurred_at: now }]`; `P1` becomes the latest non-reversed payment |
+| `LN-29` | `Approved` | `adr:0008` | Defaults; then `P2` already reversed | `reverse_latest_payment_at(P1, ..)` while `P2` is not reversed; then `reverse_latest_payment_at(P2, ..)` after `P2` was reversed | `Err(DomainError::PaymentNotLatest { payment_id: P1 })`; `Err(DomainError::PaymentAlreadyReversed { payment_id: P2 })`; state unchanged |
+| `LN-30` | `Approved` | `adr:0008` | `P2` paid the loan off (`status == PaidOff`, balance `0.00`); separately, a `Paused` loan; separately, a soft-deleted loan | `reverse_latest_payment_at(P2, ..)` | `PaidOff` loan: `status == Active`, balance restored, events `[LoanPaymentReversed]` only. `Paused` loan: reversal succeeds, status stays `Paused`. Deleted loan: `Err(DomainError::LoanDeleted { loan_id })` |
+| `LN-31` | `Approved` | `adr:0009` | **(2a)** `P2` reversed 11 min ago, `reversal_transaction_id IS NULL`, `P2.linked_transaction_id` set | Sweep run; then `debt_events` handles `LoanPaymentReversalLedgerized { family_id, payment_id: P2, reversal_transaction_id: R, .. }` twice | Sweep republishes `LoanPaymentReversed` for `P2`; after the first message `reversal_transaction_id == R`, the second changes nothing; both acknowledged |
 
 ### Payoff engine (slice B7)
 

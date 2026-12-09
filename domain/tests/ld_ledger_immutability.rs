@@ -3945,3 +3945,109 @@ fn ld_28_record_loan_payment_rejects_deleted_payer_and_currency_mismatch() -> Re
     );
     Ok(())
 }
+
+// ─── LD-31 & LD-32: Standalone LoanPayment reversal ──────────────────────────
+
+#[test]
+fn ld_31_reverse_loan_payment_creates_standalone_reversal_and_emits_reversal_ledgerized()
+-> Result<(), DomainError> {
+    let family_id = FamilyId::new_v4();
+    let payment_id = LoanPaymentId::now_v7();
+    let recorded_by = MemberId::new_v4();
+    let reversed_by = MemberId::new_v4();
+    let source_account = account_with_currency(recorded_by, AccountKind::BankAccount, "EUR")?;
+    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+    let amount = PositiveMoney::new(Decimal::new(25_000, 2), currency("EUR")?)?;
+    let t_record = Utc::now().trunc_subsecs(6);
+    let t_rev = t_record + Duration::minutes(5);
+
+    let (orig, _) = Transaction::record_loan_payment_at(
+        RecordLoanPaymentTxParams {
+            family_id,
+            payment_id,
+            recorded_by,
+            source_account: &source_account,
+            paid_at,
+            amount: amount.clone(),
+            description: Some(TransactionDescription::try_new("Mortgage")?),
+        },
+        t_record,
+    )?;
+
+    let (reversal, events) =
+        Transaction::reverse_loan_payment_at(&orig, false, payment_id, reversed_by, t_rev)?;
+
+    assert_eq!(reversal.kind(), TransactionKind::Reversal);
+    assert_eq!(reversal.source_account_id(), None);
+    assert_eq!(
+        reversal.destination_account_id(),
+        Some(source_account.account_id)
+    );
+    assert_eq!(reversal.amount(), &amount);
+    assert_eq!(reversal.amendment_of_id(), Some(orig.id()));
+    assert_eq!(
+        reversal.idempotency_key(),
+        derive_reversal_idempotency_key(family_id, payment_id.into_inner())
+    );
+    assert_eq!(reversal.occurred_at(), orig.occurred_at());
+    assert_eq!(reversal.created_at(), t_rev);
+    assert_eq!(
+        events,
+        vec![DomainEvent::LoanPaymentReversalLedgerized {
+            family_id,
+            payment_id,
+            reversal_transaction_id: reversal.id(),
+            amendment_of_id: orig.id(),
+            source_account_id: None,
+            destination_account_id: Some(source_account.account_id),
+            amount,
+            original_occurred_at: orig.occurred_at(),
+            reversed_by,
+            occurred_at: t_rev,
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn ld_32_reverse_loan_payment_guards_already_amended_non_loan_payment_and_keeps_capabilities_locked()
+-> Result<(), DomainError> {
+    let family_id = FamilyId::new_v4();
+    let payment_id = LoanPaymentId::now_v7();
+    let member_id = MemberId::new_v4();
+    let source_account = account_with_currency(member_id, AccountKind::BankAccount, "EUR")?;
+    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+    let amount = PositiveMoney::new(Decimal::new(25_000, 2), currency("EUR")?)?;
+    let now = Utc::now().trunc_subsecs(6);
+
+    let (loan_tx, _) = Transaction::record_loan_payment_at(
+        RecordLoanPaymentTxParams {
+            family_id,
+            payment_id,
+            recorded_by: member_id,
+            source_account: &source_account,
+            paid_at,
+            amount,
+            description: None,
+        },
+        now,
+    )?;
+
+    assert_eq!(
+        Transaction::reverse_loan_payment_at(&loan_tx, true, payment_id, member_id, now),
+        Err(DomainError::TransactionAlreadyAmended {
+            transaction_id: loan_tx.id(),
+        })
+    );
+
+    let expense = sample_expense_tx(base_time(), Uuid::new_v4())?;
+    assert!(matches!(
+        Transaction::reverse_loan_payment_at(&expense, false, payment_id, member_id, now),
+        Err(DomainError::InvariantViolation { .. })
+    ));
+
+    let owner = FamilyActor::new(member_id, Role::Owner, &[]);
+    let caps = loan_tx.capabilities_for(true, &[source_account], owner);
+    assert!(!caps.can_amend && !caps.can_delete);
+    Ok(())
+}

@@ -414,6 +414,51 @@ impl Transaction {
         Ok((transaction, vec![recorded, ledgerized]))
     }
 
+    /// Creates a standalone [`TransactionKind::Reversal`] entry for a reversed `LoanPayment`
+    /// transaction using `Utc::now()` (`LD-31`, `LD-32`).
+    pub fn reverse_loan_payment(
+        original: &Transaction,
+        is_already_amended: bool,
+        payment_id: LoanPaymentId,
+        reversed_by: MemberId,
+    ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
+        Self::reverse_loan_payment_at(
+            original,
+            is_already_amended,
+            payment_id,
+            reversed_by,
+            Utc::now(),
+        )
+    }
+
+    /// Creates a standalone [`TransactionKind::Reversal`] entry for a reversed `LoanPayment`
+    /// transaction at an explicit `now` timestamp (`LD-31`, `LD-32`).
+    pub fn reverse_loan_payment_at(
+        original: &Transaction,
+        is_already_amended: bool,
+        payment_id: LoanPaymentId,
+        reversed_by: MemberId,
+        now: DateTime<Utc>,
+    ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
+        guard_loan_payment_reversal(original, is_already_amended, payment_id)?;
+        let created_at = normalize_timestamp(now);
+        let reversal = build_reversal_transaction(
+            TransactionId::now_v7(),
+            original,
+            reversed_by,
+            payment_id.into_inner(),
+            created_at,
+        );
+        let event = build_loan_payment_reversal_ledgerized_event(
+            original,
+            &reversal,
+            payment_id,
+            reversed_by,
+            created_at,
+        );
+        Ok((reversal, vec![event]))
+    }
+
     /// Amends an active, un-amended non-reversal transaction using `Utc::now()` as `created_at`
     /// (`LD-13`–`LD-15`, `LD-17`).
     pub fn amend(
@@ -1036,6 +1081,57 @@ fn validate_currency(expected: &CurrencyCode, actual: &CurrencyCode) -> Result<(
         });
     }
     Ok(())
+}
+
+fn guard_loan_payment_reversal(
+    original: &Transaction,
+    is_already_amended: bool,
+    payment_id: LoanPaymentId,
+) -> Result<(), DomainError> {
+    if original.kind != TransactionKind::LoanPayment {
+        return Err(DomainError::InvariantViolation {
+            message: "Only loan_payment transactions can be reversed via reverse_loan_payment_at"
+                .to_owned(),
+        });
+    }
+    if original.deleted_at.is_some() {
+        return Err(DomainError::TransactionDeleted {
+            transaction_id: original.id,
+        });
+    }
+    if is_already_amended {
+        return Err(DomainError::TransactionAlreadyAmended {
+            transaction_id: original.id,
+        });
+    }
+    if original.idempotency_key != payment_id.into_inner() {
+        return Err(DomainError::InvariantViolation {
+            message: "payment_id does not match loan_payment transaction idempotency_key"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn build_loan_payment_reversal_ledgerized_event(
+    original: &Transaction,
+    reversal: &Transaction,
+    payment_id: LoanPaymentId,
+    reversed_by: MemberId,
+    created_at: DateTime<Utc>,
+) -> DomainEvent {
+    DomainEvent::LoanPaymentReversalLedgerized {
+        family_id: original.family_id,
+        payment_id,
+        reversal_transaction_id: reversal.id,
+        amendment_of_id: original.id,
+        source_account_id: reversal.source_account_id,
+        destination_account_id: reversal.destination_account_id,
+        amount: reversal.amount.clone(),
+        original_occurred_at: original.occurred_at,
+        reversed_by,
+        occurred_at: created_at,
+    }
 }
 
 fn mint_ordered_transaction_ids() -> (TransactionId, TransactionId) {

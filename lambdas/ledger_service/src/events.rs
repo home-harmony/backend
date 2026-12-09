@@ -8,9 +8,9 @@ use domain::{
     errors::DomainError,
     events::DomainEvent,
     ledger::{
-        RecordLoanPaymentTxParams, RecordOutcome, Transaction, TransactionDescription,
-        TransactionIdempotencyPayload, TransactionKind, TransactionRepository,
-        loan_payment_occurred_at,
+        RecordLoanPaymentTxParams, RecordOutcome, ReverseLoanPaymentOutcome, Transaction,
+        TransactionDescription, TransactionIdempotencyPayload, TransactionKind,
+        TransactionRepository, loan_payment_occurred_at,
     },
     shared_kernel::{AccountId, EventPublisher, FamilyId, LoanPaymentId, MemberId, PositiveMoney},
 };
@@ -40,32 +40,67 @@ where
 {
     /// Processes one [`DomainEvent`]; unrelated events are acknowledged without action.
     pub async fn handle_event(&self, event: &DomainEvent) -> Result<(), DomainError> {
-        let DomainEvent::LoanPaymentRecorded {
-            family_id,
-            loan_name,
-            payment_id,
-            recorded_by,
-            source_account_id,
-            paid_at,
-            amount,
-            ..
-        } = event
-        else {
-            return Ok(());
-        };
+        match event {
+            DomainEvent::LoanPaymentRecorded {
+                family_id,
+                loan_name,
+                payment_id,
+                recorded_by,
+                source_account_id,
+                paid_at,
+                amount,
+                ..
+            } => {
+                let description = Some(TransactionDescription::try_new(loan_name.as_str())?);
+                let input = RecordedPaymentEvent {
+                    family_id: *family_id,
+                    payment_id: *payment_id,
+                    recorded_by: *recorded_by,
+                    source_account_id: *source_account_id,
+                    paid_at: *paid_at,
+                    amount,
+                    description,
+                };
+                self.handle_recorded(&input).await
+            }
+            DomainEvent::LoanPaymentReversed {
+                family_id,
+                payment_id,
+                reversed_by,
+                ..
+            } => {
+                self.handle_reversed(*family_id, *payment_id, *reversed_by)
+                    .await
+            }
+            _ => Ok(()),
+        }
+    }
 
-        let description = Some(TransactionDescription::try_new(loan_name.as_str())?);
-        let input = RecordedPaymentEvent {
-            family_id: *family_id,
-            payment_id: *payment_id,
-            recorded_by: *recorded_by,
-            source_account_id: *source_account_id,
-            paid_at: *paid_at,
-            amount,
-            description,
-        };
-        let (outcome, created_events) = self.persist_payment_transaction(&input).await?;
-        self.publish_outcome(*family_id, *payment_id, outcome, &created_events)
+    async fn handle_recorded(&self, input: &RecordedPaymentEvent<'_>) -> Result<(), DomainError> {
+        let (outcome, created_events) = self.persist_payment_transaction(input).await?;
+        self.publish_outcome(input.family_id, input.payment_id, outcome, &created_events)
+            .await
+    }
+
+    async fn handle_reversed(
+        &self,
+        family_id: FamilyId,
+        payment_id: LoanPaymentId,
+        reversed_by: MemberId,
+    ) -> Result<(), DomainError> {
+        let (outcome, created_events) = self
+            .transactions
+            .reverse_loan_payment(family_id, payment_id, |orig, amended| {
+                Transaction::reverse_loan_payment_at(
+                    orig,
+                    amended,
+                    payment_id,
+                    reversed_by,
+                    self.now,
+                )
+            })
+            .await?;
+        self.publish_reversal_outcome(family_id, payment_id, outcome, &created_events)
             .await
     }
 
@@ -135,6 +170,39 @@ where
             }
         }
     }
+
+    async fn publish_reversal_outcome(
+        &self,
+        family_id: FamilyId,
+        payment_id: LoanPaymentId,
+        outcome: ReverseLoanPaymentOutcome,
+        created_events: &[DomainEvent],
+    ) -> Result<(), DomainError> {
+        match outcome {
+            ReverseLoanPaymentOutcome::Created(tx) => {
+                info!(%family_id, %payment_id, reversal_transaction_id = %tx.id(), "ledgerized loan payment reversal");
+                self.publisher.publish(created_events).await
+            }
+            ReverseLoanPaymentOutcome::Replayed(existing) => {
+                info!(
+                    %family_id,
+                    %payment_id,
+                    reversal_transaction_id = %existing.id(),
+                    "re-publishing LoanPaymentReversalLedgerized on duplicate delivery"
+                );
+                let event = build_replayed_reversal_event(&existing, payment_id, self.now)?;
+                self.publisher.publish(&[event]).await
+            }
+            ReverseLoanPaymentOutcome::OriginalNotLedgerized => {
+                info!(
+                    %family_id,
+                    %payment_id,
+                    "original loan payment not yet ledgerized; acknowledging reversal for sweep retry"
+                );
+                Ok(())
+            }
+        }
+    }
 }
 
 impl<T, P> EventHandler for LedgerEventConsumer<'_, T, P>
@@ -164,6 +232,33 @@ where
         now,
     };
     consumer::consume_batch(&handler, &event.records).await
+}
+
+fn build_replayed_reversal_event(
+    existing: &Transaction,
+    payment_id: LoanPaymentId,
+    now: DateTime<Utc>,
+) -> Result<DomainEvent, DomainError> {
+    let amendment_of_id = existing
+        .amendment_of_id()
+        .ok_or_else(|| DomainError::Internal {
+            message: format!(
+                "Reversal transaction {} missing amendment_of_id",
+                existing.id()
+            ),
+        })?;
+    Ok(DomainEvent::LoanPaymentReversalLedgerized {
+        family_id: existing.family_id(),
+        payment_id,
+        reversal_transaction_id: existing.id(),
+        amendment_of_id,
+        source_account_id: existing.source_account_id(),
+        destination_account_id: existing.destination_account_id(),
+        amount: existing.amount().clone(),
+        original_occurred_at: existing.occurred_at(),
+        reversed_by: existing.recorded_by(),
+        occurred_at: now.trunc_subsecs(6),
+    })
 }
 
 fn build_expected_payload(input: &RecordedPaymentEvent<'_>) -> TransactionIdempotencyPayload {

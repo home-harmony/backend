@@ -21,8 +21,9 @@ use domain::{
 };
 
 use super::loan_payment_sql::{
-    RecordPaymentAttempt, attempt_link_payment_transaction, attempt_record_payment,
-    fetch_payments_keyset, fetch_pending_ledgerization,
+    RecordPaymentAttempt, attempt_link_payment_reversal_transaction,
+    attempt_link_payment_transaction, attempt_record_payment, attempt_reverse_payment,
+    fetch_payments_keyset, fetch_pending_ledgerization, fetch_pending_reversal_ledgerization,
 };
 
 const FIND_BY_ID_SQL: &str = "\
@@ -291,6 +292,56 @@ impl LoanRepository for DsqlLoanRepository {
     ) -> Result<Vec<PendingLedgerizationPayment>, DomainError> {
         fetch_pending_ledgerization(&self.pool, created_before, limit).await
     }
+
+    async fn reverse_payment<F>(
+        &self,
+        family_id: FamilyId,
+        loan_id: LoanId,
+        payment_id: LoanPaymentId,
+        op: F,
+    ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(
+                &mut Loan,
+                &mut LoanPayment,
+                Option<LoanPaymentId>,
+                &AccountAccess,
+            ) -> Result<Vec<DomainEvent>, DomainError>
+            + Send
+            + Sync,
+    {
+        retry_on_occ(&self.occ_config, || {
+            attempt_reverse_payment(&self.pool, family_id, loan_id, payment_id, &op)
+        })
+        .await
+        .map_err(|err| internal_err("Failed to reverse LoanPayment", err))?
+    }
+
+    async fn link_payment_reversal_transaction(
+        &self,
+        family_id: FamilyId,
+        payment_id: LoanPaymentId,
+        reversal_transaction_id: TransactionId,
+    ) -> Result<(), DomainError> {
+        retry_on_occ(&self.occ_config, || {
+            attempt_link_payment_reversal_transaction(
+                &self.pool,
+                family_id,
+                payment_id,
+                reversal_transaction_id,
+            )
+        })
+        .await
+        .map_err(|err| internal_err("Failed to link reversal transaction to LoanPayment", err))
+    }
+
+    async fn find_pending_reversal_ledgerization(
+        &self,
+        reversed_before: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<Vec<LoanPayment>, DomainError> {
+        fetch_pending_reversal_ledgerization(&self.pool, reversed_before, limit).await
+    }
 }
 
 fn reconstitute_loan_with_kind(row: LoanWithKindRow) -> Result<LoanWithKind, DomainError> {
@@ -546,7 +597,7 @@ pub(super) async fn update_loan_row(
     Ok(())
 }
 
-async fn finish_tx<T>(
+pub(super) async fn finish_tx<T>(
     tx: Transaction<'_, Postgres>,
     result: Result<T, TxFailure>,
 ) -> Result<Result<T, DomainError>, sqlx::Error> {

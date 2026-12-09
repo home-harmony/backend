@@ -37,12 +37,13 @@ use domain::{
         AccountAccess, AmendOutcome, AmendedPair, Category, CategoryIcon, CategoryKind,
         CategoryName, CategoryParams, CategoryRepository, CreateCategoryParams, ExchangeRateReader,
         FamilyCurrencyReader, ListedTransaction, MutationTargetState, RecordOutcome,
-        RecordTransactionContext, Transaction, TransactionIdempotencyPayload, TransactionKind,
-        TransactionListFilter, TransactionRepository, derive_reversal_idempotency_key,
+        RecordTransactionContext, ReverseLoanPaymentOutcome, Transaction,
+        TransactionIdempotencyPayload, TransactionKind, TransactionListFilter,
+        TransactionRepository, derive_reversal_idempotency_key,
     },
     shared_kernel::{
         AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, GuestPermission, HexColor,
-        MemberId, Role, TransactionId, Updated, UserId,
+        LoanPaymentId, MemberId, Role, TransactionId, Updated, UserId,
     },
 };
 use infrastructure::events::SpyPublisher;
@@ -585,6 +586,41 @@ impl TransactionRepository for InMemoryTransactionRepo {
         self.check_fail_write()?;
         guard[idx] = working;
         Ok(events)
+    }
+
+    async fn reverse_loan_payment<F>(
+        &self,
+        family_id: FamilyId,
+        payment_id: LoanPaymentId,
+        build: F,
+    ) -> Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(&Transaction, bool) -> Result<(Transaction, Vec<DomainEvent>), DomainError>
+            + Send
+            + Sync,
+    {
+        self.check_fail_all()?;
+        let reversal_key = derive_reversal_idempotency_key(family_id, payment_id.into_inner());
+        let mut guard = self.transactions.lock().await;
+        if let Some(existing) = guard
+            .iter()
+            .find(|t| t.family_id() == family_id && t.idempotency_key() == reversal_key)
+            .cloned()
+        {
+            return Ok((ReverseLoanPaymentOutcome::Replayed(existing), Vec::new()));
+        }
+        let Some(original) = guard
+            .iter()
+            .find(|t| t.family_id() == family_id && t.idempotency_key() == payment_id.into_inner())
+            .cloned()
+        else {
+            return Ok((ReverseLoanPaymentOutcome::OriginalNotLedgerized, Vec::new()));
+        };
+        let is_already_amended = has_active_amendment(&guard, &original);
+        let (reversal, events) = build(&original, is_already_amended)?;
+        self.check_fail_write()?;
+        guard.push(reversal.clone());
+        Ok((ReverseLoanPaymentOutcome::Created(reversal), events))
     }
 }
 

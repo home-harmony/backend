@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tracing::info;
 
 use domain::{
-    debt::{LoanRepository, PendingLedgerizationPayment},
+    debt::{LoanPayment, LoanRepository, PendingLedgerizationPayment},
     errors::DomainError,
     events::DomainEvent,
     shared_kernel::{EventPublisher, LoanPaymentId},
@@ -51,12 +51,13 @@ pub enum JobKind {
     ReconciliationSweep,
 }
 
-/// Summary returned by [`run_reconciliation_sweep`] for observability and testing (`LN-21`).
+/// Summary returned by [`run_reconciliation_sweep`] for observability and testing (`LN-21`, `LN-31`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SweepReport {
     pub pending_count: usize,
     pub stale_count: usize,
     pub republished_payment_ids: Vec<LoanPaymentId>,
+    pub republished_reversal_payment_ids: Vec<LoanPaymentId>,
 }
 
 impl<R> DebtEventConsumer<'_, R>
@@ -65,19 +66,33 @@ where
 {
     /// Processes one [`DomainEvent`]; unrelated events are acknowledged without action.
     pub async fn handle_event(&self, event: &DomainEvent) -> Result<(), DomainError> {
-        let DomainEvent::LoanPaymentLedgerized {
-            family_id,
-            payment_id,
-            transaction_id,
-            ..
-        } = event
-        else {
-            return Ok(());
-        };
-
-        self.loans
-            .link_payment_transaction(*family_id, *payment_id, *transaction_id)
-            .await
+        match event {
+            DomainEvent::LoanPaymentLedgerized {
+                family_id,
+                payment_id,
+                transaction_id,
+                ..
+            } => {
+                self.loans
+                    .link_payment_transaction(*family_id, *payment_id, *transaction_id)
+                    .await
+            }
+            DomainEvent::LoanPaymentReversalLedgerized {
+                family_id,
+                payment_id,
+                reversal_transaction_id,
+                ..
+            } => {
+                self.loans
+                    .link_payment_reversal_transaction(
+                        *family_id,
+                        *payment_id,
+                        *reversal_transaction_id,
+                    )
+                    .await
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -124,6 +139,7 @@ where
                 "pending_count": report.pending_count,
                 "stale_count": report.stale_count,
                 "republished_payment_ids": report.republished_payment_ids,
+                "republished_reversal_payment_ids": report.republished_reversal_payment_ids,
             }))
         }
     }
@@ -153,12 +169,12 @@ where
     let pending = loans
         .find_pending_ledgerization(cutoff, SWEEP_SCAN_LIMIT)
         .await?;
-    let report = build_sweep_report(&pending, now);
-    if !pending.is_empty() {
-        let events: Vec<DomainEvent> = pending
-            .iter()
-            .map(PendingLedgerizationPayment::to_recorded_event)
-            .collect();
+    let pending_reversals = loans
+        .find_pending_reversal_ledgerization(cutoff, SWEEP_SCAN_LIMIT)
+        .await?;
+    let report = build_sweep_report(&pending, &pending_reversals, now);
+    let events = collect_sweep_events(&pending, &pending_reversals);
+    if !events.is_empty() {
         publisher.publish(&events).await?;
     }
     emit_sweep_metrics(&report, now);
@@ -170,17 +186,44 @@ where
     Ok(report)
 }
 
-fn build_sweep_report(pending: &[PendingLedgerizationPayment], now: DateTime<Utc>) -> SweepReport {
+fn collect_sweep_events(
+    pending: &[PendingLedgerizationPayment],
+    pending_reversals: &[LoanPayment],
+) -> Vec<DomainEvent> {
+    pending
+        .iter()
+        .map(PendingLedgerizationPayment::to_recorded_event)
+        .chain(
+            pending_reversals
+                .iter()
+                .filter_map(LoanPayment::to_reversed_event),
+        )
+        .collect()
+}
+
+fn build_sweep_report(
+    pending: &[PendingLedgerizationPayment],
+    pending_reversals: &[LoanPayment],
+    now: DateTime<Utc>,
+) -> SweepReport {
     let stale_cutoff = TimeDelta::hours(STALE_THRESHOLD_HOURS);
-    let stale_count = pending
+    let stale_payments = pending
         .iter()
         .filter(|entry| now.signed_duration_since(entry.payment.created_at()) > stale_cutoff)
         .count();
-    let republished_payment_ids = pending.iter().map(|entry| entry.payment.id()).collect();
+    let stale_reversals = pending_reversals
+        .iter()
+        .filter(|payment| {
+            payment
+                .reversed_at()
+                .is_some_and(|ts| now.signed_duration_since(ts) > stale_cutoff)
+        })
+        .count();
     SweepReport {
-        pending_count: pending.len(),
-        stale_count,
-        republished_payment_ids,
+        pending_count: pending.len() + pending_reversals.len(),
+        stale_count: stale_payments + stale_reversals,
+        republished_payment_ids: pending.iter().map(|entry| entry.payment.id()).collect(),
+        republished_reversal_payment_ids: pending_reversals.iter().map(LoanPayment::id).collect(),
     }
 }
 

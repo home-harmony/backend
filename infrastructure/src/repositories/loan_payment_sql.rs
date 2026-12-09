@@ -20,8 +20,8 @@ use domain::{
 };
 
 use super::loan_repository::{
-    LoanRow, SELECT_FOR_UPDATE_SQL, TxFailure, internal_err, parse_non_negative, parse_positive,
-    reconstitute_loan, update_loan_row,
+    LoanRow, SELECT_FOR_UPDATE_SQL, TxFailure, finish_tx, internal_err, parse_non_negative,
+    parse_positive, reconstitute_loan, update_loan_row,
 };
 
 const PG_UNIQUE_VIOLATION: &str = "23505";
@@ -90,6 +90,44 @@ const FIND_PENDING_LEDGERIZATION_SQL: &str = "\
     JOIN debt_loans l ON l.family_id = p.family_id AND l.id = p.loan_id \
     WHERE p.linked_transaction_id IS NULL AND p.created_at <= $1 \
     ORDER BY p.created_at ASC, p.id ASC \
+    LIMIT $2";
+
+const SELECT_PAYMENT_BY_ID_SQL: &str = "\
+    SELECT id, loan_id, family_id, paid_at, amount_value, amount_currency, \
+           principal_portion, interest_portion, remaining_balance, linked_transaction_id, \
+           created_at, idempotency_key, source_account_id, recorded_by, \
+           prev_next_payment_date, reversed_at, reversed_by, reversal_transaction_id \
+    FROM debt_loan_payments \
+    WHERE family_id = $1 AND loan_id = $2 AND id = $3";
+
+const SELECT_LATEST_NON_REVERSED_ID_SQL: &str = "\
+    SELECT id \
+    FROM debt_loan_payments \
+    WHERE family_id = $1 AND loan_id = $2 AND reversed_at IS NULL \
+    ORDER BY created_at DESC, id DESC \
+    LIMIT 1";
+
+const MARK_PAYMENT_REVERSED_SQL: &str = "\
+    UPDATE debt_loan_payments \
+    SET reversed_at = $4, reversed_by = $5 \
+    WHERE family_id = $1 AND loan_id = $2 AND id = $3 AND reversed_at IS NULL";
+
+const LINK_PAYMENT_REVERSAL_TRANSACTION_SQL: &str = "\
+    UPDATE debt_loan_payments \
+    SET reversal_transaction_id = $3 \
+    WHERE family_id = $1 AND id = $2 AND reversal_transaction_id IS NULL";
+
+const FIND_PENDING_REVERSAL_LEDGERIZATION_SQL: &str = "\
+    SELECT id, loan_id, family_id, paid_at, amount_value, amount_currency, \
+           principal_portion, interest_portion, remaining_balance, linked_transaction_id, \
+           created_at, idempotency_key, source_account_id, recorded_by, \
+           prev_next_payment_date, reversed_at, reversed_by, reversal_transaction_id \
+    FROM debt_loan_payments \
+    WHERE reversed_at IS NOT NULL \
+      AND linked_transaction_id IS NOT NULL \
+      AND reversal_transaction_id IS NULL \
+      AND reversed_at <= $1 \
+    ORDER BY reversed_at ASC, id ASC \
     LIMIT $2";
 
 pub(super) struct RecordPaymentAttempt<'a> {
@@ -165,6 +203,26 @@ where
     let mut tx = pool.begin().await?;
     let result = run_record_payment(&mut tx, params, op).await;
     finish_record_payment_tx(pool, tx, params, result).await
+}
+
+pub(super) async fn attempt_reverse_payment<F>(
+    pool: &PgPool,
+    family_id: FamilyId,
+    loan_id: LoanId,
+    payment_id: LoanPaymentId,
+    op: &F,
+) -> Result<Result<(LoanPayment, Vec<DomainEvent>), DomainError>, sqlx::Error>
+where
+    F: Fn(
+        &mut Loan,
+        &mut LoanPayment,
+        Option<LoanPaymentId>,
+        &AccountAccess,
+    ) -> Result<Vec<DomainEvent>, DomainError>,
+{
+    let mut tx = pool.begin().await?;
+    let result = run_reverse_payment(&mut tx, family_id, loan_id, payment_id, op).await;
+    finish_tx(tx, result).await
 }
 
 pub(super) async fn fetch_payments_keyset(
@@ -248,6 +306,127 @@ pub(super) async fn fetch_pending_ledgerization(
         .map_err(|err| internal_err("Failed to commit read-only pending payments tx", err))?;
 
     rows.into_iter().map(reconstitute_pending_payment).collect()
+}
+
+pub(super) async fn attempt_link_payment_reversal_transaction(
+    pool: &PgPool,
+    family_id: FamilyId,
+    payment_id: LoanPaymentId,
+    reversal_transaction_id: TransactionId,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(LINK_PAYMENT_REVERSAL_TRANSACTION_SQL)
+        .bind(family_id.into_inner())
+        .bind(payment_id.into_inner())
+        .bind(reversal_transaction_id.into_inner())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(super) async fn fetch_pending_reversal_ledgerization(
+    pool: &PgPool,
+    reversed_before: DateTime<Utc>,
+    limit: u32,
+) -> Result<Vec<LoanPayment>, DomainError> {
+    let mut tx = pool
+        .begin_with("BEGIN READ ONLY")
+        .await
+        .map_err(|err| internal_err("Failed to begin read-only pending reversals tx", err))?;
+
+    let clamped = i64::from(limit.clamp(1, MAX_PENDING_SCAN_LIMIT));
+    let rows = sqlx::query_as::<_, LoanPaymentRow>(FIND_PENDING_REVERSAL_LEDGERIZATION_SQL)
+        .bind(reversed_before)
+        .bind(clamped)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|err| internal_err("Failed to query pending reversal payments", err))?;
+
+    tx.commit()
+        .await
+        .map_err(|err| internal_err("Failed to commit read-only pending reversals tx", err))?;
+
+    rows.into_iter().map(reconstitute_loan_payment).collect()
+}
+
+async fn run_reverse_payment<F>(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    loan_id: LoanId,
+    payment_id: LoanPaymentId,
+    op: &F,
+) -> Result<(LoanPayment, Vec<DomainEvent>), TxFailure>
+where
+    F: Fn(
+        &mut Loan,
+        &mut LoanPayment,
+        Option<LoanPaymentId>,
+        &AccountAccess,
+    ) -> Result<Vec<DomainEvent>, DomainError>,
+{
+    let mut loan = lock_loan(conn, family_id, loan_id).await?;
+    let mut payment = fetch_payment_by_id(conn, family_id, loan_id, payment_id).await?;
+    let latest_id = fetch_latest_non_reversed_id(conn, family_id, loan_id).await?;
+    let payer_account = lock_payer_account(conn, family_id, payment.source_account_id()).await?;
+    let events = op(&mut loan, &mut payment, latest_id, &payer_account)?;
+    update_loan_row(conn, family_id, &loan).await?;
+    mark_payment_reversed_row(conn, family_id, &payment).await?;
+    Ok((payment, events))
+}
+
+async fn fetch_payment_by_id(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    loan_id: LoanId,
+    payment_id: LoanPaymentId,
+) -> Result<LoanPayment, TxFailure> {
+    let row = sqlx::query_as::<_, LoanPaymentRow>(SELECT_PAYMENT_BY_ID_SQL)
+        .bind(family_id.into_inner())
+        .bind(loan_id.into_inner())
+        .bind(payment_id.into_inner())
+        .fetch_optional(conn)
+        .await?
+        .ok_or(DomainError::LoanPaymentNotFound { payment_id })?;
+    Ok(reconstitute_loan_payment(row)?)
+}
+
+async fn fetch_latest_non_reversed_id(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    loan_id: LoanId,
+) -> Result<Option<LoanPaymentId>, TxFailure> {
+    let raw = sqlx::query_scalar::<_, Uuid>(SELECT_LATEST_NON_REVERSED_ID_SQL)
+        .bind(family_id.into_inner())
+        .bind(loan_id.into_inner())
+        .fetch_optional(conn)
+        .await?;
+    raw.map(|id| {
+        LoanPaymentId::try_from_uuid(id)
+            .map_err(|err| TxFailure::Domain(internal_err("Invalid latest payment id", err)))
+    })
+    .transpose()
+}
+
+async fn mark_payment_reversed_row(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    payment: &LoanPayment,
+) -> Result<(), TxFailure> {
+    let result = sqlx::query(MARK_PAYMENT_REVERSED_SQL)
+        .bind(family_id.into_inner())
+        .bind(payment.loan_id().into_inner())
+        .bind(payment.id().into_inner())
+        .bind(payment.reversed_at())
+        .bind(payment.reversed_by().map(MemberId::into_inner))
+        .execute(conn)
+        .await?;
+    if result.rows_affected() != 1 {
+        return Err(TxFailure::Domain(DomainError::Internal {
+            message: "Loan payment reversal update affected zero rows".to_owned(),
+        }));
+    }
+    Ok(())
 }
 
 async fn run_record_payment<F>(

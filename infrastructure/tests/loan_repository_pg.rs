@@ -447,6 +447,94 @@ async fn concurrent_payments_on_same_loan_serialize_under_occ_with_exact_balance
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn reverse_payment_pg_enforces_lifo_latest_reopens_paid_off_and_links_reversal() -> Result<()>
+{
+    let (_container, pool) = start_migrated_postgres().await?;
+    let (fam_repo, kind_repo, loan_repo) = repos(&pool);
+    let acct_repo = DsqlPaymentAccountRepository::new(pool.clone());
+    let (fid, owner) = seed_family(&fam_repo, "PG Reversal Family").await?;
+    let sys = system_mortgage(&kind_repo, fid).await?;
+    let loan = insert_sample_loan(&loan_repo, fid, owner, &sys, "Auto Loan", 0).await?;
+    let acct = seed_eur_account(&acct_repo, fid, owner, "Main").await?;
+
+    // P1 recorded first (later paid_at), P2 recorded second (backdated paid_at, pays off remaining balance) ->
+    // LIFO ordering by (created_at, id) must select P2 as latest non-reversed!
+    let (p1_out, _) = try_pg_payment(
+        &loan_repo,
+        fid,
+        loan.id(),
+        owner,
+        acct.id(),
+        dec(260_000, 2),
+        dec(250_000, 2),
+        dec(10_000, 2),
+        d(2027, 1, 15),
+        Uuid::new_v4(),
+    )
+    .await?;
+    let p1 = match p1_out {
+        RecordLoanPaymentOutcome::Created(p) | RecordLoanPaymentOutcome::Replayed(p) => p,
+    };
+    let (p2_out, _) = try_pg_payment(
+        &loan_repo,
+        fid,
+        loan.id(),
+        owner,
+        acct.id(),
+        dec(510_000, 2),
+        dec(500_000, 2),
+        dec(10_000, 2),
+        d(2026, 12, 10),
+        Uuid::new_v4(),
+    )
+    .await?;
+    let p2 = match p2_out {
+        RecordLoanPaymentOutcome::Created(p) | RecordLoanPaymentOutcome::Replayed(p) => p,
+    };
+    assert_eq!(
+        repo_reloaded(&pool, fid, loan.id()).await?.loan.status(),
+        LoanStatus::PaidOff
+    );
+
+    // P1 fails with PaymentNotLatest.
+    let err_p1 = loan_repo
+        .reverse_payment(fid, loan.id(), p1.id(), move |l, p, latest, payer| {
+            l.reverse_latest_payment(owner, p, latest, payer)
+        })
+        .await;
+    assert_eq!(
+        err_p1,
+        Err(DomainError::PaymentNotLatest {
+            payment_id: p1.id()
+        })
+    );
+
+    // Reversing P2 reopens loan to Active and restores balance = 2500.00.
+    let (rev_p2, _) = loan_repo
+        .reverse_payment(fid, loan.id(), p2.id(), move |l, p, latest, payer| {
+            l.reverse_latest_payment(owner, p, latest, payer)
+        })
+        .await?;
+    assert!(rev_p2.reversed_at().is_some());
+    let reloaded = repo_reloaded(&pool, fid, loan.id()).await?;
+    assert_eq!(reloaded.loan.status(), LoanStatus::Active);
+    assert_eq!(reloaded.loan.current_balance().amount(), dec(500_000, 2));
+
+    // Pending reversal query & idempotent link update.
+    sqlx::query("UPDATE debt_loan_payments SET linked_transaction_id = $2 WHERE id = $1")
+        .bind(p2.id().into_inner())
+        .bind(domain::shared_kernel::TransactionId::now_v7().into_inner())
+        .execute(&pool)
+        .await?;
+    let pending = loan_repo
+        .find_pending_reversal_ledgerization(Utc::now() + Duration::minutes(1), 50)
+        .await?;
+    assert!(pending.iter().any(|p| p.id() == p2.id()));
+    Ok(())
+}
+
 fn repos(
     pool: &PgPool,
 ) -> (

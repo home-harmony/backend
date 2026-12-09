@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use crate::{
     errors::DomainError,
+    events::DomainEvent,
     shared_kernel::{
         authz::FamilyActor,
         ids::{AccountId, FamilyId, LoanId, LoanPaymentId, MemberId, TransactionId},
@@ -140,6 +141,35 @@ impl LoanPayment {
         Err(DomainError::IdempotencyConflict {
             idempotency_key: self.idempotency_key,
         })
+    }
+
+    pub(super) fn mark_reversed(&mut self, reversed_at: DateTime<Utc>, reversed_by: MemberId) {
+        self.reversed_at = Some(reversed_at);
+        self.reversed_by = Some(reversed_by);
+    }
+
+    /// Builds [`DomainEvent::LoanPaymentReversed`] when this payment has been reversed (`LN-31`).
+    #[must_use]
+    pub fn to_reversed_event(&self) -> Option<DomainEvent> {
+        let (Some(reversed_at), Some(reversed_by)) = (self.reversed_at, self.reversed_by) else {
+            return None;
+        };
+        Some(DomainEvent::LoanPaymentReversed {
+            family_id: self.family_id,
+            loan_id: self.loan_id,
+            payment_id: self.id,
+            source_account_id: self.source_account_id,
+            amount: self.amount.clone(),
+            principal_portion: self.principal_portion.clone(),
+            reversed_by,
+            occurred_at: reversed_at,
+        })
+    }
+
+    /// Returns `true` once a payment has been reversed (`LN-28`, `LN-29`).
+    #[must_use]
+    pub const fn is_reversed(&self) -> bool {
+        self.reversed_at.is_some()
     }
 
     /// Returns `true` once `debt_events` has linked the asynchronous ledger row.

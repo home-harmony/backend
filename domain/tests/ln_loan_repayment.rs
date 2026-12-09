@@ -1016,6 +1016,252 @@ fn ln_46_suggested_split_computes_half_even_interest_excess_and_currency_check()
     assert_eq!(odd_split.principal_portion.amount(), dec!(47.22));
 }
 
+#[test]
+fn ln_28_reverse_latest_payment_restores_balance_date_and_emits_event() {
+    let eur = CurrencyCode::try_new("EUR").unwrap();
+    let kind = system_kind().unwrap();
+    let owner = actor(Role::Owner);
+    let m1 = FamilyActor::new(
+        MemberId::new_v4(),
+        Role::Guest,
+        &[
+            GuestPermission::ViewLoans,
+            GuestPermission::RecordOwnTransactions,
+        ],
+    );
+    let m1_acct = active_eur_account(m1.member_id());
+    let deleted_acct = AccountAccess {
+        is_deleted: true,
+        ..active_eur_account(m1.member_id())
+    };
+    let t1 = base_time();
+    let t2 = t1 + Duration::minutes(5);
+    let t_rev = t2 + Duration::minutes(10);
+
+    let mut params = sample_loan_params(FamilyId::new_v4(), owner).unwrap();
+    params.current_balance = PositiveMoney::new(dec!(1240.00), eur.clone()).unwrap();
+    params.next_payment_date = d(2026, 11, 15);
+    let (mut loan, _) = Loan::register_at(params, &kind, t1).unwrap();
+
+    let (p1, _) = loan
+        .record_payment_at(
+            payment_params(
+                owner,
+                d(2026, 11, 15),
+                dec!(250.00),
+                dec!(240.00),
+                dec!(10.00),
+                &eur,
+            ),
+            &m1_acct,
+            t1,
+        )
+        .unwrap();
+    assert_eq!(loan.current_balance().amount(), dec!(1000.00));
+    assert_eq!(loan.next_payment_date(), d(2026, 12, 15));
+
+    let (mut p2, _) = loan
+        .record_payment_at(
+            payment_params(
+                owner,
+                d(2026, 12, 15),
+                dec!(250.00),
+                dec!(240.00),
+                dec!(10.00),
+                &eur,
+            ),
+            &m1_acct,
+            t2,
+        )
+        .unwrap();
+    assert_eq!(loan.current_balance().amount(), dec!(760.00));
+    assert_eq!(loan.next_payment_date(), d(2027, 1, 15));
+
+    // Reversing P2 even after payer account was soft-deleted succeeds for authorized M1.
+    let p2_id = p2.id();
+    let events = loan
+        .reverse_latest_payment_at(m1, &mut p2, Some(p2_id), &deleted_acct, t_rev)
+        .unwrap();
+    assert_eq!(loan.current_balance().amount(), dec!(1000.00));
+    assert_eq!(loan.next_payment_date(), d(2026, 12, 15));
+    assert_eq!(p2.reversed_at(), Some(t_rev));
+    assert_eq!(p2.reversed_by(), Some(m1.member_id()));
+    assert_eq!(
+        events,
+        vec![DomainEvent::LoanPaymentReversed {
+            family_id: loan.family_id(),
+            loan_id: loan.id(),
+            payment_id: p2.id(),
+            source_account_id: p2.source_account_id(),
+            amount: p2.amount().clone(),
+            principal_portion: p2.principal_portion().clone(),
+            reversed_by: m1.member_id(),
+            occurred_at: t_rev,
+        }]
+    );
+
+    // P1 is now the latest non-reversed payment and can be reversed next.
+    let mut p1_mut = p1;
+    let p1_id = p1_mut.id();
+    loan.reverse_latest_payment_at(owner, &mut p1_mut, Some(p1_id), &m1_acct, t_rev)
+        .unwrap();
+    assert_eq!(loan.current_balance().amount(), dec!(1240.00));
+    assert_eq!(loan.next_payment_date(), d(2026, 11, 15));
+}
+
+#[test]
+fn ln_29_reverse_rejects_non_latest_and_already_reversed_payments() {
+    let eur = CurrencyCode::try_new("EUR").unwrap();
+    let owner = actor(Role::Owner);
+    let acct = active_eur_account(owner.member_id());
+    let mut loan = default_b3_loan();
+    let t1 = base_time();
+    let t2 = t1 + Duration::minutes(5);
+    let t_rev = t2 + Duration::minutes(10);
+
+    let (mut p1, _) = loan
+        .record_payment_at(
+            payment_params(
+                owner,
+                d(2026, 12, 15),
+                dec!(250.00),
+                dec!(240.00),
+                dec!(10.00),
+                &eur,
+            ),
+            &acct,
+            t1,
+        )
+        .unwrap();
+    let (mut p2, _) = loan
+        .record_payment_at(
+            payment_params(
+                owner,
+                d(2027, 1, 15),
+                dec!(250.00),
+                dec!(240.00),
+                dec!(10.00),
+                &eur,
+            ),
+            &acct,
+            t2,
+        )
+        .unwrap();
+    let bal_before = loan.current_balance().clone();
+    let date_before = loan.next_payment_date();
+
+    assert_eq!(
+        loan.reverse_latest_payment_at(owner, &mut p1, Some(p2.id()), &acct, t_rev),
+        Err(DomainError::PaymentNotLatest {
+            payment_id: p1.id()
+        })
+    );
+    assert_eq!(loan.current_balance(), &bal_before);
+    assert_eq!(loan.next_payment_date(), date_before);
+    assert!(p1.reversed_at().is_none());
+
+    let p2_id = p2.id();
+    loan.reverse_latest_payment_at(owner, &mut p2, Some(p2_id), &acct, t_rev)
+        .unwrap();
+    let bal_after_p2 = loan.current_balance().clone();
+    assert_eq!(
+        loan.reverse_latest_payment_at(owner, &mut p2, Some(p1.id()), &acct, t_rev),
+        Err(DomainError::PaymentAlreadyReversed {
+            payment_id: p2.id()
+        })
+    );
+    assert_eq!(loan.current_balance(), &bal_after_p2);
+}
+
+#[test]
+fn ln_30_reverse_handles_paid_off_reopen_paused_preserved_and_deleted_rejected() {
+    let eur = CurrencyCode::try_new("EUR").unwrap();
+    let kind = system_kind().unwrap();
+    let owner = actor(Role::Owner);
+    let acct = active_eur_account(owner.member_id());
+    let now = base_time();
+
+    // PaidOff -> Active, emitting [LoanPaymentReversed] only.
+    let mut paid_off_loan = default_b3_loan();
+    let (mut payoff, _) = paid_off_loan
+        .record_payment_at(
+            payment_params(
+                owner,
+                d(2026, 12, 15),
+                dec!(1010.00),
+                dec!(1000.00),
+                dec!(10.00),
+                &eur,
+            ),
+            &acct,
+            now,
+        )
+        .unwrap();
+    assert_eq!(paid_off_loan.status(), LoanStatus::PaidOff);
+    let payoff_id = payoff.id();
+    let rev_events = paid_off_loan
+        .reverse_latest_payment_at(owner, &mut payoff, Some(payoff_id), &acct, now)
+        .unwrap();
+    assert_eq!(paid_off_loan.status(), LoanStatus::Active);
+    assert_eq!(paid_off_loan.current_balance().amount(), dec!(1000.00));
+    assert_eq!(rev_events.len(), 1);
+    assert!(matches!(
+        rev_events[0],
+        DomainEvent::LoanPaymentReversed { .. }
+    ));
+
+    // Paused loan -> reversal succeeds and status stays Paused.
+    let mut paused_loan = default_b3_loan();
+    let (mut p_paused, _) = paused_loan
+        .record_payment_at(
+            payment_params(
+                owner,
+                d(2026, 12, 15),
+                dec!(250.00),
+                dec!(240.00),
+                dec!(10.00),
+                &eur,
+            ),
+            &acct,
+            now,
+        )
+        .unwrap();
+    paused_loan
+        .update_at(update_status_params(owner, LoanStatus::Paused), &kind, now)
+        .unwrap();
+    let p_paused_id = p_paused.id();
+    paused_loan
+        .reverse_latest_payment_at(owner, &mut p_paused, Some(p_paused_id), &acct, now)
+        .unwrap();
+    assert_eq!(paused_loan.status(), LoanStatus::Paused);
+    assert_eq!(paused_loan.current_balance().amount(), dec!(1000.00));
+
+    // Soft-deleted loan -> LoanDeleted.
+    let mut deleted_loan = default_b3_loan();
+    let (mut p_del, _) = deleted_loan
+        .record_payment_at(
+            payment_params(
+                owner,
+                d(2026, 12, 15),
+                dec!(250.00),
+                dec!(240.00),
+                dec!(10.00),
+                &eur,
+            ),
+            &acct,
+            now,
+        )
+        .unwrap();
+    deleted_loan.soft_delete_at(owner, now).unwrap();
+    let p_del_id = p_del.id();
+    assert_eq!(
+        deleted_loan.reverse_latest_payment_at(owner, &mut p_del, Some(p_del_id), &acct, now),
+        Err(DomainError::LoanDeleted {
+            loan_id: deleted_loan.id(),
+        })
+    );
+}
+
 fn actor(role: Role) -> FamilyActor {
     let perms = if role == Role::Guest {
         &[GuestPermission::ViewLoans][..]

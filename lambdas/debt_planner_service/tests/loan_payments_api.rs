@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use common::{
     InMemoryLoanKindRepo, InMemoryLoanRepo, InMemoryMembershipReader, RoleMatrixFixture,
-    assert_problem, assert_security_headers, get_req, post_req, seed_system_kind, send_json,
-    test_app_with_loans,
+    assert_problem, assert_security_headers, delete_req, get_req, post_req, seed_system_kind, send,
+    send_json, test_app_with_loans,
 };
 use domain::{
     accounts::AccountKind,
@@ -767,6 +767,356 @@ async fn post_loan_payment_maps_400_404_409_410_422_and_500_sanitized() {
             .unwrap_or_default()
             .contains("secret-dsn-leaked")
     );
+}
+
+#[tokio::test]
+async fn reverse_loan_payment_enforces_seven_actor_rbac_validation_and_reopens_paid_off_loan() {
+    let fx = RoleMatrixFixture::new();
+    let sys = seed_system_kind("mortgage", "Mortgage", 1).unwrap();
+    let fid = fx.family_header();
+    let own_acct = eur_account(fx.guest_view_loans_record_own.member_id, false);
+    let other_acct = eur_account(fx.member.member_id, false);
+    let loan = sample_loan(
+        fx.family_id,
+        sys.id(),
+        "Mortgage",
+        dec!(1000.00),
+        LoanStatus::Active,
+        None,
+    );
+    let repo = Arc::new(InMemoryLoanRepo::with_loans_and_accounts(
+        vec![(loan.clone(), sys.name().clone())],
+        vec![
+            (fx.family_id, own_acct.clone()),
+            (fx.family_id, other_acct.clone()),
+        ],
+    ));
+    let spy = Arc::new(SpyPublisher::new());
+    let app = app_with(&fx, sys.clone(), Arc::clone(&repo), Arc::clone(&spy));
+
+    // Path validation: non-v4 loan_id & non-v7 payment_id -> 400.
+    let v7 = LoanPaymentId::now_v7();
+    let v4 = LoanId::new_v4();
+    assert_problem(
+        app.clone(),
+        post_req(
+            &format!("/loans/{v7}/payments/{v7}/reverse"),
+            fx.owner.user_id,
+            &fid,
+            "",
+        )
+        .unwrap(),
+        StatusCode::BAD_REQUEST,
+        "INVALID_LOAN_ID",
+    )
+    .await
+    .unwrap();
+    assert_problem(
+        app.clone(),
+        post_req(
+            &format!("/loans/{}/payments/{v4}/reverse", loan.id()),
+            fx.owner.user_id,
+            &fid,
+            "",
+        )
+        .unwrap(),
+        StatusCode::BAD_REQUEST,
+        "INVALID_LOAN_PAYMENT_ID",
+    )
+    .await
+    .unwrap();
+
+    // Helper closure-style sequence: pay 1000 principal (pays off loan) from Guest own account -> reverse it.
+    let (_, _, pay1) = send_json(
+        app.clone(),
+        post_req(
+            &format!("/loans/{}/payments", loan.id()),
+            fx.guest_view_loans_record_own.user_id,
+            &fid,
+            &payment_body(
+                own_acct.account_id,
+                "1010.00",
+                "1000.00",
+                "10.00",
+                "2026-12-15",
+                Uuid::new_v4(),
+            )
+            .to_string(),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let p1_id = pay1["id"].as_str().unwrap();
+
+    // Denied actors on own_acct reversal: Child, Guest(none), Guest(ViewLoans), Guest(RecordAny only).
+    for denied in [
+        fx.child.user_id,
+        fx.guest_none.user_id,
+        fx.guest_view_loans.user_id,
+        fx.guest_record_any.user_id,
+    ] {
+        assert_problem(
+            app.clone(),
+            post_req(
+                &format!("/loans/{}/payments/{p1_id}/reverse", loan.id()),
+                denied,
+                &fid,
+                "",
+            )
+            .unwrap(),
+            StatusCode::FORBIDDEN,
+            "INSUFFICIENT_ROLE",
+        )
+        .await
+        .unwrap();
+    }
+
+    // Record another setup on a second loan owned-payer test: Guest([ViewLoans, RecordOwnTransactions])
+    // cannot reverse payment from someone else's account, whereas Guest([ViewLoans, RecordAnyTransaction]) & Member & Owner can.
+    let (_, _, pay2_other) = send_json(
+        app.clone(),
+        post_req(
+            &format!("/loans/{}/payments/{p1_id}/reverse", loan.id()),
+            fx.guest_view_loans_record_own.user_id,
+            &fid,
+            "",
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(pay2_other["reversed_at"].as_str().is_some());
+
+    // Loan reopened to Active & balance restored to 1000.00.
+    let (get_status, _, loan_after) = send_json(
+        app.clone(),
+        get_req(&format!("/loans/{}", loan.id()), fx.owner.user_id, &fid).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(get_status, StatusCode::OK);
+    assert_eq!(loan_after["status"], "active");
+    assert_eq!(loan_after["current_balance"]["amount"], "1000.00");
+
+    // Reversing a payment on other_acct: Guest([ViewLoans, RecordOwn]) denied; Guest([ViewLoans, RecordAny]) & Member allowed.
+    for allowed_uid in [
+        fx.owner.user_id,
+        fx.member.user_id,
+        fx.guest_view_loans_record_any.user_id,
+    ] {
+        let (_, _, p) = send_json(
+            app.clone(),
+            post_req(
+                &format!("/loans/{}/payments", loan.id()),
+                fx.member.user_id,
+                &fid,
+                &payment_body(
+                    other_acct.account_id,
+                    "110.00",
+                    "100.00",
+                    "10.00",
+                    "2026-12-15",
+                    Uuid::new_v4(),
+                )
+                .to_string(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let pid = p["id"].as_str().unwrap();
+
+        assert_problem(
+            app.clone(),
+            post_req(
+                &format!("/loans/{}/payments/{pid}/reverse", loan.id()),
+                fx.guest_view_loans_record_own.user_id,
+                &fid,
+                "",
+            )
+            .unwrap(),
+            StatusCode::FORBIDDEN,
+            "INSUFFICIENT_ROLE",
+        )
+        .await
+        .unwrap();
+
+        let (rev_status, rev_hdrs, rev_json) = send_json(
+            app.clone(),
+            post_req(
+                &format!("/loans/{}/payments/{pid}/reverse", loan.id()),
+                allowed_uid,
+                &fid,
+                "",
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rev_status, StatusCode::OK);
+        assert_security_headers(&rev_hdrs).unwrap();
+        assert!(rev_json["reversed_at"].as_str().is_some());
+    }
+    assert!(
+        spy.events()
+            .await
+            .iter()
+            .any(|e| matches!(e, DomainEvent::LoanPaymentReversed { .. }))
+    );
+}
+
+#[tokio::test]
+async fn ln_29_http_reverse_payment_enforces_latest_only_already_reversed_and_deleted_guards() {
+    let fx = RoleMatrixFixture::new();
+    let sys = seed_system_kind("mortgage", "Mortgage", 1).unwrap();
+    let fid = fx.family_header();
+    let acct = eur_account(fx.owner.member_id, false);
+    let loan = sample_loan(
+        fx.family_id,
+        sys.id(),
+        "Auto",
+        dec!(1000.00),
+        LoanStatus::Active,
+        None,
+    );
+    let repo = Arc::new(InMemoryLoanRepo::with_loans_and_accounts(
+        vec![(loan.clone(), sys.name().clone())],
+        vec![(fx.family_id, acct.clone())],
+    ));
+    let spy = Arc::new(SpyPublisher::new());
+    let app = app_with(&fx, sys.clone(), Arc::clone(&repo), Arc::clone(&spy));
+
+    let (_, _, p1) = send_json(
+        app.clone(),
+        post_req(
+            &format!("/loans/{}/payments", loan.id()),
+            fx.owner.user_id,
+            &fid,
+            &payment_body(
+                acct.account_id,
+                "250.00",
+                "240.00",
+                "10.00",
+                "2026-12-15",
+                Uuid::new_v4(),
+            )
+            .to_string(),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let (_, _, p2) = send_json(
+        app.clone(),
+        post_req(
+            &format!("/loans/{}/payments", loan.id()),
+            fx.owner.user_id,
+            &fid,
+            &payment_body(
+                acct.account_id,
+                "250.00",
+                "240.00",
+                "10.00",
+                "2027-01-15",
+                Uuid::new_v4(),
+            )
+            .to_string(),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let p1_id = p1["id"].as_str().unwrap();
+    let p2_id = p2["id"].as_str().unwrap();
+
+    // Non-latest -> 409 PAYMENT_NOT_LATEST.
+    assert_problem(
+        app.clone(),
+        post_req(
+            &format!("/loans/{}/payments/{p1_id}/reverse", loan.id()),
+            fx.owner.user_id,
+            &fid,
+            "",
+        )
+        .unwrap(),
+        StatusCode::CONFLICT,
+        "PAYMENT_NOT_LATEST",
+    )
+    .await
+    .unwrap();
+
+    // Latest -> 200 OK, then repeat -> 409 PAYMENT_ALREADY_REVERSED.
+    let (ok_status, _, _) = send_json(
+        app.clone(),
+        post_req(
+            &format!("/loans/{}/payments/{p2_id}/reverse", loan.id()),
+            fx.owner.user_id,
+            &fid,
+            "",
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_status, StatusCode::OK);
+    assert_problem(
+        app.clone(),
+        post_req(
+            &format!("/loans/{}/payments/{p2_id}/reverse", loan.id()),
+            fx.owner.user_id,
+            &fid,
+            "",
+        )
+        .unwrap(),
+        StatusCode::CONFLICT,
+        "PAYMENT_ALREADY_REVERSED",
+    )
+    .await
+    .unwrap();
+
+    // Missing payment -> 404 LOAN_PAYMENT_NOT_FOUND.
+    assert_problem(
+        app.clone(),
+        post_req(
+            &format!(
+                "/loans/{}/payments/{}/reverse",
+                loan.id(),
+                LoanPaymentId::now_v7()
+            ),
+            fx.owner.user_id,
+            &fid,
+            "",
+        )
+        .unwrap(),
+        StatusCode::NOT_FOUND,
+        "LOAN_PAYMENT_NOT_FOUND",
+    )
+    .await
+    .unwrap();
+
+    // Soft-deleted loan -> 410 LOAN_DELETED.
+    let del_resp = send(
+        app.clone(),
+        delete_req(&format!("/loans/{}", loan.id()), fx.owner.user_id, &fid).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(del_resp.status, StatusCode::NO_CONTENT);
+    assert_problem(
+        app,
+        post_req(
+            &format!("/loans/{}/payments/{p1_id}/reverse", loan.id()),
+            fx.owner.user_id,
+            &fid,
+            "",
+        )
+        .unwrap(),
+        StatusCode::GONE,
+        "LOAN_DELETED",
+    )
+    .await
+    .unwrap();
 }
 
 fn app_with(

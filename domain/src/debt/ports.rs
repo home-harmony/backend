@@ -125,6 +125,43 @@ pub trait LoanRepository: Send + Sync {
         created_before: DateTime<Utc>,
         limit: u32,
     ) -> impl Future<Output = Result<Vec<PendingLedgerizationPayment>, DomainError>> + Send;
+
+    /// Atomically locks the [`Loan`] (`FOR UPDATE`), target [`LoanPayment`], latest non-reversed
+    /// payment ID (`ORDER BY created_at DESC, id DESC LIMIT 1`), and payer account (`FOR KEY SHARE`),
+    /// invokes `op`, and persists the reversed payment and restored loan balance inside an OCC tx.
+    fn reverse_payment<F>(
+        &self,
+        family_id: FamilyId,
+        loan_id: LoanId,
+        payment_id: LoanPaymentId,
+        op: F,
+    ) -> impl Future<Output = Result<(LoanPayment, Vec<DomainEvent>), DomainError>> + Send
+    where
+        F: Fn(
+                &mut Loan,
+                &mut LoanPayment,
+                Option<LoanPaymentId>,
+                &AccountAccess,
+            ) -> Result<Vec<DomainEvent>, DomainError>
+            + Send
+            + Sync;
+
+    /// Idempotently links a standalone reversal [`TransactionId`] to `payment_id` when
+    /// `reversal_transaction_id IS NULL` (`LN-31`).
+    fn link_payment_reversal_transaction(
+        &self,
+        family_id: FamilyId,
+        payment_id: LoanPaymentId,
+        reversal_transaction_id: TransactionId,
+    ) -> impl Future<Output = Result<(), DomainError>> + Send;
+
+    /// Read-only scan of reversed payments awaiting reversal ledgerization (`reversed_at <= reversed_before`,
+    /// `linked_transaction_id IS NOT NULL`, `reversal_transaction_id IS NULL`), oldest-first (`LN-31`).
+    fn find_pending_reversal_ledgerization(
+        &self,
+        reversed_before: DateTime<Utc>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<LoanPayment>, DomainError>> + Send;
 }
 
 /// Persistence port for the [`LoanKind`] entity (global system + family custom loan kinds).

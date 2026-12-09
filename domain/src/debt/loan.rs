@@ -323,6 +323,85 @@ impl Loan {
         validate_payment_split(params, self.current_balance.amount())
     }
 
+    /// Reverses the latest non-reversed payment using `Utc::now()` as reversal timestamp (`LN-28`..`LN-30`).
+    pub fn reverse_latest_payment(
+        &mut self,
+        actor: FamilyActor,
+        payment: &mut LoanPayment,
+        latest_non_reversed_id: Option<LoanPaymentId>,
+        payer_account: &AccountAccess,
+    ) -> Result<Vec<DomainEvent>, DomainError> {
+        self.reverse_latest_payment_at(
+            actor,
+            payment,
+            latest_non_reversed_id,
+            payer_account,
+            Utc::now(),
+        )
+    }
+
+    /// Reverses the latest non-reversed payment at an explicit `now` timestamp (`LN-28`..`LN-30`).
+    pub fn reverse_latest_payment_at(
+        &mut self,
+        actor: FamilyActor,
+        payment: &mut LoanPayment,
+        latest_non_reversed_id: Option<LoanPaymentId>,
+        payer_account: &AccountAccess,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<DomainEvent>, DomainError> {
+        self.validate_reversal_preconditions(
+            actor,
+            payment,
+            latest_non_reversed_id,
+            payer_account,
+        )?;
+        let restored = restore_balance_after_reversal(
+            self.current_balance.amount(),
+            payment.principal_portion().amount(),
+            self.currency(),
+        )?;
+        self.current_balance = restored;
+        self.next_payment_date = payment.prev_next_payment_date();
+        if self.status == LoanStatus::PaidOff {
+            self.status = LoanStatus::Active;
+        }
+        payment.mark_reversed(now, actor.member_id());
+        Ok(vec![build_payment_reversed_event(
+            self,
+            payment,
+            actor.member_id(),
+            now,
+        )])
+    }
+
+    fn validate_reversal_preconditions(
+        &self,
+        actor: FamilyActor,
+        payment: &LoanPayment,
+        latest_non_reversed_id: Option<LoanPaymentId>,
+        payer_account: &AccountAccess,
+    ) -> Result<(), DomainError> {
+        actor.require(FamilyMemberCapability::ViewLoans)?;
+        authorize_account_recording(actor, payer_account)?;
+        self.ensure_active()?;
+        if payment.loan_id() != self.id || payment.family_id() != self.family_id {
+            return Err(DomainError::LoanPaymentNotFound {
+                payment_id: payment.id(),
+            });
+        }
+        if payment.is_reversed() {
+            return Err(DomainError::PaymentAlreadyReversed {
+                payment_id: payment.id(),
+            });
+        }
+        if latest_non_reversed_id != Some(payment.id()) {
+            return Err(DomainError::PaymentNotLatest {
+                payment_id: payment.id(),
+            });
+        }
+        Ok(())
+    }
+
     /// Returns `Err(DomainError::LoanDeleted)` if this loan has been soft-deleted.
     pub fn ensure_active(&self) -> Result<(), DomainError> {
         if self.is_deleted() {
@@ -527,6 +606,20 @@ fn compute_remaining_balance(
     NonNegativeMoney::new(remaining, currency.clone())
 }
 
+fn restore_balance_after_reversal(
+    current_balance: Decimal,
+    principal: Decimal,
+    currency: &CurrencyCode,
+) -> Result<NonNegativeMoney, DomainError> {
+    let restored =
+        current_balance
+            .checked_add(principal)
+            .ok_or(DomainError::ArithmeticOverflow {
+                operation: "loan reversal balance addition",
+            })?;
+    NonNegativeMoney::new(restored, currency.clone())
+}
+
 fn advance_next_payment_date(
     mut next_payment_date: NaiveDate,
     payment_due_day: u8,
@@ -628,6 +721,24 @@ fn build_payment_events(
         });
     }
     events
+}
+
+fn build_payment_reversed_event(
+    loan: &Loan,
+    payment: &LoanPayment,
+    reversed_by: crate::shared_kernel::ids::MemberId,
+    now: DateTime<Utc>,
+) -> DomainEvent {
+    DomainEvent::LoanPaymentReversed {
+        family_id: loan.family_id,
+        loan_id: loan.id,
+        payment_id: payment.id(),
+        source_account_id: payment.source_account_id(),
+        amount: payment.amount().clone(),
+        principal_portion: payment.principal_portion().clone(),
+        reversed_by,
+        occurred_at: now,
+    }
 }
 
 fn validate_loan_kind(family_id: FamilyId, loan_kind: &LoanKind) -> Result<(), DomainError> {

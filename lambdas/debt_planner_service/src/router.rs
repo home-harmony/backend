@@ -228,6 +228,14 @@ where
                 post(handlers::post_loan_payment::<K, L, M, E, O, P>),
             ),
         )
+        .route(
+            "/loans/{id}/payments/{payment_id}/reverse",
+            with_family_auth(
+                state,
+                RECORD_LOAN_PAYMENT_POLICY,
+                post(handlers::post_reverse_loan_payment::<K, L, M, E, O, P>),
+            ),
+        )
 }
 
 fn with_family_auth<K, L, M, E, O, P>(

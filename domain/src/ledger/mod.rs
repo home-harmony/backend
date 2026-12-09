@@ -12,7 +12,8 @@ pub use category::{Category, CategoryParams, CreateCategoryParams, UpdateCategor
 pub use ports::{
     AccountAccess, AccountAccessReader, AmendOutcome, CategoryRepository, ExchangeRateReader,
     FamilyCurrencyReader, ListedTransaction, MutationTargetState, RecordOutcome,
-    RecordTransactionContext, TransactionListFilter, TransactionRepository,
+    RecordTransactionContext, ReverseLoanPaymentOutcome, TransactionListFilter,
+    TransactionRepository,
 };
 pub use transaction::{
     AmendTransactionParams, AmendedPair, RecordCashWithdrawalParams, RecordExpenseParams,
