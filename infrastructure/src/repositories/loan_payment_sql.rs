@@ -138,6 +138,19 @@ pub(super) struct RecordPaymentAttempt<'a> {
     pub expected: &'a LoanPaymentIdempotencyPayload,
 }
 
+type PaymentAmounts = (
+    PositiveMoney,
+    NonNegativeMoney,
+    NonNegativeMoney,
+    NonNegativeMoney,
+);
+
+type ReversalLinks = (
+    Option<TransactionId>,
+    Option<MemberId>,
+    Option<TransactionId>,
+);
+
 #[derive(sqlx::FromRow)]
 struct LoanPaymentRow {
     id: Uuid,
@@ -616,19 +629,6 @@ fn reconstitute_payer_account(row: PayerAccountRow) -> Result<AccountAccess, Dom
         is_deleted: row.deleted_at.is_some(),
     })
 }
-
-type PaymentAmounts = (
-    PositiveMoney,
-    NonNegativeMoney,
-    NonNegativeMoney,
-    NonNegativeMoney,
-);
-
-type ReversalLinks = (
-    Option<TransactionId>,
-    Option<MemberId>,
-    Option<TransactionId>,
-);
 
 fn parse_payment_amounts(row: &LoanPaymentRow) -> Result<PaymentAmounts, DomainError> {
     let amount = parse_positive(row.amount_value, &row.amount_currency, "amount")?;

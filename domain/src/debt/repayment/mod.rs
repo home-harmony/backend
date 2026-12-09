@@ -19,6 +19,9 @@ pub const MAX_HORIZON_MONTHS: u32 = 600;
 const TWELVE: Decimal = Decimal::from_parts(12, 0, 0, false, 0);
 const MAX_RATE_FRACTION: Decimal = Decimal::from_parts(9_999_999, 0, 0, false, 6);
 const MAX_RATE_SCALE: u32 = 6;
+/// Saturates pathological negative-amortization compounding (`10^18`) so high-APR loans
+/// (`<= 999.9999%`) over 600 months never overflow `Decimal::MAX` (`~7.9e28`).
+const MAX_MONTHLY_INTEREST: Decimal = Decimal::from_parts(0xA764_0000, 0x0DE0_B6B3, 0, false, 0);
 
 /// Target prioritization strategy for allocating the snowflake pool (`LN-34`, `LN-35`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -475,7 +478,7 @@ fn draft_loan_month(
         return Ok((empty, addition));
     }
 
-    let interest = compute_monthly_interest(loan.balance, loan.rate)?;
+    let interest = capped_monthly_interest(loan.balance, loan.rate);
     let due = checked_add(loan.balance, interest)?;
     let min_pay = loan.minimum.min(due);
     let addition = if use_rollover {
@@ -625,6 +628,13 @@ fn build_empty_result(
     })
 }
 
+fn capped_monthly_interest(balance: Decimal, annual_rate_fraction: Decimal) -> Decimal {
+    match compute_monthly_interest(balance, annual_rate_fraction) {
+        Ok(interest) => interest.min(MAX_MONTHLY_INTEREST),
+        Err(_) => MAX_MONTHLY_INTEREST,
+    }
+}
+
 fn checked_add(a: Decimal, b: Decimal) -> Result<Decimal, DomainError> {
     a.checked_add(b).ok_or(DomainError::ArithmeticOverflow {
         operation: "repayment plan addition",
@@ -635,4 +645,13 @@ fn checked_sub(a: Decimal, b: Decimal) -> Result<Decimal, DomainError> {
     a.checked_sub(b).ok_or(DomainError::ArithmeticOverflow {
         operation: "repayment plan subtraction",
     })
+}
+
+#[cfg(test)]
+#[test]
+fn max_monthly_interest_matches_10_pow_18() {
+    assert_eq!(
+        MAX_MONTHLY_INTEREST,
+        Decimal::from(1_000_000_000_000_000_000_i64)
+    );
 }

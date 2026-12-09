@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS debt_loans (
   status                VARCHAR(20)   NOT NULL DEFAULT 'active' CHECK (status IN ('active','paid_off','paused')),
   created_at            TIMESTAMPTZ   NOT NULL DEFAULT now(),
   deleted_at            TIMESTAMPTZ,
+  CONSTRAINT debt_loans_same_currency
+    CHECK (principal_currency = balance_currency AND balance_currency = monthly_payment_curr),
   UNIQUE (family_id, id),
   FOREIGN KEY (family_id, linked_account_id) REFERENCES payment_accounts(family_id, id)
 );

@@ -15,7 +15,7 @@
 //! - Soft-deleted loans reject updates, repeated soft-deletes, and new payments (`LoanDeleted`).
 
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
-use rust_decimal::{Decimal, RoundingStrategy};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -189,8 +189,8 @@ impl Loan {
         loan_kind: &LoanKind,
         _now: DateTime<Utc>,
     ) -> Result<Vec<DomainEvent>, DomainError> {
-        self.ensure_active()?;
         params.actor.require(FamilyMemberCapability::ManageLoans)?;
+        self.ensure_active()?;
         validate_loan_kind(self.family_id, loan_kind)?;
         validate_currency(self.principal.currency(), params.monthly_payment.currency())?;
         validate_status_transition(self.status, params.status)?;
@@ -220,8 +220,8 @@ impl Loan {
         actor: FamilyActor,
         now: DateTime<Utc>,
     ) -> Result<Vec<DomainEvent>, DomainError> {
-        self.ensure_active()?;
         actor.require(FamilyMemberCapability::ManageLoans)?;
+        self.ensure_active()?;
         self.deleted_at = Some(now);
         Ok(Vec::new())
     }
@@ -235,14 +235,25 @@ impl Loan {
         amount: &PositiveMoney,
     ) -> Result<SuggestedPaymentSplit, DomainError> {
         validate_currency(self.currency(), amount.currency())?;
-        let monthly_interest = compute_monthly_interest(
+        let monthly_interest = super::repayment::compute_monthly_interest(
             self.current_balance.amount(),
             self.annual_interest_rate.as_fraction(),
         )?;
         let interest = monthly_interest.min(amount.amount());
-        let after_interest = amount.amount() - interest;
+        let after_interest =
+            amount
+                .amount()
+                .checked_sub(interest)
+                .ok_or(DomainError::ArithmeticOverflow {
+                    operation: "suggested split subtraction",
+                })?;
         let principal = after_interest.min(self.current_balance.amount());
-        let excess = after_interest - principal;
+        let excess =
+            after_interest
+                .checked_sub(principal)
+                .ok_or(DomainError::ArithmeticOverflow {
+                    operation: "suggested split subtraction",
+                })?;
         let currency = self.currency().clone();
         Ok(SuggestedPaymentSplit {
             principal_portion: NonNegativeMoney::new(principal, currency.clone())?,
@@ -534,25 +545,6 @@ fn day_of_month(date: NaiveDate) -> Result<u8, DomainError> {
     })
 }
 
-fn compute_monthly_interest(
-    balance: Decimal,
-    annual_rate: Decimal,
-) -> Result<Decimal, DomainError> {
-    let annual_interest =
-        balance
-            .checked_mul(annual_rate)
-            .ok_or(DomainError::ArithmeticOverflow {
-                operation: "suggested split interest",
-            })?;
-    let monthly =
-        annual_interest
-            .checked_div(Decimal::from(12))
-            .ok_or(DomainError::ArithmeticOverflow {
-                operation: "suggested split interest",
-            })?;
-    Ok(monthly.round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven))
-}
-
 fn validate_payment_currencies(
     loan_currency: &CurrencyCode,
     params: &RecordLoanPaymentParams,
@@ -621,43 +613,69 @@ fn restore_balance_after_reversal(
 }
 
 fn advance_next_payment_date(
-    mut next_payment_date: NaiveDate,
+    next_payment_date: NaiveDate,
     payment_due_day: u8,
     paid_at: NaiveDate,
 ) -> Result<NaiveDate, DomainError> {
-    while next_payment_date <= paid_at {
-        next_payment_date = add_one_month_anchored(next_payment_date, payment_due_day)?;
+    if next_payment_date > paid_at {
+        return Ok(next_payment_date);
     }
-    Ok(next_payment_date)
+    if (next_payment_date.year(), next_payment_date.month()) == (paid_at.year(), paid_at.month()) {
+        return add_one_month_anchored(paid_at, payment_due_day);
+    }
+    let candidate = anchored_date_in_month(paid_at.year(), paid_at.month(), payment_due_day)?;
+    if candidate > paid_at {
+        Ok(candidate)
+    } else {
+        add_one_month_anchored(candidate, payment_due_day)
+    }
 }
 
 fn add_one_month_anchored(date: NaiveDate, payment_due_day: u8) -> Result<NaiveDate, DomainError> {
     let (year, month) = if date.month() == 12 {
-        (date.year() + 1, 1)
+        let next_year = date
+            .year()
+            .checked_add(1)
+            .ok_or(DomainError::ArithmeticOverflow {
+                operation: "next payment date advancement",
+            })?;
+        (next_year, 1)
     } else {
         (date.year(), date.month() + 1)
     };
+    anchored_date_in_month(year, month, payment_due_day)
+}
+
+fn anchored_date_in_month(
+    year: i32,
+    month: u32,
+    payment_due_day: u8,
+) -> Result<NaiveDate, DomainError> {
     let last_day = last_day_of_month(year, month)?;
     let clamped_day = u32::from(payment_due_day).min(last_day);
-    NaiveDate::from_ymd_opt(year, month, clamped_day).ok_or_else(|| DomainError::Internal {
-        message: "invalid anchored next payment date".to_owned(),
+    NaiveDate::from_ymd_opt(year, month, clamped_day).ok_or(DomainError::ArithmeticOverflow {
+        operation: "next payment date advancement",
     })
 }
 
 fn last_day_of_month(year: i32, month: u32) -> Result<u32, DomainError> {
     let (next_year, next_month) = if month == 12 {
-        (year + 1, 1)
+        let incremented = year.checked_add(1).ok_or(DomainError::ArithmeticOverflow {
+            operation: "next payment date advancement",
+        })?;
+        (incremented, 1)
     } else {
         (year, month + 1)
     };
-    let first_of_next =
-        NaiveDate::from_ymd_opt(next_year, next_month, 1).ok_or_else(|| DomainError::Internal {
-            message: "month overflow computing last day".to_owned(),
-        })?;
+    let first_of_next = NaiveDate::from_ymd_opt(next_year, next_month, 1).ok_or(
+        DomainError::ArithmeticOverflow {
+            operation: "next payment date advancement",
+        },
+    )?;
     let last = first_of_next
         .pred_opt()
-        .ok_or_else(|| DomainError::Internal {
-            message: "date underflow computing last day".to_owned(),
+        .ok_or(DomainError::ArithmeticOverflow {
+            operation: "next payment date advancement",
         })?;
     Ok(last.day())
 }
@@ -936,6 +954,48 @@ mod tests {
         new_date_upd.next_payment_date = d(2027, 3, 10);
         loan.update_at(new_date_upd, &kind, t0()).unwrap();
         assert_eq!(loan.payment_due_day(), 10);
+    }
+
+    #[test]
+    fn update_and_soft_delete_enforce_manage_loans_before_deleted_state_check() {
+        let fid = FamilyId::new_v4();
+        let owner = actor(Role::Owner, &[]);
+        let kind = active_kind(None);
+        let (mut loan, _) = Loan::register_at(register_params(fid, owner), &kind, t0()).unwrap();
+        loan.soft_delete_at(owner, t0()).unwrap();
+
+        for (role, perms) in [
+            (Role::Child, &[] as &[GuestPermission]),
+            (Role::Guest, &[GuestPermission::ViewLoans]),
+        ] {
+            let unauthorized = actor(role, perms);
+            assert_eq!(
+                loan.update_at(update_params(unauthorized, LoanStatus::Paused), &kind, t0()),
+                Err(DomainError::InsufficientRole { role })
+            );
+            assert_eq!(
+                loan.soft_delete_at(unauthorized, t0()),
+                Err(DomainError::InsufficientRole { role })
+            );
+        }
+    }
+
+    #[test]
+    fn advance_next_payment_date_is_constant_time_and_handles_max_date() {
+        assert_eq!(
+            advance_next_payment_date(d(2026, 1, 31), 31, d(2526, 2, 15)).unwrap(),
+            d(2526, 2, 28)
+        );
+        assert_eq!(
+            advance_next_payment_date(d(2026, 1, 31), 31, d(2526, 2, 28)).unwrap(),
+            d(2526, 3, 31)
+        );
+        assert_eq!(
+            advance_next_payment_date(d(2026, 1, 15), 15, NaiveDate::MAX),
+            Err(DomainError::ArithmeticOverflow {
+                operation: "next payment date advancement",
+            })
+        );
     }
 
     fn actor(role: Role, perms: &[GuestPermission]) -> FamilyActor {

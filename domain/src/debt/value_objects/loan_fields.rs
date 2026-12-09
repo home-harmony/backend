@@ -25,13 +25,6 @@ use nutype::nutype;
 )]
 pub struct LoanName(String);
 
-impl LoanName {
-    /// Returns the inner string slice.
-    pub fn as_str(&self) -> &str {
-        self.as_ref()
-    }
-}
-
 /// Validated lender or financial institution name (`1..=200` trimmed Unicode chars, control/BiDi safe).
 #[nutype(
     sanitize(trim),
@@ -55,13 +48,6 @@ impl LoanName {
 )]
 pub struct LenderName(String);
 
-impl LenderName {
-    /// Returns the inner string slice.
-    pub fn as_str(&self) -> &str {
-        self.as_ref()
-    }
-}
-
 /// Validated loan kind display name (`1..=200` trimmed Unicode chars, control/BiDi safe).
 #[nutype(
     sanitize(trim),
@@ -84,6 +70,20 @@ impl LenderName {
     )
 )]
 pub struct LoanKindName(String);
+
+impl LoanName {
+    /// Returns the inner string slice.
+    pub fn as_str(&self) -> &str {
+        self.as_ref()
+    }
+}
+
+impl LenderName {
+    /// Returns the inner string slice.
+    pub fn as_str(&self) -> &str {
+        self.as_ref()
+    }
+}
 
 impl LoanKindName {
     /// Returns the inner string slice.

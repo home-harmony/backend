@@ -62,6 +62,12 @@ pub struct IdVersionError {
     pub actual: usize,
 }
 
+/// Alias matching `bounded-contexts.md` naming for [`AccountBalanceSnapshotId`].
+pub type SnapshotId = AccountBalanceSnapshotId;
+
+/// Alias matching `bounded-contexts.md` naming for [`GoalContributionId`].
+pub type ContributionId = GoalContributionId;
+
 /// The UUID version as RFC 9562 defines it: only meaningful for the RFC variant (`10xx`).
 ///
 /// Mirrors PostgreSQL's `uuid_extract_version` and the `*_id_uuid_v4` / `*_id_uuid_v7` CHECK
@@ -329,12 +335,6 @@ define_id!(
     V7,
     "Unique time-sortable identifier for an exchange rate record (UUID v7)."
 );
-
-/// Alias matching `bounded-contexts.md` naming for [`AccountBalanceSnapshotId`].
-pub type SnapshotId = AccountBalanceSnapshotId;
-
-/// Alias matching `bounded-contexts.md` naming for [`GoalContributionId`].
-pub type ContributionId = GoalContributionId;
 
 #[cfg(test)]
 mod tests {

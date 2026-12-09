@@ -1683,6 +1683,37 @@ fn ln_38_horizon_cap_fails_when_nothing_pays_off_and_reports_unpaid_when_partial
 }
 
 #[test]
+fn ln_38_high_apr_payday_negative_amortization_does_not_overflow_decimal() {
+    let payday_id = LoanId::new_v4();
+    let payday = active_plan_loan(payday_id, dec!(1000.00), "999.9999", dec!(10.00));
+    let err = RepaymentPlanCalculator::simulate(&RepaymentPlanInput {
+        strategy: Strategy::Avalanche,
+        plan_currency: eur(),
+        start_month: ym(2026, 12),
+        extra_budget: non_neg_eur(Decimal::ZERO),
+        loans: vec![payday.clone()],
+    });
+    assert_eq!(err, Err(DomainError::PlanHorizonExceeded { months: 600 }));
+
+    let normal_id = LoanId::new_v4();
+    let normal = active_plan_loan(normal_id, dec!(500.00), "10", dec!(250.00));
+    let mixed = run_plan(Strategy::Avalanche, Decimal::ZERO, vec![normal, payday]);
+    let normal_sum = mixed
+        .loan_summaries
+        .iter()
+        .find(|s| s.loan_id == normal_id)
+        .unwrap();
+    let payday_sum = mixed
+        .loan_summaries
+        .iter()
+        .find(|s| s.loan_id == payday_id)
+        .unwrap();
+    assert!(normal_sum.payoff_month.is_some());
+    assert_eq!(payday_sum.payoff_month, None);
+    assert!(payday_sum.negative_amortization);
+}
+
+#[test]
 fn ln_39_negative_amortization_flag_set_when_payment_at_or_below_interest() {
     let id = LoanId::new_v4();
     let neg_loan = active_plan_loan(id, dec!(10000.00), "36", dec!(250.00));
@@ -1819,7 +1850,7 @@ proptest! {
                 loans: loans.clone(),
             }) {
                 Ok(plan) => plan,
-                Err(DomainError::PlanHorizonExceeded { .. } | DomainError::ArithmeticOverflow { .. }) => {
+                Err(DomainError::PlanHorizonExceeded { .. }) => {
                     continue;
                 }
                 Err(other) => {
@@ -1865,7 +1896,7 @@ proptest! {
                 loans: loans.clone(),
             }) {
                 Ok(plan) => plan,
-                Err(DomainError::PlanHorizonExceeded { .. } | DomainError::ArithmeticOverflow { .. }) => {
+                Err(DomainError::PlanHorizonExceeded { .. }) => {
                     continue;
                 }
                 Err(other) => {
@@ -1928,10 +1959,8 @@ proptest! {
                 }
             }
             (
-                Ok(_)
-                | Err(DomainError::PlanHorizonExceeded { .. } | DomainError::ArithmeticOverflow { .. }),
-                Ok(_)
-                | Err(DomainError::PlanHorizonExceeded { .. } | DomainError::ArithmeticOverflow { .. }),
+                Ok(_) | Err(DomainError::PlanHorizonExceeded { .. }),
+                Ok(_) | Err(DomainError::PlanHorizonExceeded { .. }),
             ) => {}
             (a_res, s_res) => {
                 prop_assert!(

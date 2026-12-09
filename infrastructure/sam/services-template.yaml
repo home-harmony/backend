@@ -277,6 +277,102 @@ Resources:
             Path: /transactions/{id}
             Method: DELETE
 
+  # ─── Debt Planner & Repayment Optimizer Microservice Lambda ─────────────────
+  FamilyLedgerDebtPlannerServiceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "familyledger-debt-planner-service-${Environment}"
+      Description: "Debt Planner bounded context API (loan kinds, loans, payments, reversals, payoff plans)"
+      CodeUri: ../../target/lambda/debt_planner_service/
+      Handler: bootstrap
+      Role:
+        Fn::ImportValue: !Sub "${DataStackName}-ServiceRoleArn"
+      Environment:
+        Variables:
+          DSQL_ENDPOINT: !Sub "${DsqlClusterIdentifier}.dsql.${AWS::Region}.on.aws"
+          DSQL_USER: !Ref DsqlUser
+          EVENT_BUS_NAME:
+            Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
+      Events:
+        ListLoanKinds:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loan-kinds
+            Method: GET
+        CreateLoanKind:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loan-kinds
+            Method: POST
+        UpdateLoanKind:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loan-kinds/{id}
+            Method: PUT
+        DeleteLoanKind:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loan-kinds/{id}
+            Method: DELETE
+        ListLoans:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans
+            Method: GET
+        CreateLoan:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans
+            Method: POST
+        GenerateRepaymentPlan:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans/repayment-plan/generate
+            Method: POST
+        GetLoan:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans/{id}
+            Method: GET
+        UpdateLoan:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans/{id}
+            Method: PUT
+        DeleteLoan:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans/{id}
+            Method: DELETE
+        RecordLoanPayment:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans/{id}/payments
+            Method: POST
+        ListLoanPayments:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans/{id}/payments
+            Method: GET
+        ReverseLoanPayment:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans/{id}/payments/{payment_id}/reverse
+            Method: POST
+
   # ─── Snapshot Worker (ADR-0006 §A6) ─────────────────────────────────────────
   # Keeps watermarked AccountBalanceSnapshots close to the ledger. Balances are exact without
   # it (the read adds the watermark delta); the worker only shrinks that delta.
@@ -487,7 +583,7 @@ Resources:
     DependsOn: LedgerEventsQueueConsumePolicy
     Properties:
       FunctionName: !Sub "familyledger-ledger-events-${Environment}"
-      Description: "Ledgerizes LoanPaymentRecorded events into immutable loan_payment transactions"
+      Description: "Ledgerizes LoanPaymentRecorded and LoanPaymentReversed events into immutable ledger transactions"
       CodeUri: ../../target/lambda/ledger_events/
       Handler: bootstrap
       Timeout: 30
@@ -599,7 +695,7 @@ Resources:
     DependsOn: DebtEventsQueueConsumePolicy
     Properties:
       FunctionName: !Sub "familyledger-debt-events-${Environment}"
-      Description: "Links LoanPaymentLedgerized transactions and runs 15-min pending reconciliation sweeps"
+      Description: "Links LoanPaymentLedgerized and LoanPaymentReversalLedgerized transactions and runs 15-min reconciliation sweeps"
       CodeUri: ../../target/lambda/debt_events/
       Handler: bootstrap
       Timeout: 60
@@ -683,6 +779,10 @@ Outputs:
     Value: !Ref FamilyLedgerLedgerServiceFunction
   LedgerServiceFunctionArn:
     Value: !GetAtt FamilyLedgerLedgerServiceFunction.Arn
+  DebtPlannerServiceFunctionName:
+    Value: !Ref FamilyLedgerDebtPlannerServiceFunction
+  DebtPlannerServiceFunctionArn:
+    Value: !GetAtt FamilyLedgerDebtPlannerServiceFunction.Arn
   SnapshotWorkerFunctionName:
     Value: !Ref FamilyLedgerSnapshotWorkerFunction
   SnapshotWorkerFunctionArn:

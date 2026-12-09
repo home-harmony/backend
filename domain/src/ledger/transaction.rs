@@ -712,6 +712,11 @@ impl Transaction {
     }
 
     fn matches_idempotency_payload(&self, candidate: &TransactionIdempotencyPayload) -> bool {
+        // Loan names are mutable on `Loan`, so a sweep replay after a rename carries the new
+        // `loan_name` in `description` while all immutable financial fields match (`H1`).
+        let description_matches = (self.kind == TransactionKind::LoanPayment
+            && candidate.kind == TransactionKind::LoanPayment)
+            || self.description == candidate.description;
         self.recorded_by == candidate.recorded_by
             && self.kind == candidate.kind
             && self.amount == candidate.amount
@@ -720,7 +725,7 @@ impl Transaction {
             && self.destination_account_id == candidate.destination_account_id
             && self.category_id == candidate.category_id
             && self.tags == candidate.tags
-            && self.description == candidate.description
+            && description_matches
             && normalize_timestamp(self.occurred_at) == normalize_timestamp(candidate.occurred_at)
     }
 }
@@ -1551,6 +1556,93 @@ mod tests {
         deleted.deleted_at = Some(now);
         assert_eq!(
             deleted.verify_amendment_replay(original_id, &payload),
+            Err(DomainError::IdempotencyConflict {
+                idempotency_key: key
+            })
+        );
+    }
+
+    #[test]
+    fn verify_idempotent_replay_allows_changed_description_only_for_loan_payments() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+        let account_id = AccountId::new_v4();
+        let recorded_by = MemberId::new_v4();
+        let key = Uuid::new_v4();
+        let amount = positive(dec!(250.00), "EUR");
+        let desc = |s: &str| Some(TransactionDescription::try_new(s).unwrap());
+
+        let loan_tx = Transaction::reconstitute(TransactionParams {
+            id: TransactionId::now_v7(),
+            family_id: FamilyId::new_v4(),
+            recorded_by,
+            kind: TransactionKind::LoanPayment,
+            amount: amount.clone(),
+            destination_amount: None,
+            source_account_id: Some(account_id),
+            destination_account_id: None,
+            category_id: None,
+            amendment_of_id: None,
+            tags: Vec::new(),
+            description: desc("Car Loan"),
+            occurred_at: now,
+            created_at: now,
+            idempotency_key: key,
+            deleted_at: None,
+        });
+        let mut renamed_payload = TransactionIdempotencyPayload {
+            recorded_by,
+            kind: TransactionKind::LoanPayment,
+            amount: amount.clone(),
+            destination_amount: None,
+            source_account_id: Some(account_id),
+            destination_account_id: None,
+            category_id: None,
+            tags: Vec::new(),
+            description: desc("Toyota Corolla"),
+            occurred_at: now,
+        };
+        assert_eq!(loan_tx.verify_idempotent_replay(&renamed_payload), Ok(()));
+
+        renamed_payload.amount = positive(dec!(260.00), "EUR");
+        assert_eq!(
+            loan_tx.verify_idempotent_replay(&renamed_payload),
+            Err(DomainError::IdempotencyConflict {
+                idempotency_key: key
+            })
+        );
+
+        let expense_tx = Transaction::reconstitute(TransactionParams {
+            id: TransactionId::now_v7(),
+            family_id: FamilyId::new_v4(),
+            recorded_by,
+            kind: TransactionKind::Expense,
+            amount: amount.clone(),
+            destination_amount: None,
+            source_account_id: Some(account_id),
+            destination_account_id: None,
+            category_id: Some(CategoryId::new_v4()),
+            amendment_of_id: None,
+            tags: Vec::new(),
+            description: desc("Coffee"),
+            occurred_at: now,
+            created_at: now,
+            idempotency_key: key,
+            deleted_at: None,
+        });
+        let changed_expense = TransactionIdempotencyPayload {
+            recorded_by,
+            kind: TransactionKind::Expense,
+            amount,
+            destination_amount: None,
+            source_account_id: Some(account_id),
+            destination_account_id: None,
+            category_id: expense_tx.category_id(),
+            tags: Vec::new(),
+            description: desc("Tea"),
+            occurred_at: now,
+        };
+        assert_eq!(
+            expense_tx.verify_idempotent_replay(&changed_expense),
             Err(DomainError::IdempotencyConflict {
                 idempotency_key: key
             })

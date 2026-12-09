@@ -34,6 +34,7 @@ const FIND_BY_ID_SQL: &str = "\
            l.created_at, l.deleted_at \
     FROM debt_loans l \
     JOIN debt_loan_kinds lk ON lk.id = l.loan_kind_id \
+      AND (lk.family_id = l.family_id OR lk.family_id IS NULL) \
     WHERE l.family_id = $1 AND l.id = $2";
 
 const LIST_ALL_SQL: &str = "\
@@ -44,6 +45,7 @@ const LIST_ALL_SQL: &str = "\
            l.created_at, l.deleted_at \
     FROM debt_loans l \
     JOIN debt_loan_kinds lk ON lk.id = l.loan_kind_id \
+      AND (lk.family_id = l.family_id OR lk.family_id IS NULL) \
     WHERE l.family_id = $1 \
     ORDER BY l.created_at ASC, l.id ASC";
 
@@ -55,6 +57,7 @@ const LIST_ACTIVE_SQL: &str = "\
            l.created_at, l.deleted_at \
     FROM debt_loans l \
     JOIN debt_loan_kinds lk ON lk.id = l.loan_kind_id \
+      AND (lk.family_id = l.family_id OR lk.family_id IS NULL) \
     WHERE l.family_id = $1 AND l.deleted_at IS NULL \
     ORDER BY l.created_at ASC, l.id ASC";
 
@@ -121,6 +124,15 @@ pub(super) struct LoanRow {
     created_at: DateTime<Utc>,
     deleted_at: Option<DateTime<Utc>>,
 }
+
+type LoanScalars = (
+    PositiveMoney,
+    NonNegativeMoney,
+    PositiveMoney,
+    AnnualInterestRate,
+    LoanStatus,
+    u8,
+);
 
 pub(super) enum TxFailure {
     Db(sqlx::Error),
@@ -374,15 +386,6 @@ fn reconstitute_loan_with_kind(row: LoanWithKindRow) -> Result<LoanWithKind, Dom
     })
 }
 
-type LoanScalars = (
-    PositiveMoney,
-    NonNegativeMoney,
-    PositiveMoney,
-    AnnualInterestRate,
-    LoanStatus,
-    u8,
-);
-
 fn parse_loan_scalars(row: &LoanRow) -> Result<LoanScalars, DomainError> {
     let principal = parse_positive(row.principal_value, &row.principal_currency, "principal")?;
     let current_balance = parse_non_negative(row.balance_value, &row.balance_currency, "balance")?;
@@ -391,6 +394,19 @@ fn parse_loan_scalars(row: &LoanRow) -> Result<LoanScalars, DomainError> {
         &row.monthly_payment_curr,
         "monthly",
     )?;
+    if principal.currency() != current_balance.currency()
+        || current_balance.currency() != monthly_payment.currency()
+    {
+        return Err(internal_err(
+            "Persisted loan currency mismatch",
+            format!(
+                "principal={}, balance={}, monthly_payment={}",
+                principal.currency(),
+                current_balance.currency(),
+                monthly_payment.currency()
+            ),
+        ));
+    }
     let rate = AnnualInterestRate::from_fraction(row.annual_interest_rate)
         .map_err(|err| internal_err("Invalid persisted loan interest rate", err))?;
     let status = LoanStatus::try_from(row.status.as_str())
@@ -484,6 +500,7 @@ async fn attempt_insert(
 }
 
 async fn insert_loan_row(conn: &mut PgConnection, loan: &Loan) -> Result<(), TxFailure> {
+    lock_active_loan_kind(conn, loan.family_id(), loan.loan_kind_id()).await?;
     sqlx::query(
         "INSERT INTO debt_loans ( \
             id, family_id, name, lender, loan_kind_id, linked_account_id, \
@@ -554,8 +571,36 @@ where
         .ok_or(DomainError::LoanNotFound { loan_id })?;
     let mut loan = reconstitute_loan(row)?;
     let (value, events) = op(&mut loan)?;
+    if !loan.is_deleted() {
+        lock_active_loan_kind(conn, family_id, loan.loan_kind_id()).await?;
+    }
     update_loan_row(conn, family_id, &loan).await?;
     Ok(Updated { value, events })
+}
+
+async fn lock_active_loan_kind(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    loan_kind_id: LoanKindId,
+) -> Result<(), TxFailure> {
+    let deleted_at = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+        "SELECT deleted_at \
+         FROM debt_loan_kinds \
+         WHERE id = $1 AND (family_id = $2 OR family_id IS NULL) \
+         FOR KEY SHARE",
+    )
+    .bind(loan_kind_id.into_inner())
+    .bind(family_id.into_inner())
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(DomainError::LoanKindNotFound { loan_kind_id })?;
+
+    if deleted_at.is_some() {
+        return Err(TxFailure::Domain(DomainError::LoanKindDeleted {
+            loan_kind_id,
+        }));
+    }
+    Ok(())
 }
 
 pub(super) async fn update_loan_row(

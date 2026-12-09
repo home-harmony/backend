@@ -165,6 +165,20 @@ where
     R: LoanRepository,
     P: EventPublisher,
 {
+    run_reconciliation_sweep_with_emitter(loans, publisher, now, emit_sweep_metrics).await
+}
+
+async fn run_reconciliation_sweep_with_emitter<R, P, F>(
+    loans: &R,
+    publisher: &P,
+    now: DateTime<Utc>,
+    mut emit_metrics: F,
+) -> Result<SweepReport, DomainError>
+where
+    R: LoanRepository,
+    P: EventPublisher,
+    F: FnMut(&SweepReport, DateTime<Utc>),
+{
     let cutoff = now - TimeDelta::minutes(PENDING_THRESHOLD_MINUTES);
     let pending = loans
         .find_pending_ledgerization(cutoff, SWEEP_SCAN_LIMIT)
@@ -173,11 +187,12 @@ where
         .find_pending_reversal_ledgerization(cutoff, SWEEP_SCAN_LIMIT)
         .await?;
     let report = build_sweep_report(&pending, &pending_reversals, now);
+    // Emit EMF counts before `PutEvents` so EventBridge/IAM outages never blind `TreatMissingData: notBreaching` alarms.
+    emit_metrics(&report, now);
     let events = collect_sweep_events(&pending, &pending_reversals);
     if !events.is_empty() {
         publisher.publish(&events).await?;
     }
-    emit_sweep_metrics(&report, now);
     info!(
         pending_count = report.pending_count,
         stale_count = report.stale_count,
@@ -247,4 +262,171 @@ fn emit_sweep_metrics(report: &SweepReport, now: DateTime<Utc>) {
         METRIC_STALE_NAME: report.stale_count,
     });
     println!("{line}");
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::NaiveDate;
+    use rust_decimal::Decimal;
+    use uuid::Uuid;
+
+    use super::*;
+    use domain::{
+        debt::{
+            Loan, LoanName, LoanPayment, LoanPaymentIdempotencyPayload, LoanPaymentListFilter,
+            LoanPaymentParams, LoanWithKind, RecordLoanPaymentOutcome,
+        },
+        ledger::AccountAccess,
+        shared_kernel::{
+            AccountId, CurrencyCode, FamilyId, LoanId, MemberId, NonNegativeMoney, PositiveMoney,
+            TransactionId, Updated,
+        },
+    };
+    use infrastructure::events::SpyPublisher;
+
+    struct OnePendingRepo(PendingLedgerizationPayment);
+
+    impl LoanRepository for OnePendingRepo {
+        async fn find_by_id(
+            &self,
+            _: FamilyId,
+            _: LoanId,
+        ) -> Result<Option<LoanWithKind>, DomainError> {
+            Ok(None)
+        }
+        async fn list_for_family(
+            &self,
+            _: FamilyId,
+            _: bool,
+        ) -> Result<Vec<LoanWithKind>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn insert_new(&self, _: &Loan) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn update<
+            T: Send,
+            F: Fn(&mut Loan) -> Result<(T, Vec<DomainEvent>), DomainError> + Send + Sync,
+        >(
+            &self,
+            _: FamilyId,
+            id: LoanId,
+            _: F,
+        ) -> Result<Updated<T>, DomainError> {
+            Err(DomainError::LoanNotFound { loan_id: id })
+        }
+        async fn record_payment<
+            F: Fn(
+                    &mut Loan,
+                    &AccountAccess,
+                ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>
+                + Send
+                + Sync,
+        >(
+            &self,
+            _: FamilyId,
+            id: LoanId,
+            _: AccountId,
+            _: Uuid,
+            _: &LoanPaymentIdempotencyPayload,
+            _: F,
+        ) -> Result<(RecordLoanPaymentOutcome, Vec<DomainEvent>), DomainError> {
+            Err(DomainError::LoanNotFound { loan_id: id })
+        }
+        async fn list_payments_keyset(
+            &self,
+            _: FamilyId,
+            _: LoanId,
+            _: &LoanPaymentListFilter,
+        ) -> Result<Vec<LoanPayment>, DomainError> {
+            Ok(Vec::new())
+        }
+        async fn link_payment_transaction(
+            &self,
+            _: FamilyId,
+            _: LoanPaymentId,
+            _: TransactionId,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_pending_ledgerization(
+            &self,
+            _: DateTime<Utc>,
+            _: u32,
+        ) -> Result<Vec<PendingLedgerizationPayment>, DomainError> {
+            Ok(vec![self.0.clone()])
+        }
+        async fn reverse_payment<
+            F: Fn(
+                    &mut Loan,
+                    &mut LoanPayment,
+                    Option<LoanPaymentId>,
+                    &AccountAccess,
+                ) -> Result<Vec<DomainEvent>, DomainError>
+                + Send
+                + Sync,
+        >(
+            &self,
+            _: FamilyId,
+            id: LoanId,
+            _: LoanPaymentId,
+            _: F,
+        ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError> {
+            Err(DomainError::LoanNotFound { loan_id: id })
+        }
+        async fn link_payment_reversal_transaction(
+            &self,
+            _: FamilyId,
+            _: LoanPaymentId,
+            _: TransactionId,
+        ) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn find_pending_reversal_ledgerization(
+            &self,
+            _: DateTime<Utc>,
+            _: u32,
+        ) -> Result<Vec<LoanPayment>, DomainError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_builds_stale_report_even_when_eventbridge_publish_fails() {
+        let now = Utc::now();
+        let eur = CurrencyCode::try_new("EUR").unwrap();
+        let pending = PendingLedgerizationPayment {
+            payment: LoanPayment::reconstitute(LoanPaymentParams {
+                id: LoanPaymentId::now_v7(),
+                loan_id: LoanId::new_v4(),
+                family_id: FamilyId::new_v4(),
+                source_account_id: AccountId::new_v4(),
+                recorded_by: MemberId::new_v4(),
+                paid_at: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
+                amount: PositiveMoney::new(Decimal::new(10_000, 2), eur.clone()).unwrap(),
+                principal_portion: NonNegativeMoney::new(Decimal::new(9_000, 2), eur.clone())
+                    .unwrap(),
+                interest_portion: NonNegativeMoney::new(Decimal::new(1_000, 2), eur.clone())
+                    .unwrap(),
+                remaining_balance: NonNegativeMoney::new(Decimal::new(91_000, 2), eur).unwrap(),
+                prev_next_payment_date: NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+                linked_transaction_id: None,
+                idempotency_key: Uuid::new_v4(),
+                created_at: now - TimeDelta::hours(2),
+                reversed_at: None,
+                reversed_by: None,
+                reversal_transaction_id: None,
+            }),
+            loan_name: LoanName::try_new("Car Loan").unwrap(),
+        };
+        let repo = OnePendingRepo(pending);
+        let publisher = SpyPublisher::failing("eventbridge down");
+        let mut emitted = Vec::new();
+        let err = run_reconciliation_sweep_with_emitter(&repo, &publisher, now, |report, _| {
+            emitted.push((report.pending_count, report.stale_count));
+        })
+        .await;
+        assert!(err.is_err());
+        assert_eq!(emitted, vec![(1, 1)]);
+    }
 }

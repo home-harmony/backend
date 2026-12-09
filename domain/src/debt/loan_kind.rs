@@ -116,8 +116,8 @@ impl LoanKind {
         new_name: LoanKindName,
         _now: DateTime<Utc>,
     ) -> Result<Vec<DomainEvent>, DomainError> {
-        self.ensure_custom()?;
         actor.require(FamilyMemberCapability::ManageLoans)?;
+        self.ensure_custom()?;
         self.ensure_active()?;
         self.name = new_name;
         Ok(Vec::new())
@@ -134,8 +134,8 @@ impl LoanKind {
         actor: FamilyActor,
         now: DateTime<Utc>,
     ) -> Result<Vec<DomainEvent>, DomainError> {
-        self.ensure_custom()?;
         actor.require(FamilyMemberCapability::ManageLoans)?;
+        self.ensure_custom()?;
         self.ensure_active()?;
         self.deleted_at = Some(now);
         Ok(Vec::new())
@@ -337,5 +337,25 @@ mod tests {
             kind.soft_delete_at(owner, t_del),
             Err(DomainError::LoanKindDeleted { .. })
         ));
+    }
+
+    #[test]
+    fn rename_and_soft_delete_enforce_manage_loans_before_system_kind_check() {
+        let mut kind = system_kind();
+        let new_name = LoanKindName::try_new("Renamed").unwrap();
+        for (role, perms) in [
+            (Role::Child, &[] as &[GuestPermission]),
+            (Role::Guest, &[GuestPermission::ViewLoans]),
+        ] {
+            let unauthorized = actor(role, perms);
+            assert_eq!(
+                kind.rename_at(unauthorized, new_name.clone(), t0()),
+                Err(DomainError::InsufficientRole { role })
+            );
+            assert_eq!(
+                kind.soft_delete_at(unauthorized, t0()),
+                Err(DomainError::InsufficientRole { role })
+            );
+        }
     }
 }

@@ -94,7 +94,7 @@ pub enum FamilyMemberCapability {
     ManageFamily = 1 << 9,
     /// Registering, updating, or soft-deleting any family member's payment account (`Owner` only).
     ManageAnyAccount = 1 << 10,
-    /// Creating, updating, or soft-deleting loans, loan kinds, and recording/reversing payments (`Owner` / `Member`).
+    /// Creating, updating, or soft-deleting loans and custom loan kinds (`Owner` / `Member`). Recording/reversing payments uses `ViewLoans` plus account recording rights.
     ManageLoans = 1 << 11,
 }
 

@@ -183,16 +183,19 @@ async fn build_single_plan_loan<O: LinkedObligationsReader>(
     let linked = obligations_reader
         .sum_monthly_obligations(family_id, loan.id(), loan.currency())
         .await?;
-    let debt_service = loan
-        .monthly_payment()
-        .amount()
-        .checked_add(linked.amount())
-        .ok_or(DomainError::ArithmeticOverflow {
-            operation: "debt service cost addition",
-        })?;
-    let rate = rates.get(loan.currency()).copied().unwrap_or(Decimal::ONE);
-    let balance = convert_to_home(loan.current_balance().amount(), rate, home_currency)?;
-    let minimum = convert_to_home(debt_service, rate, home_currency)?;
+    let debt_service = linked.add_positive(loan.monthly_payment())?;
+    let (balance, minimum) = if loan.currency() == home_currency {
+        (
+            loan.current_balance().clone(),
+            debt_service.into_non_negative(),
+        )
+    } else {
+        let rate = rates.get(loan.currency()).copied().unwrap_or(Decimal::ONE);
+        (
+            convert_to_home(loan.current_balance().amount(), rate, home_currency)?,
+            convert_to_home(debt_service.amount(), rate, home_currency)?,
+        )
+    };
     Ok(PlanLoanInput {
         loan_id: loan.id(),
         balance,
@@ -213,6 +216,9 @@ fn convert_to_home(
         .ok_or(DomainError::ArithmeticOverflow {
             operation: "loan FX conversion multiplication",
         })?;
-    let rounded = scaled.round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven);
+    let mut rounded = scaled.round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven);
+    if amount > Decimal::ZERO && rounded == Decimal::ZERO {
+        rounded = Decimal::new(1, 2);
+    }
     NonNegativeMoney::new(rounded, home_currency.clone())
 }

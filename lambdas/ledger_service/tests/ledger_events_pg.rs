@@ -377,6 +377,166 @@ async fn ledger_events_acknowledges_reversal_when_original_not_ledgerized_yet() 
     assert!(publisher.events().await.is_empty());
 }
 
+struct StatefulReplayTxRepo {
+    account: AccountAccess,
+    stored: tokio::sync::Mutex<Option<Transaction>>,
+}
+
+impl TransactionRepository for StatefulReplayTxRepo {
+    async fn find_by_id(
+        &self,
+        _: FamilyId,
+        _: TransactionId,
+    ) -> Result<Option<Transaction>, DomainError> {
+        Ok(None)
+    }
+
+    async fn list_keyset(
+        &self,
+        _: FamilyId,
+        _: &TransactionListFilter,
+    ) -> Result<Vec<ListedTransaction>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    async fn record<F>(
+        &self,
+        _family_id: FamilyId,
+        idempotency_key: Uuid,
+        expected: &TransactionIdempotencyPayload,
+        _source_account_id: Option<AccountId>,
+        _destination_account_id: Option<AccountId>,
+        _category_id: Option<CategoryId>,
+        build: F,
+    ) -> Result<(RecordOutcome, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(&RecordTransactionContext) -> Result<(Transaction, Vec<DomainEvent>), DomainError>
+            + Send
+            + Sync,
+    {
+        let mut guard = self.stored.lock().await;
+        if let Some(existing) = guard.as_ref()
+            && existing.idempotency_key() == idempotency_key
+        {
+            existing.verify_idempotent_replay(expected)?;
+            return Ok((RecordOutcome::Replayed(existing.clone()), Vec::new()));
+        }
+        let ctx = RecordTransactionContext {
+            source_account: Some(self.account.clone()),
+            destination_account: None,
+            category: None,
+        };
+        let (tx, events) = build(&ctx)?;
+        *guard = Some(tx.clone());
+        Ok((RecordOutcome::Created(tx), events))
+    }
+
+    async fn amend<F>(
+        &self,
+        _: FamilyId,
+        _: TransactionId,
+        _: Uuid,
+        _: &TransactionIdempotencyPayload,
+        _: Option<AccountId>,
+        _: Option<AccountId>,
+        _: Option<CategoryId>,
+        _: F,
+    ) -> Result<(AmendOutcome, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(
+                &Transaction,
+                &MutationTargetState,
+                &RecordTransactionContext,
+            ) -> Result<(AmendedPair, Vec<DomainEvent>), DomainError>
+            + Send
+            + Sync,
+    {
+        Err(DomainError::Internal {
+            message: "unused".to_owned(),
+        })
+    }
+
+    async fn soft_delete<F>(
+        &self,
+        _: FamilyId,
+        _: TransactionId,
+        _: F,
+    ) -> Result<Vec<DomainEvent>, DomainError>
+    where
+        F: Fn(&mut Transaction, &MutationTargetState) -> Result<Vec<DomainEvent>, DomainError>
+            + Send
+            + Sync,
+    {
+        Ok(Vec::new())
+    }
+
+    async fn reverse_loan_payment<F>(
+        &self,
+        _: FamilyId,
+        _: LoanPaymentId,
+        _: F,
+    ) -> Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(&Transaction, bool) -> Result<(Transaction, Vec<DomainEvent>), DomainError>
+            + Send
+            + Sync,
+    {
+        Ok((ReverseLoanPaymentOutcome::OriginalNotLedgerized, Vec::new()))
+    }
+}
+
+#[tokio::test]
+async fn ledger_events_replays_loan_payment_recorded_after_loan_rename() -> Result<()> {
+    let eur = CurrencyCode::try_new("EUR")?;
+    let family_id = FamilyId::new_v4();
+    let payment_id = LoanPaymentId::now_v7();
+    let recorded_by = MemberId::new_v4();
+    let account_id = AccountId::new_v4();
+    let now = Utc::now().trunc_subsecs(6);
+
+    let repo = StatefulReplayTxRepo {
+        account: AccountAccess {
+            account_id,
+            owner_member_id: recorded_by,
+            kind: AccountKind::BankAccount,
+            currency: eur.clone(),
+            is_deleted: false,
+        },
+        stored: tokio::sync::Mutex::new(None),
+    };
+    let publisher = SpyPublisher::new();
+    let consumer = LedgerEventConsumer {
+        transactions: &repo,
+        publisher: &publisher,
+        now,
+    };
+
+    let first_event =
+        sample_loan_payment_recorded(family_id, payment_id, recorded_by, account_id, now)?;
+    consumer.handle_event(&first_event).await?;
+
+    let mut renamed_event = first_event;
+    if let DomainEvent::LoanPaymentRecorded {
+        ref mut loan_name, ..
+    } = renamed_event
+    {
+        *loan_name = LoanName::try_new("Toyota Corolla")?;
+    }
+    consumer.handle_event(&renamed_event).await?;
+
+    let published = publisher.events().await;
+    let ledgerized_ids: Vec<TransactionId> = published
+        .iter()
+        .filter_map(|e| match e {
+            DomainEvent::LoanPaymentLedgerized { transaction_id, .. } => Some(*transaction_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ledgerized_ids.len(), 2);
+    assert_eq!(ledgerized_ids[0], ledgerized_ids[1]);
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires Docker (run: cargo test -p ledger_service --test ledger_events_pg -- --ignored)"]
 async fn ld_32_ledger_events_handles_duplicate_loan_payment_reversed_idempotently() -> Result<()> {

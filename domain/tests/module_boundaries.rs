@@ -129,9 +129,9 @@ fn debt_repayment_only_imports_shared_kernel() {
     for file in &files {
         let text = fs::read_to_string(file).unwrap_or_default();
         for root in crate_roots(&text) {
-            if CONTEXTS.contains(&root.as_str()) && root != "shared_kernel" {
+            if !matches!(root.as_str(), "shared_kernel" | "errors") {
                 violations.push(format!(
-                    "{} imports `crate::{root}` (only `shared_kernel` allowed in `debt::repayment`)",
+                    "{} imports `crate::{root}` (only `shared_kernel` and `errors` allowed in `debt::repayment`)",
                     file.display()
                 ));
             }

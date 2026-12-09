@@ -173,7 +173,7 @@ pub struct LoanDetailResponse {
 }
 
 /// Wire response representing a recorded [`LoanPayment`] child entity.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct LoanPaymentResponse {
     pub id: LoanPaymentId,
     pub loan_id: LoanId,

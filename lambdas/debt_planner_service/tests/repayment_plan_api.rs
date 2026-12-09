@@ -498,3 +498,113 @@ fn eur_account(owner_member_id: MemberId) -> Result<AccountAccess> {
         is_deleted: false,
     })
 }
+
+struct FixedObligationsReader(CurrencyCode, Decimal);
+
+impl domain::debt::LinkedObligationsReader for FixedObligationsReader {
+    async fn sum_monthly_obligations(
+        &self,
+        _family_id: FamilyId,
+        _loan_id: domain::shared_kernel::LoanId,
+        _loan_currency: &CurrencyCode,
+    ) -> Result<domain::shared_kernel::NonNegativeMoney, domain::errors::DomainError> {
+        domain::shared_kernel::NonNegativeMoney::new(self.1, self.0.clone())
+    }
+}
+
+#[tokio::test]
+async fn post_generate_repayment_plan_preserves_4dp_and_clamps_subcent_fx_minimum() -> Result<()> {
+    let fx = RoleMatrixFixture::new();
+    let kind = seed_system_kind("personal_loan", "Personal Loan", 1)?;
+    let kind_name = kind.name().clone();
+    let owner = to_family_actor(&fx.owner);
+
+    // 4-dp balance (0.0040 EUR) would round to 0.00 if rounded via `convert_to_home`.
+    let micro_eur = register_loan(
+        fx.family_id,
+        owner,
+        &kind,
+        "Micro EUR",
+        "EUR",
+        dec!(1.00),
+        dec!(0.0040),
+        "0",
+        dec!(1.00),
+    )?;
+    // Tiny foreign balance (0.05 MDL * 0.05 = 0.0025 EUR -> rounds to 0.00 -> clamps to 0.01 EUR).
+    let tiny_mdl = register_loan(
+        fx.family_id,
+        owner,
+        &kind,
+        "Tiny MDL",
+        "MDL",
+        dec!(10.00),
+        dec!(0.05),
+        "0",
+        dec!(1.00),
+    )?;
+    let loan_repo = Arc::new(InMemoryLoanRepo::with_loans(vec![
+        (micro_eur, kind_name.clone()),
+        (tiny_mdl, kind_name.clone()),
+    ]));
+    let rates = Arc::new(FakeExchangeRateReader::default());
+    rates.set_rate("EUR", "MDL", dec!(0.05)).await;
+    let app = test_app_with_rates(
+        Arc::new(InMemoryLoanKindRepo::with_kinds(vec![kind.clone()])),
+        loan_repo,
+        Arc::new(InMemoryMembershipReader::from_fixture(&fx)),
+        rates,
+        Arc::new(SpyPublisher::new()),
+    );
+    let body = json!({
+        "strategy": "avalanche",
+        "extra_budget": { "amount": "0.00", "currency": "EUR" }
+    });
+    let req = post_req(
+        "/loans/repayment-plan/generate",
+        fx.owner.user_id,
+        &fx.family_header(),
+        &body.to_string(),
+    )?;
+    let (status, _, payload): (StatusCode, _, Value) = send_json(app, req).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["summary"]["months"], 1);
+
+    // Mismatched currency from LinkedObligationsReader -> 422 CURRENCY_MISMATCH.
+    let eur_loan = register_loan(
+        fx.family_id,
+        owner,
+        &kind,
+        "Standard EUR",
+        "EUR",
+        dec!(100.00),
+        dec!(100.00),
+        "0",
+        dec!(50.00),
+    )?;
+    let mismatch_app = debt_planner_service::build_router(debt_planner_service::AppState::new(
+        Arc::new(InMemoryLoanKindRepo::with_kinds(vec![kind])),
+        Arc::new(InMemoryLoanRepo::with_loans(vec![(eur_loan, kind_name)])),
+        Arc::new(InMemoryMembershipReader::from_fixture(&fx)),
+        Arc::new(FakeExchangeRateReader::default()),
+        Arc::new(FixedObligationsReader(
+            CurrencyCode::try_new("MDL")?,
+            dec!(10.00),
+        )),
+        Arc::new(SpyPublisher::new()),
+    ));
+    let req = post_req(
+        "/loans/repayment-plan/generate",
+        fx.owner.user_id,
+        &fx.family_header(),
+        &body.to_string(),
+    )?;
+    assert_problem(
+        mismatch_app,
+        req,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "CURRENCY_MISMATCH",
+    )
+    .await?;
+    Ok(())
+}

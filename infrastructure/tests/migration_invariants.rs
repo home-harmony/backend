@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 
 use infrastructure::db::migrations::{dsql_migrator, postgres_migrator, validate_dsql_invariants};
 
-const EXPECTED_MIGRATION_COUNT: usize = 42;
+const EXPECTED_MIGRATION_COUNT: usize = 44;
 
 const EXPECTED_TABLES: [&str; 18] = [
     "family_families",
@@ -31,7 +31,7 @@ const EXPECTED_TABLES: [&str; 18] = [
     "exchange_rates",
 ];
 
-const EXPECTED_INDEXES: [(usize, &str); 24] = [
+const EXPECTED_INDEXES: [(usize, &str); 26] = [
     (18, "idx_members_family"),
     (19, "idx_accounts_family"),
     (20, "idx_balance_snapshots_account"),
@@ -56,6 +56,8 @@ const EXPECTED_INDEXES: [(usize, &str); 24] = [
     (39, "idx_tx_dst_created"),
     (40, "idx_tx_src_deleted"),
     (41, "idx_tx_dst_deleted"),
+    (42, "idx_loan_payments_pending_ledger"),
+    (43, "idx_loan_payments_pending_reversal"),
 ];
 
 const BANNED_SQL_TOKENS: [&str; 7] = [
@@ -80,6 +82,7 @@ fn embedded_dsql_migrator_has_ordered_non_transactional_migrations() -> Result<(
     expected.push(20261124000002);
     expected.extend(20261127000006..=20261127000007);
     expected.extend(20261204000001..=20261204000004);
+    expected.extend(20261209000001..=20261209000002);
     assert_eq!(versions, expected);
     Ok(())
 }
@@ -164,6 +167,11 @@ fn table_migrations_match_schema_catalog_and_invite_check() {
     );
 
     let loan_payments_sql = migrations[9].sql.as_str();
+    let loans_sql = migrations[8].sql.as_str();
+    assert!(
+        loans_sql.contains("CONSTRAINT debt_loans_same_currency"),
+        "debt_loans must enforce same currency across principal, balance, and monthly_payment"
+    );
     for col in [
         "source_account_id",
         "recorded_by",
