@@ -1,22 +1,29 @@
 //! Blind spec-backed conformance tests for `backend/specs/domain/loan-repayment.md`
-//! (`LN-03`..`LN-08`, `LN-10`..`LN-11`, `LN-13`..`LN-20`, `LN-46`).
+//! (`LN-03`..`LN-08`, `LN-10`..`LN-11`, `LN-13`..`LN-20`, `LN-32`..`LN-43`, `LN-46`).
+
+use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
+use proptest::prelude::{ProptestConfig, prop, prop_assert, prop_assert_eq, prop_oneof, proptest};
+use proptest::strategy::Strategy as PropStrategy;
+use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use uuid::Uuid;
 
 use domain::{
     accounts::AccountKind,
     debt::{
-        AnnualInterestRate, Loan, LoanKind, LoanKindName, LoanKindParams, LoanName, LoanStatus,
-        RecordLoanPaymentParams, RegisterLoanParams, UpdateLoanParams,
+        AnnualInterestRate, ExcludedLoan, Loan, LoanKind, LoanKindName, LoanKindParams, LoanName,
+        LoanStatus, PlanLoanInput, PlanLoanStatus, PlanResult, RecordLoanPaymentParams,
+        RegisterLoanParams, RepaymentPlanCalculator, RepaymentPlanInput, Strategy,
+        UpdateLoanParams, plan_loan_input_from_loan,
     },
     errors::DomainError,
     events::DomainEvent,
     ledger::AccountAccess,
     shared_kernel::{
-        AccountId, CurrencyCode, FamilyActor, FamilyId, GuestPermission, LoanKindId, MemberId,
-        NonNegativeMoney, PositiveMoney, Role,
+        AccountId, CurrencyCode, FamilyActor, FamilyId, GuestPermission, LoanId, LoanKindId,
+        MemberId, NonNegativeMoney, PositiveMoney, Role, YearMonth,
     },
 };
 
@@ -1133,4 +1140,559 @@ fn sample_loan_params(
         opened_at: date,
         expected_payoff_date: None,
     })
+}
+
+// ─── Payoff Engine (Slice B7, LN-32..LN-43) ──────────────────────────────────
+
+fn eur() -> CurrencyCode {
+    CurrencyCode::try_new("EUR").unwrap_or_else(|_| unreachable!())
+}
+
+fn non_neg_eur(amount: Decimal) -> NonNegativeMoney {
+    NonNegativeMoney::new(amount, eur()).unwrap_or_else(|_| unreachable!())
+}
+
+fn ym(year: i32, month: u32) -> YearMonth {
+    YearMonth::from_ym(year, month).unwrap_or_else(|_| unreachable!())
+}
+
+fn active_plan_loan(
+    loan_id: LoanId,
+    balance: Decimal,
+    rate_percent: &str,
+    minimum: Decimal,
+) -> PlanLoanInput {
+    let rate = AnnualInterestRate::from_percent_str(rate_percent)
+        .unwrap_or_else(|_| unreachable!())
+        .as_fraction();
+    PlanLoanInput {
+        loan_id,
+        balance: non_neg_eur(balance),
+        annual_rate_fraction: rate,
+        minimum: non_neg_eur(minimum),
+        status: PlanLoanStatus::Active,
+    }
+}
+
+fn run_plan(strategy: Strategy, extra: Decimal, loans: Vec<PlanLoanInput>) -> PlanResult {
+    RepaymentPlanCalculator::simulate(&RepaymentPlanInput {
+        strategy,
+        plan_currency: eur(),
+        start_month: ym(2026, 12),
+        extra_budget: non_neg_eur(extra),
+        loans,
+    })
+    .unwrap_or_else(|_| unreachable!())
+}
+
+#[test]
+fn ln_32_monthly_interest_uses_round_half_even_at_two_decimals() {
+    let cases = [
+        (dec!(1000.00), "18", dec!(15.00)),
+        (dec!(333.33), "10", dec!(2.78)),
+        (dec!(1.00), "6", dec!(0.00)),
+        (dec!(3.00), "6", dec!(0.02)),
+    ];
+
+    for (balance, rate_str, expected_interest) in cases {
+        let loan = active_plan_loan(LoanId::new_v4(), balance, rate_str, dec!(50.00));
+        let res = run_plan(Strategy::Avalanche, Decimal::ZERO, vec![loan]);
+        assert_eq!(
+            res.projections[0].loans[0].interest.amount(),
+            expected_interest,
+            "LN-32: balance={balance} rate={rate_str}%"
+        );
+    }
+}
+
+#[test]
+fn ln_33_over_minimum_caps_at_due_and_rolls_unspent_minimum() {
+    let loan = active_plan_loan(LoanId::new_v4(), dec!(100.00), "12", dec!(250.00));
+    for strategy in [Strategy::Avalanche, Strategy::Snowball] {
+        let res = run_plan(strategy, Decimal::ZERO, vec![loan.clone()]);
+        assert_eq!(res.summary.months, 1);
+        assert_eq!(res.summary.payoff_month, Some(ym(2026, 12)));
+        let entry = &res.projections[0].loans[0];
+        assert_eq!(entry.payment.amount(), dec!(101.00));
+        assert_eq!(entry.ending_balance.amount(), dec!(0.00));
+    }
+
+    // Two loans: unspent 149.00 minimum from A rolls same-month to B.
+    let id_a = LoanId::new_v4();
+    let id_b = LoanId::new_v4();
+    let a = active_plan_loan(id_a, dec!(100.00), "12", dec!(250.00));
+    let b = active_plan_loan(id_b, dec!(500.00), "0", dec!(50.00));
+    let res = run_plan(Strategy::Avalanche, Decimal::ZERO, vec![a, b]);
+    let b_month1 = res.projections[0]
+        .loans
+        .iter()
+        .find(|e| e.loan_id == id_b)
+        .unwrap();
+    assert_eq!(b_month1.payment.amount(), dec!(199.00));
+    assert_eq!(b_month1.ending_balance.amount(), dec!(301.00));
+}
+
+fn four_target_order_loans() -> (LoanId, LoanId, LoanId, LoanId, Vec<PlanLoanInput>) {
+    let id_a = LoanId::new_v4();
+    let id_c = LoanId::new_v4();
+    let id_1 = LoanId::new_v4();
+    let id_2 = LoanId::new_v4();
+    let (id_b, id_d) = if id_1 < id_2 {
+        (id_1, id_2)
+    } else {
+        (id_2, id_1)
+    };
+    let loans = vec![
+        active_plan_loan(id_a, dec!(5000.00), "20", dec!(150.00)),
+        active_plan_loan(id_b, dec!(2000.00), "20", dec!(100.00)),
+        active_plan_loan(id_c, dec!(9000.00), "25", dec!(250.00)),
+        active_plan_loan(id_d, dec!(2000.00), "20", dec!(100.00)),
+    ];
+    (id_a, id_b, id_c, id_d, loans)
+}
+
+#[test]
+fn ln_34_avalanche_orders_rate_desc_balance_asc_loan_id_asc() {
+    let (id_a, id_b, id_c, id_d, loans) = four_target_order_loans();
+    let res = run_plan(Strategy::Avalanche, dec!(100.00), loans);
+    let actual_order: Vec<LoanId> = res.projections[0]
+        .loans
+        .iter()
+        .map(|entry| entry.loan_id)
+        .collect();
+    assert_eq!(actual_order, vec![id_c, id_b, id_d, id_a]);
+}
+
+#[test]
+fn ln_35_snowball_orders_starting_balance_asc_rate_desc_loan_id_asc_fixed() {
+    let (id_a, id_b, id_c, id_d, loans) = four_target_order_loans();
+    let res = run_plan(Strategy::Snowball, dec!(100.00), loans);
+    let actual_order: Vec<LoanId> = res.projections[0]
+        .loans
+        .iter()
+        .map(|entry| entry.loan_id)
+        .collect();
+    assert_eq!(actual_order, vec![id_b, id_d, id_a, id_c]);
+
+    // Fixed starting balance order: after month 1 balances cross (`next` 250 < `tiny` 370),
+    // yet target priority remains `tiny` first in month 2 (unlike dynamic re-sorting).
+    let tiny = LoanId::new_v4();
+    let next = LoanId::new_v4();
+    let res_fixed = run_plan(
+        Strategy::Snowball,
+        dec!(10.00),
+        vec![
+            active_plan_loan(next, dec!(500.00), "0", dec!(250.00)),
+            active_plan_loan(tiny, dec!(400.00), "0", dec!(20.00)),
+        ],
+    );
+    let tiny_m1 = res_fixed.projections[0]
+        .loans
+        .iter()
+        .find(|e| e.loan_id == tiny)
+        .unwrap();
+    let next_m1 = res_fixed.projections[0]
+        .loans
+        .iter()
+        .find(|e| e.loan_id == next)
+        .unwrap();
+    assert_eq!(tiny_m1.ending_balance.amount(), dec!(370.00));
+    assert_eq!(next_m1.ending_balance.amount(), dec!(250.00));
+
+    let tiny_m2 = res_fixed.projections[1]
+        .loans
+        .iter()
+        .find(|e| e.loan_id == tiny)
+        .unwrap();
+    let next_m2 = res_fixed.projections[1]
+        .loans
+        .iter()
+        .find(|e| e.loan_id == next)
+        .unwrap();
+    assert_eq!(tiny_m2.payment.amount(), dec!(30.00));
+    assert_eq!(next_m2.payment.amount(), dec!(250.00));
+}
+
+#[test]
+fn ln_36_snowflake_rollover_transfers_unspent_and_freed_minimums() {
+    let id_a = LoanId::new_v4();
+    let id_b = LoanId::new_v4();
+    let loans = vec![
+        active_plan_loan(id_a, dec!(250.00), "0", dec!(100.00)),
+        active_plan_loan(id_b, dec!(1000.00), "0", dec!(100.00)),
+    ];
+
+    for strategy in [Strategy::Avalanche, Strategy::Snowball] {
+        let res = run_plan(strategy, dec!(100.00), loans.clone());
+        assert_eq!(res.summary.months, 5);
+        assert_eq!(res.summary.payoff_month, Some(ym(2027, 4)));
+
+        let by_id = |month: usize, id: LoanId| {
+            res.projections[month]
+                .loans
+                .iter()
+                .find(|e| e.loan_id == id)
+                .unwrap()
+                .clone()
+        };
+
+        assert_eq!(by_id(0, id_a).payment.amount(), dec!(200.00));
+        assert_eq!(by_id(0, id_a).ending_balance.amount(), dec!(50.00));
+        assert_eq!(by_id(0, id_b).payment.amount(), dec!(100.00));
+        assert_eq!(by_id(0, id_b).ending_balance.amount(), dec!(900.00));
+
+        assert_eq!(by_id(1, id_a).payment.amount(), dec!(50.00));
+        assert_eq!(by_id(1, id_a).ending_balance.amount(), dec!(0.00));
+        assert_eq!(by_id(1, id_b).payment.amount(), dec!(250.00));
+        assert_eq!(by_id(1, id_b).ending_balance.amount(), dec!(650.00));
+
+        assert_eq!(by_id(2, id_b).payment.amount(), dec!(300.00));
+        assert_eq!(by_id(2, id_b).ending_balance.amount(), dec!(350.00));
+        assert_eq!(by_id(3, id_b).payment.amount(), dec!(300.00));
+        assert_eq!(by_id(3, id_b).ending_balance.amount(), dec!(50.00));
+        assert_eq!(by_id(4, id_b).payment.amount(), dec!(50.00));
+        assert_eq!(by_id(4, id_b).ending_balance.amount(), dec!(0.00));
+
+        let sum_a = res
+            .loan_summaries
+            .iter()
+            .find(|s| s.loan_id == id_a)
+            .unwrap();
+        let sum_b = res
+            .loan_summaries
+            .iter()
+            .find(|s| s.loan_id == id_b)
+            .unwrap();
+        assert_eq!(sum_a.payoff_month_index, Some(2));
+        assert_eq!(sum_b.payoff_month_index, Some(5));
+    }
+}
+
+#[test]
+fn ln_37_baseline_runs_minimums_only_without_rollover_and_computes_savings() {
+    let a = active_plan_loan(LoanId::new_v4(), dec!(250.00), "12", dec!(100.00));
+    let b = active_plan_loan(LoanId::new_v4(), dec!(1000.00), "18", dec!(100.00));
+    let res = run_plan(Strategy::Avalanche, dec!(200.00), vec![a, b]);
+
+    assert!(res.baseline.months > res.summary.months);
+    assert!(res.baseline.total_interest.amount() > res.summary.total_interest.amount());
+    assert_eq!(
+        res.interest_saved.amount(),
+        res.baseline.total_interest.amount() - res.summary.total_interest.amount()
+    );
+    assert_eq!(
+        res.months_saved,
+        i32::try_from(res.baseline.months).unwrap() - i32::try_from(res.summary.months).unwrap()
+    );
+
+    // Explicitly prove baseline disables freed-minimum rollover even with extra_budget = 0.00:
+    // Loan A (200 @ 0%, min 100) finishes month 2; strategy rolls +100 into B (6 months total:
+    // 100+100 on B in m1-2 leaves 800, then 200/mo in m3-6), while baseline pays B only
+    // 100/mo for all 10 months (`months_saved == 4`).
+    let no_extra = run_plan(
+        Strategy::Snowball,
+        Decimal::ZERO,
+        vec![
+            active_plan_loan(LoanId::new_v4(), dec!(200.00), "0", dec!(100.00)),
+            active_plan_loan(LoanId::new_v4(), dec!(1000.00), "0", dec!(100.00)),
+        ],
+    );
+    assert_eq!(no_extra.summary.months, 6);
+    assert_eq!(no_extra.baseline.months, 10);
+    assert_eq!(no_extra.months_saved, 4);
+}
+
+#[test]
+fn ln_38_horizon_cap_fails_when_nothing_pays_off_and_reports_unpaid_when_partial() {
+    let big_id = LoanId::new_v4();
+    let big = active_plan_loan(big_id, dec!(10000.00), "36", dec!(100.00));
+    let err = RepaymentPlanCalculator::simulate(&RepaymentPlanInput {
+        strategy: Strategy::Avalanche,
+        plan_currency: eur(),
+        start_month: ym(2026, 12),
+        extra_budget: non_neg_eur(Decimal::ZERO),
+        loans: vec![big.clone()],
+    });
+    assert_eq!(err, Err(DomainError::PlanHorizonExceeded { months: 600 }));
+
+    let small_id = LoanId::new_v4();
+    let small = active_plan_loan(small_id, dec!(100.00), "0", dec!(50.00));
+    let partial = run_plan(Strategy::Snowball, Decimal::ZERO, vec![big, small]);
+    assert_eq!(partial.summary.months, 600);
+    assert_eq!(partial.summary.payoff_month, None);
+
+    let small_sum = partial
+        .loan_summaries
+        .iter()
+        .find(|s| s.loan_id == small_id)
+        .unwrap();
+    let big_sum = partial
+        .loan_summaries
+        .iter()
+        .find(|s| s.loan_id == big_id)
+        .unwrap();
+    assert_eq!(small_sum.payoff_month_index, Some(2));
+    assert_eq!(big_sum.payoff_month, None);
+    assert!(big_sum.remaining_balance.amount() > Decimal::ZERO);
+}
+
+#[test]
+fn ln_39_negative_amortization_flag_set_when_payment_at_or_below_interest() {
+    let id = LoanId::new_v4();
+    let neg_loan = active_plan_loan(id, dec!(10000.00), "36", dec!(250.00));
+    let err = RepaymentPlanCalculator::simulate(&RepaymentPlanInput {
+        strategy: Strategy::Avalanche,
+        plan_currency: eur(),
+        start_month: ym(2026, 12),
+        extra_budget: non_neg_eur(Decimal::ZERO),
+        loans: vec![neg_loan.clone()],
+    });
+    assert_eq!(err, Err(DomainError::PlanHorizonExceeded { months: 600 }));
+
+    // Add extra=100 -> strategy succeeds (350 > 300 -> negative_amortization == false) while
+    // paired with a small loan at extra=0 -> big loan hits negative amortization.
+    let ok_plan = run_plan(Strategy::Avalanche, dec!(100.00), vec![neg_loan.clone()]);
+    assert!(!ok_plan.loan_summaries[0].negative_amortization);
+
+    let tiny = active_plan_loan(LoanId::new_v4(), dec!(50.00), "0", dec!(50.00));
+    let mixed = run_plan(Strategy::Avalanche, Decimal::ZERO, vec![neg_loan, tiny]);
+    let big_sum = mixed
+        .loan_summaries
+        .iter()
+        .find(|s| s.loan_id == id)
+        .unwrap();
+    assert!(big_sum.negative_amortization);
+}
+
+#[test]
+fn ln_40_excludes_paused_paid_off_and_deleted_loans_and_builds_from_aggregates() {
+    let active_loan = default_b3_loan();
+    let mut paused_loan = default_b3_loan();
+    paused_loan
+        .update_at(
+            update_status_params(actor(Role::Owner), LoanStatus::Paused),
+            &system_kind().unwrap(),
+            base_time(),
+        )
+        .unwrap();
+
+    let mut paid_off_loan = default_b3_loan();
+    let payer = active_eur_account(actor(Role::Owner).member_id());
+    paid_off_loan
+        .record_payment_at(
+            payment_params(
+                actor(Role::Owner),
+                d(2026, 12, 10),
+                dec!(1000.00),
+                dec!(1000.00),
+                dec!(0.00),
+                &eur(),
+            ),
+            &payer,
+            base_time(),
+        )
+        .unwrap();
+
+    let mut deleted_loan = default_b3_loan();
+    deleted_loan
+        .soft_delete_at(actor(Role::Owner), base_time())
+        .unwrap();
+
+    let inputs = vec![
+        plan_loan_input_from_loan(&active_loan, non_neg_eur(dec!(250.00))),
+        plan_loan_input_from_loan(&paused_loan, non_neg_eur(dec!(250.00))),
+        plan_loan_input_from_loan(&paid_off_loan, non_neg_eur(dec!(250.00))),
+        plan_loan_input_from_loan(&deleted_loan, non_neg_eur(dec!(250.00))),
+    ];
+    let res = run_plan(Strategy::Avalanche, Decimal::ZERO, inputs);
+    assert_eq!(res.loan_summaries.len(), 1);
+    assert_eq!(res.loan_summaries[0].loan_id, active_loan.id());
+
+    let mut expected_excluded = vec![
+        ExcludedLoan {
+            loan_id: paused_loan.id(),
+            status: PlanLoanStatus::Paused,
+        },
+        ExcludedLoan {
+            loan_id: paid_off_loan.id(),
+            status: PlanLoanStatus::PaidOff,
+        },
+        ExcludedLoan {
+            loan_id: deleted_loan.id(),
+            status: PlanLoanStatus::Deleted,
+        },
+    ];
+    expected_excluded.sort_by_key(|e| e.loan_id);
+    assert_eq!(res.excluded_loans, expected_excluded);
+
+    // Empty active portfolio returns empty 0-month plan cleanly.
+    let empty_only = run_plan(
+        Strategy::Snowball,
+        dec!(100.00),
+        vec![plan_loan_input_from_loan(
+            &paused_loan,
+            non_neg_eur(dec!(250.00)),
+        )],
+    );
+    assert_eq!(empty_only.summary.months, 0);
+    assert_eq!(empty_only.summary.payoff_month, None);
+    assert!(empty_only.projections.is_empty());
+    assert_eq!(empty_only.excluded_loans.len(), 1);
+}
+
+fn arb_plan_loans() -> impl PropStrategy<Value = (Vec<PlanLoanInput>, Decimal)> {
+    let extreme_loan = (1_i64..=100_000_000, 0_i64..=9_999_999, 1_i64..=5_000_000);
+    let solvable_loan = (1_i64..=5_000_000, 0_i64..=360_000, 5_000_i64..=5_000_000);
+    let loan_strat = prop_oneof![solvable_loan, extreme_loan];
+    (prop::collection::vec(loan_strat, 1..=6), 0_i64..=5_000_000).prop_map(|(rows, extra_cents)| {
+        let loans = rows
+            .into_iter()
+            .map(|(bal_cents, rate_micros, min_cents)| PlanLoanInput {
+                loan_id: LoanId::new_v4(),
+                balance: non_neg_eur(Decimal::new(bal_cents, 2)),
+                annual_rate_fraction: Decimal::new(rate_micros, 6),
+                minimum: non_neg_eur(Decimal::new(min_cents, 2)),
+                status: PlanLoanStatus::Active,
+            })
+            .collect();
+        (loans, Decimal::new(extra_cents, 2))
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn ln_41_prop_balances_non_negative_and_payments_capped((loans, extra) in arb_plan_loans()) {
+        for strategy in [Strategy::Avalanche, Strategy::Snowball] {
+            let plan = match RepaymentPlanCalculator::simulate(&RepaymentPlanInput {
+                strategy,
+                plan_currency: eur(),
+                start_month: ym(2026, 12),
+                extra_budget: non_neg_eur(extra),
+                loans: loans.clone(),
+            }) {
+                Ok(plan) => plan,
+                Err(DomainError::PlanHorizonExceeded { .. } | DomainError::ArithmeticOverflow { .. }) => {
+                    continue;
+                }
+                Err(other) => {
+                    prop_assert!(false, "unexpected simulation error: {other}");
+                    continue;
+                }
+            };
+
+            let mut paid_off_ids = std::collections::BTreeSet::new();
+            for month in &plan.projections {
+                for entry in &month.loans {
+                    let starting = entry.starting_balance.amount();
+                    let interest = entry.interest.amount();
+                    let payment = entry.payment.amount();
+                    let ending = entry.ending_balance.amount();
+
+                    prop_assert!(ending >= Decimal::ZERO);
+                    prop_assert!(payment <= starting + interest);
+                    if paid_off_ids.contains(&entry.loan_id) {
+                        prop_assert_eq!(payment, Decimal::ZERO);
+                        prop_assert_eq!(ending, Decimal::ZERO);
+                    } else if ending == Decimal::ZERO {
+                        paid_off_ids.insert(entry.loan_id);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ln_42_prop_principal_paid_sums_to_starting_balance((loans, extra) in arb_plan_loans()) {
+        let starting_by_id: BTreeMap<LoanId, Decimal> = loans
+            .iter()
+            .map(|l| (l.loan_id, l.balance.amount()))
+            .collect();
+
+        for strategy in [Strategy::Avalanche, Strategy::Snowball] {
+            let plan = match RepaymentPlanCalculator::simulate(&RepaymentPlanInput {
+                strategy,
+                plan_currency: eur(),
+                start_month: ym(2026, 12),
+                extra_budget: non_neg_eur(extra),
+                loans: loans.clone(),
+            }) {
+                Ok(plan) => plan,
+                Err(DomainError::PlanHorizonExceeded { .. } | DomainError::ArithmeticOverflow { .. }) => {
+                    continue;
+                }
+                Err(other) => {
+                    prop_assert!(false, "unexpected simulation error: {other}");
+                    continue;
+                }
+            };
+
+            for summary in &plan.loan_summaries {
+                let Some(payoff_m) = summary.payoff_month_index else {
+                    continue;
+                };
+                let mut principal_sum = Decimal::ZERO;
+                let mut interest_sum = Decimal::ZERO;
+                for month in plan.projections.iter().take(usize::try_from(payoff_m).unwrap_or(0)) {
+                    for entry in month.loans.iter().filter(|e| e.loan_id == summary.loan_id) {
+                        principal_sum += entry.payment.amount() - entry.interest.amount();
+                        interest_sum += entry.interest.amount();
+                    }
+                }
+                let starting = starting_by_id.get(&summary.loan_id).copied().unwrap_or(Decimal::ZERO);
+                prop_assert_eq!(principal_sum, starting);
+                prop_assert_eq!(interest_sum, summary.total_interest.amount());
+            }
+        }
+    }
+
+    #[test]
+    fn ln_43_prop_deterministic_and_avalanche_beats_snowball((mut loans, extra) in arb_plan_loans()) {
+        let run = |strategy: Strategy, list: Vec<PlanLoanInput>| {
+            RepaymentPlanCalculator::simulate(&RepaymentPlanInput {
+                strategy,
+                plan_currency: eur(),
+                start_month: ym(2026, 12),
+                extra_budget: non_neg_eur(extra),
+                loans: list,
+            })
+        };
+
+        let ava_first = run(Strategy::Avalanche, loans.clone());
+        let ava_second = run(Strategy::Avalanche, loans.clone());
+        prop_assert_eq!(&ava_first, &ava_second);
+
+        loans.rotate_left(1);
+        loans.reverse();
+        let ava_permuted = run(Strategy::Avalanche, loans.clone());
+        prop_assert_eq!(&ava_first, &ava_permuted);
+
+        let snow = run(Strategy::Snowball, loans.clone());
+        match (ava_first, snow) {
+            (Ok(a), Ok(s)) => {
+                if a.summary.payoff_month.is_some() && s.summary.payoff_month.is_some() {
+                    let max_months = a.summary.months.max(s.summary.months);
+                    let tolerance = Decimal::new(1, 2)
+                        * Decimal::from(max_months)
+                        * Decimal::from(loans.len());
+                    prop_assert!(
+                        a.summary.total_interest.amount() <= s.summary.total_interest.amount() + tolerance
+                    );
+                }
+            }
+            (
+                Ok(_)
+                | Err(DomainError::PlanHorizonExceeded { .. } | DomainError::ArithmeticOverflow { .. }),
+                Ok(_)
+                | Err(DomainError::PlanHorizonExceeded { .. } | DomainError::ArithmeticOverflow { .. }),
+            ) => {}
+            (a_res, s_res) => {
+                prop_assert!(
+                    false,
+                    "unexpected strategy error: avalanche={a_res:?} snowball={s_res:?}"
+                );
+            }
+        }
+    }
 }

@@ -9,7 +9,7 @@
 - **Sources**: [ADR-0007](../../../documentation/decisions/0007-loan-kind-dictionary.md), [ADR-0008](../../../documentation/decisions/0008-loan-payment-child-entity.md), [ADR-0009](../../../documentation/decisions/0009-event-driven-loan-payment-ledger.md) (all revised 2026-12-04), [`sprint_4_plan.md`](../../../documentation/roadmap/sprint-4/sprint_4_plan.md) §4 (`S4-P0-3` – `S4-P0-17`, decided 2026-12-04)
 - **Slices**: B1 `LN-01..05` · B2 `LN-06..12` · B3 `LN-13..20`, `LN-46..47` · B4 `LN-21`, `LN-48` · B6 (stretch) `LN-28..31` · B7 `LN-32..43` · B8 `LN-44..45`. **`LN-22..27` are reserved for Sprint 5** (credit-card linking, `S4-P0-2`/`-10`/`-18`) and intentionally not written.
 
-> `LN-01..21` and `LN-46..48` (Slices B1–B4) are `Approved`. Remaining rules (`B6` stretch, `B7`, `B8`) stay `Draft` until their slice starts, so `spec_traceability` stays green.
+> `LN-01..21`, `LN-32..43`, and `LN-46..48` (Slices B1–B4, B7) are `Approved`. Remaining rules (`B6` stretch `LN-28..31`, `B8` `LN-44..45`) stay `Draft` until their slice starts, so `spec_traceability` stays green.
 
 ---
 
@@ -99,18 +99,18 @@ All rows use plan currency `EUR`, `extra_budget = 0.00` unless stated. "Minimum"
 
 | ID | Status | Origin | Given State | Action / Input | Expected Result / Next State |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `LN-32` | `Draft` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | One loan, balance `b`, annual rate `r` | `simulate` month 1 interest | `interest = round_half_even(b × r / 12, 2)`: `1000.00`, `18 %` → `15.00`; `333.33`, `10 %` → `2.78`; `1.00`, `6 %` → `0.00` (`0.005`); `3.00`, `6 %` → `0.02` (`0.015`) |
-| `LN-33` | `Draft` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | One loan, balance `100.00`, rate `12 %`, minimum `250.00` | `simulate`, any strategy | Month 1 payment `101.00` (capped at `balance + interest`), balance `0.00`, `payoff_month` = month 1. The unspent `149.00` goes to the next target loan in the same month if there is one (`LN-36`); with a single loan it is unused |
-| `LN-34` | `Draft` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | Loans `A` (`20 %`, `5000.00`), `B` (`20 %`, `2000.00`), `C` (`25 %`, `9000.00`), `D` (`20 %`, `2000.00`, `loan_id` greater than `B`) | Avalanche target order | `C, B, D, A` (rate desc, then balance asc, then `loan_id` asc) |
-| `LN-35` | `Draft` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | Same loans as `LN-34` | Snowball target order | `B, D, A, C` (balance asc, then rate desc, then `loan_id` asc), fixed from the balances at plan start (see Open Questions) |
-| `LN-36` | `Draft` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | `A` (`0 %`, `250.00`, min `100.00`), `B` (`0 %`, `1000.00`, min `100.00`), `extra_budget = 100.00`; target `A` first (both strategies) | `simulate` | Month 1: `A` gets `200.00` (min + pool) → `50.00`; `B` gets `100.00` → `900.00`. Month 2: `A` needs `50.00`; the unspent `50.00` of its minimum and the `100.00` pool go to `B` in the same month → `B` pays `250.00` → `650.00`. From month 3 the pool is `extra_budget` + `A`'s freed minimum (`200.00`): `B` pays `300.00` → `350.00`, month 4 → `50.00`, month 5 pays `50.00` → `0.00`. `A` pays off in month 2, `B` in month 5 |
-| `LN-37` | `Draft` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | Any portfolio, `extra_budget = 200.00` | `simulate` | Result contains a baseline run with minimums only, no extra budget and no rollover; `interest_saved == baseline.total_interest − strategy.total_interest` and `months_saved == baseline.months − strategy.months` |
-| `LN-38` | `Draft` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | (a) one loan `10000.00`, `36 %` (interest `300.00`), min `100.00`, `extra_budget = 0.00`; (b) that loan plus a `0 %` loan `100.00` with min `50.00` | `simulate` with a 600-month cap | (a) `Err(DomainError::PlanHorizonExceeded { months: 600 })`; (b) `Ok`: the small loan has `payoff_month` = month 2; the big loan (min `100.00` + freed `50.00` < interest) has `payoff_month == None` and is listed as unpaid at month 600 |
-| `LN-39` | `Draft` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | Loan balance `10000.00`, `36 %` (interest `300.00`), minimum `250.00`; `extra_budget = 0.00`; then `extra_budget = 100.00` with this loan as target | `simulate` | With `0.00`: `negative_amortization == true` for that loan. With `100.00`: `false` (payment `350.00 > 300.00`) |
-| `LN-40` | `Draft` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | Loans `Active`, `Paused`, `PaidOff` (balance `0.00`), soft-deleted | Plan input building + `simulate` | Only the `Active` loan appears in the result; `Paused`, `PaidOff` and deleted loans are excluded and listed in `excluded_loans` with their status |
+| `LN-32` | `Approved` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | One loan, balance `b`, annual rate `r` | `simulate` month 1 interest | `interest = round_half_even(b × r / 12, 2)`: `1000.00`, `18 %` → `15.00`; `333.33`, `10 %` → `2.78`; `1.00`, `6 %` → `0.00` (`0.005`); `3.00`, `6 %` → `0.02` (`0.015`) |
+| `LN-33` | `Approved` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | One loan, balance `100.00`, rate `12 %`, minimum `250.00` | `simulate`, any strategy | Month 1 payment `101.00` (capped at `balance + interest`), balance `0.00`, `payoff_month` = month 1. The unspent `149.00` goes to the next target loan in the same month if there is one (`LN-36`); with a single loan it is unused |
+| `LN-34` | `Approved` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | Loans `A` (`20 %`, `5000.00`), `B` (`20 %`, `2000.00`), `C` (`25 %`, `9000.00`), `D` (`20 %`, `2000.00`, `loan_id` greater than `B`) | Avalanche target order | `C, B, D, A` (rate desc, then balance asc, then `loan_id` asc) |
+| `LN-35` | `Approved` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | Same loans as `LN-34` | Snowball target order | `B, D, A, C` (balance asc, then rate desc, then `loan_id` asc), fixed from the balances at plan start |
+| `LN-36` | `Approved` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | `A` (`0 %`, `250.00`, min `100.00`), `B` (`0 %`, `1000.00`, min `100.00`), `extra_budget = 100.00`; target `A` first (both strategies) | `simulate` | Month 1: `A` gets `200.00` (min + pool) → `50.00`; `B` gets `100.00` → `900.00`. Month 2: `A` needs `50.00`; the unspent `50.00` of its minimum and the `100.00` pool go to `B` in the same month → `B` pays `250.00` → `650.00`. From month 3 the pool is `extra_budget` + `A`'s freed minimum (`200.00`): `B` pays `300.00` → `350.00`, month 4 → `50.00`, month 5 pays `50.00` → `0.00`. `A` pays off in month 2, `B` in month 5 |
+| `LN-37` | `Approved` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | Any portfolio, `extra_budget = 200.00` | `simulate` | Result contains a baseline run with minimums only, no extra budget and no rollover; `interest_saved == baseline.total_interest − strategy.total_interest` and `months_saved == baseline.months − strategy.months` |
+| `LN-38` | `Approved` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | (a) one loan `10000.00`, `36 %` (interest `300.00`), min `100.00`, `extra_budget = 0.00`; (b) that loan plus a `0 %` loan `100.00` with min `50.00` | `simulate` with a 600-month cap | (a) `Err(DomainError::PlanHorizonExceeded { months: 600 })`; (b) `Ok`: the small loan has `payoff_month` = month 2; the big loan (min `100.00` + freed `50.00` < interest) has `payoff_month == None` and is listed as unpaid at month 600 |
+| `LN-39` | `Approved` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | Loan balance `10000.00`, `36 %` (interest `300.00`), minimum `250.00`; `extra_budget = 0.00`; then `extra_budget = 100.00` with this loan as target | `simulate` | With `0.00`: `negative_amortization == true` for that loan. With `100.00`: `false` (payment `350.00 > 300.00`) |
+| `LN-40` | `Approved` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | Loans `Active`, `Paused`, `PaidOff` (balance `0.00`), soft-deleted | Plan input building + `simulate` | Only the `Active` loan appears in the result; `Paused`, `PaidOff` and deleted loans are excluded and listed in `excluded_loans` with their status |
 
 ### LN-41 — Engine balances never go negative and payments never exceed balance plus interest
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-4/sprint_4_plan.md`
 - **For all**: 1..=6 `Active` loans with balances `0.01..=1_000_000.00`, rates `0 %..=999.9999 %`, minimums `0.01..=50_000.00`, `extra_budget` `0.00..=50_000.00`, both strategies.
 - **Then**: in every `MonthlyProjection`, every loan balance is `≥ 0.00`, and every payment is `≤ balance_before + interest` of that month; once a loan's balance is `0.00` it stays `0.00` with payment `0.00`.
@@ -118,7 +118,7 @@ All rows use plan currency `EUR`, `extra_budget = 0.00` unless stated. "Minimum"
 - **Boundary Examples**: balance `0.01` with minimum `50.00` → one payment of `0.01 + interest`; rate `0 %` → interest `0.00` every month.
 
 ### LN-42 — Principal paid sums to the starting balance for every paid-off loan
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-4/sprint_4_plan.md`
 - **For all**: same input space as `LN-41`.
 - **Then**: for each loan with `payoff_month == Some(m)`, `Σ (payment − interest)` over months `1..=m` equals its starting balance exactly; `Σ interest` equals its `total_interest`.
@@ -126,7 +126,7 @@ All rows use plan currency `EUR`, `extra_budget = 0.00` unless stated. "Minimum"
 - **Boundary Examples**: a loan paid off in month 1; a loan paid off in month 600.
 
 ### LN-43 — Plans are deterministic and Avalanche never costs more interest than Snowball
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-4/sprint_4_plan.md`
 - **For all**: same input space as `LN-41`, plus any permutation of the input loan list.
 - **Then**:
@@ -146,7 +146,7 @@ All rows use plan currency `EUR`, `extra_budget = 0.00` unless stated. "Minimum"
 
 ## Open Questions
 
-- `LN-35` — Snowball order fixed from the balances at plan start (classic method, assumed above), or re-sorted every month by current balance?
+None.
 
 ---
 

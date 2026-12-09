@@ -21,4 +21,34 @@ pub use ports::{
     LoanWithKind, PendingLedgerizationPayment, RecordLoanPaymentOutcome,
     ZeroLinkedObligationsReader,
 };
+pub use repayment::{
+    ExcludedLoan, LoanMonthEntry, LoanPayoffSummary, MAX_HORIZON_MONTHS, MonthlyProjection,
+    PlanLoanInput, PlanLoanStatus, PlanResult, PlanSummary, RepaymentPlanCalculator,
+    RepaymentPlanInput, Strategy, compute_monthly_interest,
+};
 pub use value_objects::{AnnualInterestRate, LenderName, LoanKindName, LoanName, LoanStatus};
+
+/// Converts a domain [`Loan`] and its computed `minimum` (`DebtServiceCost`) into a
+/// [`PlanLoanInput`] for [`RepaymentPlanCalculator::simulate`].
+#[must_use]
+pub fn plan_loan_input_from_loan(
+    loan: &Loan,
+    minimum: crate::shared_kernel::NonNegativeMoney,
+) -> PlanLoanInput {
+    let status = if loan.is_deleted() {
+        PlanLoanStatus::Deleted
+    } else {
+        match loan.status() {
+            LoanStatus::Active => PlanLoanStatus::Active,
+            LoanStatus::Paused => PlanLoanStatus::Paused,
+            LoanStatus::PaidOff => PlanLoanStatus::PaidOff,
+        }
+    };
+    PlanLoanInput {
+        loan_id: loan.id(),
+        balance: loan.current_balance().clone(),
+        annual_rate_fraction: loan.annual_interest_rate().as_fraction(),
+        minimum,
+        status,
+    }
+}
