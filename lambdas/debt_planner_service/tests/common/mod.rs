@@ -12,7 +12,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{HeaderMap, Method, Request, StatusCode, header},
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use lambda_http::{
     aws_lambda_events::apigw::{
         ApiGatewayRequestAuthorizer, ApiGatewayRequestAuthorizerJwtDescription,
@@ -28,10 +28,10 @@ use tower::ServiceExt;
 use debt_planner_service::{AppState, build_router};
 use domain::{
     debt::{
-        Loan, LoanKind, LoanKindName, LoanKindParams, LoanKindRepository, LoanName, LoanPayment,
-        LoanPaymentIdempotencyPayload, LoanPaymentListFilter, LoanPaymentParams, LoanRepository,
-        LoanWithKind, PendingLedgerizationPayment, RecordLoanPaymentOutcome,
-        ZeroLinkedObligationsReader,
+        LedgerSweepClaim, Loan, LoanKind, LoanKindName, LoanKindParams, LoanKindRepository,
+        LoanName, LoanPayment, LoanPaymentIdempotencyPayload, LoanPaymentListFilter,
+        LoanPaymentParams, LoanRepository, LoanWithKind, PendingLedgerizationPayment,
+        RecordLoanPaymentOutcome, ZeroLinkedObligationsReader,
     },
     errors::DomainError,
     events::DomainEvent,
@@ -352,12 +352,16 @@ impl LoanRepository for InMemoryLoanRepo {
         op: F,
     ) -> Result<(RecordLoanPaymentOutcome, Vec<DomainEvent>), DomainError>
     where
-        F: Fn(&mut Loan, &AccountAccess) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>
+        F: Fn(
+                &mut Loan,
+                &AccountAccess,
+                Option<NaiveDate>,
+            ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>
             + Send
             + Sync,
     {
         self.check_fail()?;
-        {
+        let latest_paid_at = {
             let payments = self.payments.lock().await;
             if let Some(existing) = payments
                 .iter()
@@ -369,7 +373,13 @@ impl LoanRepository for InMemoryLoanRepo {
                     Vec::new(),
                 ));
             }
-        }
+            payments
+                .iter()
+                .filter(|p| p.family_id() == family_id && p.loan_id() == loan_id)
+                .filter(|p| !p.is_reversed())
+                .map(LoanPayment::paid_at)
+                .max()
+        };
 
         let mut loans = self.loans.lock().await;
         let (existing_loan, _) = loans
@@ -388,7 +398,7 @@ impl LoanRepository for InMemoryLoanRepo {
             })?;
 
         let mut cloned = existing_loan.clone();
-        let (payment, events) = op(&mut cloned, &payer)?;
+        let (payment, events) = op(&mut cloned, &payer, latest_paid_at)?;
         *existing_loan = cloned;
         self.payments.lock().await.push(payment.clone());
         Ok((RecordLoanPaymentOutcome::Created(payment), events))
@@ -432,34 +442,18 @@ impl LoanRepository for InMemoryLoanRepo {
             .iter_mut()
             .find(|p| p.family_id() == family_id && p.id() == payment_id && !p.is_ledgerized())
         {
-            *slot = LoanPayment::reconstitute(LoanPaymentParams {
-                id: slot.id(),
-                loan_id: slot.loan_id(),
-                family_id: slot.family_id(),
-                source_account_id: slot.source_account_id(),
-                recorded_by: slot.recorded_by(),
-                paid_at: slot.paid_at(),
-                amount: slot.amount().clone(),
-                principal_portion: slot.principal_portion().clone(),
-                interest_portion: slot.interest_portion().clone(),
-                remaining_balance: slot.remaining_balance().clone(),
-                prev_next_payment_date: slot.prev_next_payment_date(),
-                linked_transaction_id: Some(transaction_id),
-                idempotency_key: slot.idempotency_key(),
-                created_at: slot.created_at(),
-                reversed_at: slot.reversed_at(),
-                reversed_by: slot.reversed_by(),
-                reversal_transaction_id: slot.reversal_transaction_id(),
-            });
+            *slot = with_ledger_links(slot, Some(transaction_id), slot.reversal_transaction_id());
         }
         Ok(())
     }
 
-    async fn find_pending_ledgerization(
+    /// In-memory claim: no `LN-51` bookkeeping (covered by the PostgreSQL tests).
+    async fn claim_pending_ledgerization(
         &self,
+        _now: DateTime<Utc>,
         created_before: DateTime<Utc>,
         limit: u32,
-    ) -> Result<Vec<PendingLedgerizationPayment>, DomainError> {
+    ) -> Result<LedgerSweepClaim<PendingLedgerizationPayment>, DomainError> {
         self.check_fail()?;
         let loans = self.loans.lock().await;
         let payments = self.payments.lock().await;
@@ -480,7 +474,10 @@ impl LoanRepository for InMemoryLoanRepo {
             .collect();
         out.sort_by_key(|entry| (entry.payment.created_at(), entry.payment.id()));
         out.truncate(usize::try_from(limit.clamp(1, 500)).unwrap_or(500));
-        Ok(out)
+        Ok(LedgerSweepClaim {
+            republish: out,
+            newly_failed: Vec::new(),
+        })
     }
 
     async fn reverse_payment<F>(
@@ -551,34 +548,21 @@ impl LoanRepository for InMemoryLoanRepo {
                 && p.id() == payment_id
                 && p.reversal_transaction_id().is_none()
         }) {
-            *slot = LoanPayment::reconstitute(LoanPaymentParams {
-                id: slot.id(),
-                loan_id: slot.loan_id(),
-                family_id: slot.family_id(),
-                source_account_id: slot.source_account_id(),
-                recorded_by: slot.recorded_by(),
-                paid_at: slot.paid_at(),
-                amount: slot.amount().clone(),
-                principal_portion: slot.principal_portion().clone(),
-                interest_portion: slot.interest_portion().clone(),
-                remaining_balance: slot.remaining_balance().clone(),
-                prev_next_payment_date: slot.prev_next_payment_date(),
-                linked_transaction_id: slot.linked_transaction_id(),
-                idempotency_key: slot.idempotency_key(),
-                created_at: slot.created_at(),
-                reversed_at: slot.reversed_at(),
-                reversed_by: slot.reversed_by(),
-                reversal_transaction_id: Some(reversal_transaction_id),
-            });
+            *slot = with_ledger_links(
+                slot,
+                slot.linked_transaction_id(),
+                Some(reversal_transaction_id),
+            );
         }
         Ok(())
     }
 
-    async fn find_pending_reversal_ledgerization(
+    async fn claim_pending_reversal_ledgerization(
         &self,
+        _now: DateTime<Utc>,
         reversed_before: DateTime<Utc>,
         limit: u32,
-    ) -> Result<Vec<LoanPayment>, DomainError> {
+    ) -> Result<LedgerSweepClaim<LoanPayment>, DomainError> {
         self.check_fail()?;
         let mut out: Vec<LoanPayment> = self
             .payments
@@ -594,8 +578,42 @@ impl LoanRepository for InMemoryLoanRepo {
             .collect();
         out.sort_by_key(|p| (p.reversed_at(), p.id()));
         out.truncate(usize::try_from(limit.clamp(1, 500)).unwrap_or(500));
-        Ok(out)
+        Ok(LedgerSweepClaim {
+            republish: out,
+            newly_failed: Vec::new(),
+        })
     }
+}
+
+/// Copy of `payment` with new ledger links and the `LN-51` bookkeeping reset.
+pub fn with_ledger_links(
+    payment: &LoanPayment,
+    linked_transaction_id: Option<TransactionId>,
+    reversal_transaction_id: Option<TransactionId>,
+) -> LoanPayment {
+    LoanPayment::reconstitute(LoanPaymentParams {
+        id: payment.id(),
+        loan_id: payment.loan_id(),
+        family_id: payment.family_id(),
+        source_account_id: payment.source_account_id(),
+        recorded_by: payment.recorded_by(),
+        paid_at: payment.paid_at(),
+        amount: payment.amount().clone(),
+        principal_portion: payment.principal_portion().clone(),
+        interest_portion: payment.interest_portion().clone(),
+        remaining_balance: payment.remaining_balance().clone(),
+        purpose: payment.purpose(),
+        prev_next_payment_date: payment.prev_next_payment_date(),
+        prev_payment_due_day: payment.prev_payment_due_day(),
+        linked_transaction_id,
+        idempotency_key: payment.idempotency_key(),
+        created_at: payment.created_at(),
+        reversed_at: payment.reversed_at(),
+        reversed_by: payment.reversed_by(),
+        reversal_transaction_id,
+        ledger_attempts: 0,
+        ledger_failed_at: None,
+    })
 }
 
 impl InMemoryMembershipReader {
@@ -901,7 +919,8 @@ pub async fn send(app: Router, req: Request<Body>) -> Result<TestResponse> {
     let resp = app.oneshot(req).await?;
     let status = resp.status();
     let headers = resp.headers().clone();
-    let body = to_bytes(resp.into_body(), 64 * 1024).await?.to_vec();
+    // 600-month plans (`LN-38` horizon) serialize to a few hundred KiB.
+    let body = to_bytes(resp.into_body(), 8 * 1024 * 1024).await?.to_vec();
     Ok(TestResponse {
         status,
         headers,

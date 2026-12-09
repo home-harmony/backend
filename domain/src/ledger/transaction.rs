@@ -49,6 +49,7 @@ use crate::{
 };
 
 const REVERSAL_IDEMPOTENCY_DOMAIN: &[u8] = b"home-harmony:reversal-idempotency:v1:";
+const LOAN_PAYMENT_IDEMPOTENCY_DOMAIN: &[u8] = b"home-harmony:loan-payment-idempotency:v1:";
 const TIMESTAMPTZ_SUBSEC_DIGITS: u16 = 6;
 const RECORD_CAPABILITIES: [FamilyMemberCapability; 2] = [
     FamilyMemberCapability::RecordOwnTransactions,
@@ -402,7 +403,10 @@ impl Transaction {
                 description: params.description,
                 occurred_at: loan_payment_occurred_at(params.paid_at),
                 created_at,
-                idempotency_key: params.payment_id.into_inner(),
+                idempotency_key: derive_loan_payment_idempotency_key(
+                    params.family_id,
+                    params.payment_id,
+                ),
             },
         );
         let ledgerized = DomainEvent::LoanPaymentLedgerized {
@@ -711,6 +715,27 @@ impl Transaction {
         self.deleted_at.is_some()
     }
 
+    /// Rebuilds the [`DomainEvent::TransactionRecorded`] this row emitted when it was created.
+    ///
+    /// Deterministic (business `occurred_at`), so re-publishing it on a replay (`LD-29`) is
+    /// idempotent for snapshot and projection consumers.
+    #[must_use]
+    pub fn to_recorded_event(&self) -> DomainEvent {
+        DomainEvent::TransactionRecorded {
+            family_id: self.family_id,
+            transaction_id: self.id,
+            recorded_by: self.recorded_by,
+            kind: self.kind,
+            amount: self.amount.clone(),
+            destination_amount: self.destination_amount.clone(),
+            source_account_id: self.source_account_id,
+            destination_account_id: self.destination_account_id,
+            category_id: self.category_id,
+            amendment_of_id: self.amendment_of_id,
+            occurred_at: self.occurred_at,
+        }
+    }
+
     fn matches_idempotency_payload(&self, candidate: &TransactionIdempotencyPayload) -> bool {
         // Loan names are mutable on `Loan`, so a sweep replay after a rename carries the new
         // `loan_name` in `description` while all immutable financial fields match (`H1`).
@@ -741,8 +766,23 @@ pub fn loan_payment_occurred_at(paid_at: NaiveDate) -> DateTime<Utc> {
 /// by `family_id` from a client amendment `key` (`LD-18`).
 #[must_use]
 pub fn derive_reversal_idempotency_key(family_id: FamilyId, key: Uuid) -> Uuid {
+    derive_domain_separated_key(REVERSAL_IDEMPOTENCY_DOMAIN, family_id, key)
+}
+
+/// Deterministically derives the RFC 9562 UUID v8 idempotency key of the `loan_payment` ledger
+/// row for `payment_id`, domain-separated from client keys and reversal keys (`LD-28`).
+#[must_use]
+pub fn derive_loan_payment_idempotency_key(family_id: FamilyId, payment_id: LoanPaymentId) -> Uuid {
+    derive_domain_separated_key(
+        LOAN_PAYMENT_IDEMPOTENCY_DOMAIN,
+        family_id,
+        payment_id.into_inner(),
+    )
+}
+
+fn derive_domain_separated_key(domain: &[u8], family_id: FamilyId, key: Uuid) -> Uuid {
     let mut hasher = Sha256::new();
-    hasher.update(REVERSAL_IDEMPOTENCY_DOMAIN);
+    hasher.update(domain);
     hasher.update(family_id.as_uuid().as_bytes());
     hasher.update(key.as_bytes());
     let digest = hasher.finalize();
@@ -1109,7 +1149,9 @@ fn guard_loan_payment_reversal(
             transaction_id: original.id,
         });
     }
-    if original.idempotency_key != payment_id.into_inner() {
+    if original.idempotency_key
+        != derive_loan_payment_idempotency_key(original.family_id, payment_id)
+    {
         return Err(DomainError::InvariantViolation {
             message: "payment_id does not match loan_payment transaction idempotency_key"
                 .to_owned(),

@@ -17,7 +17,7 @@ use domain::{
         MutationTargetState, RecordOutcome, RecordTransactionContext, ReverseLoanPaymentOutcome,
         Tag, Transaction, TransactionDescription, TransactionIdempotencyPayload, TransactionKind,
         TransactionListFilter, TransactionParams, TransactionRepository,
-        derive_reversal_idempotency_key,
+        derive_loan_payment_idempotency_key, derive_reversal_idempotency_key,
     },
     shared_kernel::{
         AccountId, CategoryId, CurrencyCode, FamilyId, LoanPaymentId, MemberId, PositiveMoney,
@@ -755,8 +755,9 @@ where
         let existing = reconstitute_transaction(row)?;
         return Ok((ReverseLoanPaymentOutcome::Replayed(existing), Vec::new()));
     }
+    let original_key = derive_loan_payment_idempotency_key(family_id, payment_id);
     let Some(orig_row) =
-        fetch_tx_by_idempotency_key_for_update(conn, family_id, payment_id.into_inner()).await?
+        fetch_tx_by_idempotency_key_for_update(conn, family_id, original_key).await?
     else {
         return Ok((ReverseLoanPaymentOutcome::OriginalNotLedgerized, Vec::new()));
     };

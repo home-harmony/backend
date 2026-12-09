@@ -10,7 +10,7 @@ use domain::{
     ledger::{
         RecordLoanPaymentTxParams, RecordOutcome, ReverseLoanPaymentOutcome, Transaction,
         TransactionDescription, TransactionIdempotencyPayload, TransactionKind,
-        TransactionRepository, loan_payment_occurred_at,
+        TransactionRepository, derive_loan_payment_idempotency_key, loan_payment_occurred_at,
     },
     shared_kernel::{AccountId, EventPublisher, FamilyId, LoanPaymentId, MemberId, PositiveMoney},
 };
@@ -112,7 +112,7 @@ where
         self.transactions
             .record(
                 input.family_id,
-                input.payment_id.into_inner(),
+                derive_loan_payment_idempotency_key(input.family_id, input.payment_id),
                 &expected,
                 Some(input.source_account_id),
                 None,
@@ -158,15 +158,19 @@ where
                     %family_id,
                     %payment_id,
                     transaction_id = %existing.id(),
-                    "re-publishing LoanPaymentLedgerized on duplicate delivery"
+                    "re-publishing TransactionRecorded + LoanPaymentLedgerized on duplicate delivery"
                 );
+                // `LD-29` (revised 2026-12-09): both events on every delivery, the first rebuilt
+                // from the stored row, so a lost first publish of either one is repaired.
                 let ledgerized = DomainEvent::LoanPaymentLedgerized {
                     family_id,
                     payment_id,
                     transaction_id: existing.id(),
                     occurred_at: self.now.trunc_subsecs(6),
                 };
-                self.publisher.publish(&[ledgerized]).await
+                self.publisher
+                    .publish(&[existing.to_recorded_event(), ledgerized])
+                    .await
             }
         }
     }

@@ -369,7 +369,7 @@ fn run_simulation(
         }
     }
 
-    finish_simulation_run(states, currency, projections, total_interest, use_rollover)
+    finish_simulation_run(states, currency, projections, total_interest)
 }
 
 fn finish_simulation_run(
@@ -377,14 +377,9 @@ fn finish_simulation_run(
     currency: &CurrencyCode,
     projections: Vec<MonthlyProjection>,
     total_interest: Decimal,
-    use_rollover: bool,
 ) -> Result<SimRun, DomainError> {
-    let any_paid_off = states.iter().any(|s| s.payoff_month_index.is_some());
-    if use_rollover && !any_paid_off {
-        return Err(DomainError::PlanHorizonExceeded {
-            months: MAX_HORIZON_MONTHS,
-        });
-    }
+    // `IMP-15`: a plan in which nothing pays off is still `Ok`; such loans keep
+    // `payoff_month == None` and the summary's `payoff_month` stays `None` (`LN-38`).
     let all_paid_off = states.iter().all(|s| s.balance == Decimal::ZERO);
     let payoff_month = all_paid_off
         .then(|| projections.last().map(|p| p.year_month))

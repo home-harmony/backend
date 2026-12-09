@@ -39,7 +39,8 @@ use domain::{
         FamilyCurrencyReader, ListedTransaction, MutationTargetState, RecordOutcome,
         RecordTransactionContext, ReverseLoanPaymentOutcome, Transaction,
         TransactionIdempotencyPayload, TransactionKind, TransactionListFilter,
-        TransactionRepository, derive_reversal_idempotency_key,
+        TransactionRepository, derive_loan_payment_idempotency_key,
+        derive_reversal_idempotency_key,
     },
     shared_kernel::{
         AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, GuestPermission, HexColor,
@@ -609,9 +610,10 @@ impl TransactionRepository for InMemoryTransactionRepo {
         {
             return Ok((ReverseLoanPaymentOutcome::Replayed(existing), Vec::new()));
         }
+        let original_key = derive_loan_payment_idempotency_key(family_id, payment_id);
         let Some(original) = guard
             .iter()
-            .find(|t| t.family_id() == family_id && t.idempotency_key() == payment_id.into_inner())
+            .find(|t| t.family_id() == family_id && t.idempotency_key() == original_key)
             .cloned()
         else {
             return Ok((ReverseLoanPaymentOutcome::OriginalNotLedgerized, Vec::new()));

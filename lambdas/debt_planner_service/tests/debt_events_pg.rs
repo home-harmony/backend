@@ -1,4 +1,5 @@
-//! Layer 2a integration & offline SQS/sweep tests for `debt_events` (`LN-21`, `LN-48`).
+//! Layer 2a integration & offline SQS/sweep tests for `debt_events` (`LN-21`, `LN-31`,
+//! `LN-48`, `LN-51`).
 //!
 //! Run offline unit tests:
 //! `cargo test -p debt_planner_service --test debt_events_pg`
@@ -29,10 +30,10 @@ use domain::{
         PaymentAccountRepository, RegisterAccountParams, derive_current_balance,
     },
     debt::{
-        AnnualInterestRate, LenderName, Loan, LoanKind, LoanKindRepository, LoanName,
-        LoanPaymentIdempotencyPayload, LoanPaymentListFilter, LoanRepository,
-        PendingLedgerizationPayment, RecordLoanPaymentOutcome, RecordLoanPaymentParams,
-        RegisterLoanParams,
+        AnnualInterestRate, LedgerSweepClaim, LenderName, Loan, LoanKind, LoanKindRepository,
+        LoanName, LoanPaymentIdempotencyPayload, LoanPaymentListFilter, LoanRepository,
+        PaymentPurpose, PendingLedgerizationPayment, RecordLoanPaymentOutcome,
+        RecordLoanPaymentParams, RegisterLoanParams,
     },
     errors::DomainError,
     events::DomainEvent,
@@ -106,6 +107,7 @@ impl LoanRepository for EmptyLoanRepo {
         F: Fn(
                 &mut Loan,
                 &AccountAccess,
+                Option<NaiveDate>,
             ) -> Result<(domain::debt::LoanPayment, Vec<DomainEvent>), DomainError>
             + Send
             + Sync,
@@ -136,12 +138,13 @@ impl LoanRepository for EmptyLoanRepo {
         Ok(())
     }
 
-    async fn find_pending_ledgerization(
+    async fn claim_pending_ledgerization(
         &self,
+        _now: DateTime<Utc>,
         _created_before: DateTime<Utc>,
         _limit: u32,
-    ) -> Result<Vec<PendingLedgerizationPayment>, DomainError> {
-        Ok(Vec::new())
+    ) -> Result<LedgerSweepClaim<PendingLedgerizationPayment>, DomainError> {
+        Ok(empty_claim())
     }
 
     async fn reverse_payment<F>(
@@ -178,12 +181,20 @@ impl LoanRepository for EmptyLoanRepo {
         Ok(())
     }
 
-    async fn find_pending_reversal_ledgerization(
+    async fn claim_pending_reversal_ledgerization(
         &self,
+        _now: DateTime<Utc>,
         _reversed_before: DateTime<Utc>,
         _limit: u32,
-    ) -> Result<Vec<domain::debt::LoanPayment>, DomainError> {
-        Ok(Vec::new())
+    ) -> Result<LedgerSweepClaim<domain::debt::LoanPayment>, DomainError> {
+        Ok(empty_claim())
+    }
+}
+
+fn empty_claim<T>() -> LedgerSweepClaim<T> {
+    LedgerSweepClaim {
+        republish: Vec::new(),
+        newly_failed: Vec::new(),
     }
 }
 
@@ -312,6 +323,7 @@ impl LoanRepository for PendingReversalStubRepo {
         F: Fn(
                 &mut Loan,
                 &AccountAccess,
+                Option<NaiveDate>,
             ) -> Result<(domain::debt::LoanPayment, Vec<DomainEvent>), DomainError>
             + Send
             + Sync,
@@ -337,12 +349,13 @@ impl LoanRepository for PendingReversalStubRepo {
         Ok(())
     }
 
-    async fn find_pending_ledgerization(
+    async fn claim_pending_ledgerization(
         &self,
+        _now: DateTime<Utc>,
         _created_before: DateTime<Utc>,
         _limit: u32,
-    ) -> Result<Vec<PendingLedgerizationPayment>, DomainError> {
-        Ok(Vec::new())
+    ) -> Result<LedgerSweepClaim<PendingLedgerizationPayment>, DomainError> {
+        Ok(empty_claim())
     }
 
     async fn reverse_payment<F>(
@@ -374,17 +387,21 @@ impl LoanRepository for PendingReversalStubRepo {
         Ok(())
     }
 
-    async fn find_pending_reversal_ledgerization(
+    async fn claim_pending_reversal_ledgerization(
         &self,
+        _now: DateTime<Utc>,
         reversed_before: DateTime<Utc>,
         _limit: u32,
-    ) -> Result<Vec<domain::debt::LoanPayment>, DomainError> {
-        Ok(self
-            .pending
-            .iter()
-            .filter(|p| p.reversed_at().is_some_and(|ts| ts <= reversed_before))
-            .cloned()
-            .collect())
+    ) -> Result<LedgerSweepClaim<domain::debt::LoanPayment>, DomainError> {
+        Ok(LedgerSweepClaim {
+            republish: self
+                .pending
+                .iter()
+                .filter(|p| p.reversed_at().is_some_and(|ts| ts <= reversed_before))
+                .cloned()
+                .collect(),
+            newly_failed: Vec::new(),
+        })
     }
 }
 
@@ -403,13 +420,17 @@ async fn ln_31_offline_sweep_republishes_pending_reversals_and_counts_stale() ->
         principal_portion: NonNegativeMoney::new(Decimal::new(24_000, 2), eur.clone())?,
         interest_portion: NonNegativeMoney::new(Decimal::new(1_000, 2), eur.clone())?,
         remaining_balance: NonNegativeMoney::new(Decimal::new(76_000, 2), eur.clone())?,
+        purpose: PaymentPurpose::Installment,
         prev_next_payment_date: NaiveDate::from_ymd_opt(2026, 12, 15).context("date")?,
+        prev_payment_due_day: 15,
         linked_transaction_id: Some(TransactionId::now_v7()),
         idempotency_key: Uuid::new_v4(),
         created_at: now - Duration::minutes(30),
         reversed_at: Some(now - Duration::minutes(11)),
         reversed_by: Some(MemberId::new_v4()),
         reversal_transaction_id: None,
+        ledger_attempts: 0,
+        ledger_failed_at: None,
     });
     let rev_65m = domain::debt::LoanPayment::reconstitute(domain::debt::LoanPaymentParams {
         id: LoanPaymentId::now_v7(),
@@ -422,7 +443,11 @@ async fn ln_31_offline_sweep_republishes_pending_reversals_and_counts_stale() ->
         principal_portion: rev_11m.principal_portion().clone(),
         interest_portion: rev_11m.interest_portion().clone(),
         remaining_balance: rev_11m.remaining_balance().clone(),
+        purpose: rev_11m.purpose(),
         prev_next_payment_date: rev_11m.prev_next_payment_date(),
+        prev_payment_due_day: rev_11m.prev_payment_due_day(),
+        ledger_attempts: 0,
+        ledger_failed_at: None,
         linked_transaction_id: Some(TransactionId::now_v7()),
         idempotency_key: Uuid::new_v4(),
         created_at: now - Duration::minutes(90),
@@ -441,7 +466,11 @@ async fn ln_31_offline_sweep_republishes_pending_reversals_and_counts_stale() ->
         principal_portion: rev_11m.principal_portion().clone(),
         interest_portion: rev_11m.interest_portion().clone(),
         remaining_balance: rev_11m.remaining_balance().clone(),
+        purpose: rev_11m.purpose(),
         prev_next_payment_date: rev_11m.prev_next_payment_date(),
+        prev_payment_due_day: rev_11m.prev_payment_due_day(),
+        ledger_attempts: 0,
+        ledger_failed_at: None,
         linked_transaction_id: Some(TransactionId::now_v7()),
         idempotency_key: Uuid::new_v4(),
         created_at: now - Duration::minutes(20),
@@ -695,6 +724,16 @@ async fn ln_21_reconciliation_sweep_republishes_eligible_pending_and_counts_stal
     );
     assert_eq!(report.pending_count, 3);
     assert_eq!(report.stale_count, 1, "LN-21: only P5 is > 1h stale");
+    assert!(report.failed_payment_ids.is_empty());
+    for republished in [p1.id(), p4.id(), p5.id()] {
+        assert_eq!(
+            bookkeeping(&pool, republished).await?,
+            (1, Some(now), None),
+            "LN-21: each republish increments ledger_attempts and stamps last_republished_at"
+        );
+    }
+    assert_eq!(bookkeeping(&pool, p2.id()).await?, (0, None, None));
+    assert_eq!(bookkeeping(&pool, p3.id()).await?, (0, None, None));
 
     let republished = sweep_spy.events().await;
     assert_eq!(republished.len(), 3);
@@ -928,7 +967,9 @@ async fn seed_loan(
         annual_interest_rate: AnnualInterestRate::from_percent_str("12.00")?,
         monthly_payment: PositiveMoney::new(Decimal::new(25_000, 2), eur)?,
         next_payment_date: date,
-        opened_at: date,
+        payment_due_day: None,
+        // LN-50: opened before the 2026-12-10 payments recorded by these tests.
+        opened_at: NaiveDate::from_ymd_opt(2026, 11, 1).context("valid date")?,
         expected_payoff_date: None,
     };
     let (loan, _) = Loan::register_at(params, kind, Utc::now().trunc_subsecs(6))?;
@@ -961,6 +1002,7 @@ async fn record_eur_payment(
         amount: amount.clone(),
         principal_portion: principal_portion.clone(),
         interest_portion: interest_portion.clone(),
+        purpose: PaymentPurpose::Extra,
     };
     let params = RecordLoanPaymentParams {
         actor,
@@ -968,8 +1010,10 @@ async fn record_eur_payment(
         amount,
         principal_portion,
         interest_portion,
+        purpose: PaymentPurpose::Extra,
         idempotency_key,
     };
+    let now = Utc::now().trunc_subsecs(6);
     let (outcome, events) = repo
         .record_payment(
             family_id,
@@ -977,8 +1021,8 @@ async fn record_eur_payment(
             source_account_id,
             idempotency_key,
             &expected,
-            move |loan, payer| {
-                loan.record_payment_at(params.clone(), payer, Utc::now().trunc_subsecs(6))
+            move |loan, payer, latest_paid_at| {
+                loan.record_payment_at(params.clone(), payer, latest_paid_at, now)
             },
         )
         .await?;
@@ -1014,6 +1058,251 @@ async fn set_payment_reversed(
         .execute(pool)
         .await?;
     Ok(())
+}
+
+type Bookkeeping = (i16, Option<DateTime<Utc>>, Option<DateTime<Utc>>);
+
+/// Reads `(ledger_attempts, last_republished_at, ledger_failed_at)` of one payment (`LN-51`).
+async fn bookkeeping(pool: &PgPool, payment_id: LoanPaymentId) -> Result<Bookkeeping> {
+    Ok(sqlx::query_as(
+        "SELECT ledger_attempts, last_republished_at, ledger_failed_at \
+         FROM debt_loan_payments WHERE id = $1",
+    )
+    .bind(payment_id.into_inner())
+    .fetch_one(pool)
+    .await?)
+}
+
+async fn set_bookkeeping(
+    pool: &PgPool,
+    payment_id: LoanPaymentId,
+    (attempts, last_republished_at, failed_at): Bookkeeping,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE debt_loan_payments \
+         SET ledger_attempts = $2, last_republished_at = $3, ledger_failed_at = $4 \
+         WHERE id = $1",
+    )
+    .bind(payment_id.into_inner())
+    .bind(attempts)
+    .bind(last_republished_at)
+    .bind(failed_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Operator runbook reset (`docs/deployment` §4.8): tenant-qualified, one payment.
+async fn operator_reset(
+    pool: &PgPool,
+    family_id: FamilyId,
+    payment_id: LoanPaymentId,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE debt_loan_payments SET ledger_attempts = 0, ledger_failed_at = NULL \
+         WHERE family_id = $1 AND id = $2",
+    )
+    .bind(family_id.into_inner())
+    .bind(payment_id.into_inner())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Ledgerizes `recorded` through `ledger_events` and links it through `debt_events`.
+async fn ledgerize_and_link(
+    tx_repo: &DsqlTransactionRepository,
+    loan_repo: &DsqlLoanRepository,
+    recorded: &DomainEvent,
+) -> Result<()> {
+    let ledger_spy = SpyPublisher::new();
+    let sqs = sqs_event(vec![sqs_record("rec", &eventbridge_envelope(recorded))]);
+    let res =
+        ledger_service::events::handle_sqs_batch(tx_repo, &ledger_spy, &sqs, Utc::now()).await;
+    assert!(res.batch_item_failures.is_empty());
+    let ledgerized = ledger_spy
+        .events()
+        .await
+        .into_iter()
+        .find(|e| matches!(e, DomainEvent::LoanPaymentLedgerized { .. }))
+        .context("LoanPaymentLedgerized")?;
+    let link = sqs_event(vec![sqs_record("link", &eventbridge_envelope(&ledgerized))]);
+    assert!(
+        handle_sqs_batch(loan_repo, &link)
+            .await
+            .batch_item_failures
+            .is_empty()
+    );
+    Ok(())
+}
+
+fn recorded_event(events: Vec<DomainEvent>) -> Result<DomainEvent> {
+    events
+        .into_iter()
+        .find(|e| matches!(e, DomainEvent::LoanPaymentRecorded { .. }))
+        .context("LoanPaymentRecorded emitted")
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p debt_planner_service --test debt_events_pg -- --ignored)"]
+async fn ln_51_sweep_orders_fairly_marks_exhausted_failed_and_link_or_reset_recovers() -> Result<()>
+{
+    let (_container, pool) = start_migrated_postgres().await?;
+    let fam_repo = DsqlFamilyRepository::new(pool.clone());
+    let kind_repo = DsqlLoanKindRepository::new(pool.clone());
+    let acct_repo = DsqlPaymentAccountRepository::new(pool.clone());
+    let loan_repo = DsqlLoanRepository::new(pool.clone());
+    let tx_repo = DsqlTransactionRepository::new(pool.clone());
+    let (family_id, owner) = seed_family(&fam_repo, "LN51 Family").await?;
+    let kind = system_mortgage(&kind_repo, family_id).await?;
+    let account = seed_eur_account(&acct_repo, family_id, owner, "Checking", 500_000).await?;
+    let loan = seed_loan(&loan_repo, family_id, owner, &kind, "Fair Loan").await?;
+    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).context("valid date")?;
+    let mut ids = Vec::new();
+    let mut p2_events = Vec::new();
+    for idx in 0..4 {
+        let (payment, events) = record_eur_payment(
+            &loan_repo,
+            family_id,
+            loan.id(),
+            owner,
+            account.id(),
+            paid_at,
+            10_000,
+            9_000,
+            1_000,
+        )
+        .await?;
+        if idx == 1 {
+            p2_events = events;
+        }
+        ids.push(payment.id());
+    }
+    let (p1, p2, p3, p4) = (ids[0], ids[1], ids[2], ids[3]);
+    let now = Utc::now().trunc_subsecs(6) + Duration::minutes(20);
+    set_bookkeeping(&pool, p2, (3, Some(now - Duration::hours(1)), None)).await?;
+    set_bookkeeping(&pool, p3, (8, None, None)).await?;
+    set_bookkeeping(&pool, p4, (0, None, Some(now - Duration::days(1)))).await?;
+
+    // Scan limit 2: P3 exhausted -> failed (not republished); P1 (NULL first), P2 republished.
+    let cutoff = now - Duration::minutes(10);
+    let claim = loan_repo
+        .claim_pending_ledgerization(now, cutoff, 2)
+        .await?;
+    let republished: Vec<_> = claim.republish.iter().map(|e| e.payment.id()).collect();
+    assert_eq!(republished, vec![p1, p2]);
+    assert_eq!(claim.newly_failed, vec![p3]);
+    assert_eq!(bookkeeping(&pool, p1).await?, (1, Some(now), None));
+    assert_eq!(bookkeeping(&pool, p2).await?, (4, Some(now), None));
+    assert_eq!(bookkeeping(&pool, p3).await?, (8, None, Some(now)));
+    assert_eq!(bookkeeping(&pool, p4).await?.0, 0, "P4 (failed) skipped");
+
+    // Linking P2 resets its bookkeeping (LN-48 + LN-51).
+    ledgerize_and_link(&tx_repo, &loan_repo, &recorded_event(p2_events)?).await?;
+    assert_eq!(bookkeeping(&pool, p2).await?, (0, None, None));
+
+    // Operator resets P4; the next sweep republishes it (NULL last_republished_at first).
+    operator_reset(&pool, family_id, p4).await?;
+    let later = now + Duration::minutes(5);
+    let claim = loan_repo
+        .claim_pending_ledgerization(later, cutoff, 2)
+        .await?;
+    let republished: Vec<_> = claim.republish.iter().map(|e| e.payment.id()).collect();
+    assert_eq!(republished, vec![p4, p1]);
+    assert!(claim.newly_failed.is_empty());
+
+    let statuses = payment_statuses(&loan_repo, family_id, loan.id()).await?;
+    assert_eq!(statuses.get(&p3).copied(), Some("failed"));
+    assert_eq!(statuses.get(&p2).copied(), Some("ledgerized"));
+    assert_eq!(statuses.get(&p4).copied(), Some("pending"));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p debt_planner_service --test debt_events_pg -- --ignored)"]
+async fn ln_51_payment_from_deleted_payer_account_ends_failed_and_is_counted() -> Result<()> {
+    let (_container, pool) = start_migrated_postgres().await?;
+    let fam_repo = DsqlFamilyRepository::new(pool.clone());
+    let kind_repo = DsqlLoanKindRepository::new(pool.clone());
+    let acct_repo = DsqlPaymentAccountRepository::new(pool.clone());
+    let loan_repo = DsqlLoanRepository::new(pool.clone());
+    let tx_repo = DsqlTransactionRepository::new(pool.clone());
+    let (family_id, owner) = seed_family(&fam_repo, "LN51 Deleted Payer").await?;
+    let kind = system_mortgage(&kind_repo, family_id).await?;
+    let account = seed_eur_account(&acct_repo, family_id, owner, "Closed", 100_000).await?;
+    let loan = seed_loan(&loan_repo, family_id, owner, &kind, "Orphan Loan").await?;
+    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).context("valid date")?;
+    let (payment, events) = record_eur_payment(
+        &loan_repo,
+        family_id,
+        loan.id(),
+        owner,
+        account.id(),
+        paid_at,
+        10_000,
+        9_000,
+        1_000,
+    )
+    .await?;
+    sqlx::query("UPDATE payment_accounts SET deleted_at = now() WHERE family_id = $1 AND id = $2")
+        .bind(family_id.into_inner())
+        .bind(account.id().into_inner())
+        .execute(&pool)
+        .await?;
+
+    // Every ledgerization attempt fails while the payer account stays deleted.
+    let sqs = sqs_event(vec![sqs_record(
+        "rec",
+        &eventbridge_envelope(&recorded_event(events)?),
+    )]);
+    let spy = SpyPublisher::new();
+    let res = ledger_service::events::handle_sqs_batch(&tx_repo, &spy, &sqs, Utc::now()).await;
+    assert_eq!(res.batch_item_failures.len(), 1);
+
+    let mut now = Utc::now().trunc_subsecs(6) + Duration::minutes(15);
+    for attempt in 1..=8 {
+        let report = run_reconciliation_sweep(&loan_repo, &SpyPublisher::new(), now).await?;
+        assert_eq!(report.republished_payment_ids, vec![payment.id()]);
+        assert_eq!(bookkeeping(&pool, payment.id()).await?.0, attempt);
+        now += Duration::minutes(15);
+    }
+    let ports = Ports {
+        loans: &loan_repo,
+        publisher: &SpyPublisher::new(),
+    };
+    let out = handle(
+        &ports,
+        parse_input(json!({ "job": "reconciliation_sweep" }))?,
+        now,
+    )
+    .await?;
+    assert_eq!(out["pending_count"], 0);
+    assert_eq!(out["failed_payment_ids"], json!([payment.id()]));
+    let statuses = payment_statuses(&loan_repo, family_id, loan.id()).await?;
+    assert_eq!(statuses.get(&payment.id()).copied(), Some("failed"));
+
+    // A later sweep no longer sees the failed payment (counted once).
+    let report = run_reconciliation_sweep(&loan_repo, &SpyPublisher::new(), now).await?;
+    assert!(report.failed_payment_ids.is_empty() && report.pending_count == 0);
+    Ok(())
+}
+
+async fn payment_statuses(
+    repo: &DsqlLoanRepository,
+    family_id: FamilyId,
+    loan_id: LoanId,
+) -> Result<std::collections::HashMap<LoanPaymentId, &'static str>> {
+    let filter = LoanPaymentListFilter {
+        cursor: None,
+        fetch_limit: 50,
+    };
+    let payments = repo
+        .list_payments_keyset(family_id, loan_id, &filter)
+        .await?;
+    Ok(payments
+        .iter()
+        .map(|p| (p.id(), p.ledger_status()))
+        .collect())
 }
 
 #[tokio::test]
@@ -1053,7 +1342,9 @@ async fn ln_31_reconciliation_sweep_and_debt_events_handle_pending_reversal_idem
             family_id,
             loan.id(),
             payment.id(),
-            move |l, p, latest_id, payer| l.reverse_latest_payment(owner, p, latest_id, payer),
+            move |l, p, latest_id, payer| {
+                l.reverse_latest_payment_at(owner, p, latest_id, payer, Utc::now())
+            },
         )
         .await?;
     let early_rev_spy = SpyPublisher::new();

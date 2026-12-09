@@ -7,6 +7,7 @@ pub mod family_repository;
 mod family_writes;
 pub mod loan_kind_repository;
 mod loan_payment_sql;
+mod loan_payment_sweep_sql;
 pub mod loan_repository;
 pub mod payment_account_repository;
 pub mod transaction_repository;

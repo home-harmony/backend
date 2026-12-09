@@ -1,5 +1,6 @@
 //! Domain errors — strongly-typed error variants for all domain invariant violations.
 
+use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use thiserror::Error;
 use uuid::Uuid;
@@ -245,8 +246,21 @@ pub enum DomainError {
     #[error("Loan payment has already been reversed: {payment_id}")]
     PaymentAlreadyReversed { payment_id: LoanPaymentId },
 
-    #[error("No loan pays off within the {months}-month repayment plan horizon")]
-    PlanHorizonExceeded { months: u32 },
+    #[error(
+        "Invalid payment due day {payment_due_day} for next payment date {next_payment_date}: \
+         expected 1..=31 and next_payment_date.day() == min(payment_due_day, last day of month)"
+    )]
+    InvalidPaymentDueDay {
+        payment_due_day: u8,
+        next_payment_date: NaiveDate,
+    },
+
+    #[error("Invalid payment date {paid_at}: must be between {earliest} and {latest}")]
+    InvalidPaymentDate {
+        paid_at: NaiveDate,
+        earliest: NaiveDate,
+        latest: NaiveDate,
+    },
 
     #[error("Exchange rate unavailable for currency pairs: {missing_pairs:?}")]
     ExchangeRateUnavailable { missing_pairs: Vec<String> },

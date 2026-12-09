@@ -8,7 +8,7 @@ use domain::{
     debt::{
         ExcludedLoan, LenderName, Loan, LoanKind, LoanKindName, LoanMonthEntry, LoanName,
         LoanPayment, LoanPayoffSummary, LoanStatus, LoanWithKind, MonthlyProjection,
-        PlanLoanStatus, PlanResult, PlanSummary, Strategy,
+        PaymentPurpose, PlanLoanStatus, PlanResult, PlanSummary, Strategy,
     },
     errors::DomainError,
     shared_kernel::{
@@ -77,6 +77,9 @@ pub struct CreateLoanRequest {
     pub annual_interest_rate_percent: String,
     pub monthly_payment: MoneyInput,
     pub next_payment_date: NaiveDate,
+    /// `LN-49`: optional; defaults to `next_payment_date.day()`.
+    #[serde(default)]
+    pub payment_due_day: Option<u8>,
     pub opened_at: NaiveDate,
     #[serde(default)]
     pub expected_payoff_date: Option<NaiveDate>,
@@ -93,6 +96,9 @@ pub struct UpdateLoanRequest {
     pub annual_interest_rate_percent: String,
     pub monthly_payment: MoneyInput,
     pub next_payment_date: NaiveDate,
+    /// `LN-49`: omitted keeps the stored day (same date) or re-derives it (changed date).
+    #[serde(default)]
+    pub payment_due_day: Option<u8>,
     #[serde(default)]
     pub expected_payoff_date: Option<NaiveDate>,
     pub status: LoanStatus,
@@ -107,6 +113,8 @@ pub struct RecordLoanPaymentRequest {
     pub interest_portion: MoneyInput,
     pub paid_at: NaiveDate,
     pub source_account_id: AccountId,
+    /// `LN-18`: required, `"installment"` or `"extra"`.
+    pub purpose: PaymentPurpose,
     pub idempotency_key: Uuid,
 }
 
@@ -141,6 +149,7 @@ pub struct LoanResponse {
     pub annual_interest_rate_percent: String,
     pub monthly_payment: PositiveMoney,
     pub next_payment_date: NaiveDate,
+    pub payment_due_day: u8,
     pub opened_at: NaiveDate,
     pub expected_payoff_date: Option<NaiveDate>,
     pub status: LoanStatus,
@@ -184,6 +193,8 @@ pub struct LoanPaymentResponse {
     pub remaining_balance: NonNegativeMoney,
     pub source_account_id: AccountId,
     pub recorded_by: MemberId,
+    pub purpose: PaymentPurpose,
+    /// `"pending"`, `"ledgerized"` or `"failed"` (`LN-51`).
     pub ledger_status: &'static str,
     pub linked_transaction_id: Option<TransactionId>,
     pub reversed_at: Option<DateTime<Utc>>,
@@ -280,6 +291,7 @@ impl LoanResponse {
             annual_interest_rate_percent: loan.annual_interest_rate().to_percent_string(),
             monthly_payment: loan.monthly_payment().clone(),
             next_payment_date: loan.next_payment_date(),
+            payment_due_day: loan.payment_due_day(),
             opened_at: loan.opened_at(),
             expected_payoff_date: loan.expected_payoff_date(),
             status: loan.status(),
@@ -319,6 +331,7 @@ impl From<&LoanPayment> for LoanPaymentResponse {
             remaining_balance: payment.remaining_balance().clone(),
             source_account_id: payment.source_account_id(),
             recorded_by: payment.recorded_by(),
+            purpose: payment.purpose(),
             ledger_status: payment.ledger_status(),
             linked_transaction_id: payment.linked_transaction_id(),
             reversed_at: payment.reversed_at(),

@@ -7,9 +7,9 @@ use uuid::Uuid;
 
 use domain::{
     debt::{
-        AnnualInterestRate, LenderName, Loan, LoanKindName, LoanName, LoanParams, LoanPayment,
-        LoanPaymentIdempotencyPayload, LoanPaymentListFilter, LoanRepository, LoanStatus,
-        LoanWithKind, PendingLedgerizationPayment, RecordLoanPaymentOutcome,
+        AnnualInterestRate, LedgerSweepClaim, LenderName, Loan, LoanKindName, LoanName, LoanParams,
+        LoanPayment, LoanPaymentIdempotencyPayload, LoanPaymentListFilter, LoanRepository,
+        LoanStatus, LoanWithKind, PendingLedgerizationPayment, RecordLoanPaymentOutcome,
     },
     errors::DomainError,
     events::DomainEvent,
@@ -23,7 +23,10 @@ use domain::{
 use super::loan_payment_sql::{
     RecordPaymentAttempt, attempt_link_payment_reversal_transaction,
     attempt_link_payment_transaction, attempt_record_payment, attempt_reverse_payment,
-    fetch_payments_keyset, fetch_pending_ledgerization, fetch_pending_reversal_ledgerization,
+    fetch_payments_keyset,
+};
+use super::loan_payment_sweep_sql::{
+    SweepScan, attempt_claim_pending_ledgerization, attempt_claim_pending_reversal_ledgerization,
 };
 
 const FIND_BY_ID_SQL: &str = "\
@@ -257,7 +260,11 @@ impl LoanRepository for DsqlLoanRepository {
         op: F,
     ) -> Result<(RecordLoanPaymentOutcome, Vec<DomainEvent>), DomainError>
     where
-        F: Fn(&mut Loan, &AccountAccess) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>
+        F: Fn(
+                &mut Loan,
+                &AccountAccess,
+                Option<NaiveDate>,
+            ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>
             + Send
             + Sync,
     {
@@ -297,12 +304,22 @@ impl LoanRepository for DsqlLoanRepository {
         .map_err(|err| internal_err("Failed to link transaction to LoanPayment", err))
     }
 
-    async fn find_pending_ledgerization(
+    async fn claim_pending_ledgerization(
         &self,
+        now: DateTime<Utc>,
         created_before: DateTime<Utc>,
         limit: u32,
-    ) -> Result<Vec<PendingLedgerizationPayment>, DomainError> {
-        fetch_pending_ledgerization(&self.pool, created_before, limit).await
+    ) -> Result<LedgerSweepClaim<PendingLedgerizationPayment>, DomainError> {
+        let scan = SweepScan {
+            now,
+            cutoff: created_before,
+            limit,
+        };
+        retry_on_occ(&self.occ_config, || {
+            attempt_claim_pending_ledgerization(&self.pool, scan)
+        })
+        .await
+        .map_err(|err| internal_err("Failed to claim pending loan payment ledgerizations", err))?
     }
 
     async fn reverse_payment<F>(
@@ -347,12 +364,22 @@ impl LoanRepository for DsqlLoanRepository {
         .map_err(|err| internal_err("Failed to link reversal transaction to LoanPayment", err))
     }
 
-    async fn find_pending_reversal_ledgerization(
+    async fn claim_pending_reversal_ledgerization(
         &self,
+        now: DateTime<Utc>,
         reversed_before: DateTime<Utc>,
         limit: u32,
-    ) -> Result<Vec<LoanPayment>, DomainError> {
-        fetch_pending_reversal_ledgerization(&self.pool, reversed_before, limit).await
+    ) -> Result<LedgerSweepClaim<LoanPayment>, DomainError> {
+        let scan = SweepScan {
+            now,
+            cutoff: reversed_before,
+            limit,
+        };
+        retry_on_occ(&self.occ_config, || {
+            attempt_claim_pending_reversal_ledgerization(&self.pool, scan)
+        })
+        .await
+        .map_err(|err| internal_err("Failed to claim pending loan payment reversals", err))?
     }
 }
 
@@ -570,8 +597,11 @@ where
         .await?
         .ok_or(DomainError::LoanNotFound { loan_id })?;
     let mut loan = reconstitute_loan(row)?;
+    let original_kind_id = loan.loan_kind_id();
     let (value, events) = op(&mut loan)?;
-    if !loan.is_deleted() {
+    // `LN-05` / `IMP-16`: lock (and re-check) the kind only when the update changes it, so a
+    // loan whose custom kind was soft-deleted stays editable.
+    if !loan.is_deleted() && loan.loan_kind_id() != original_kind_id {
         lock_active_loan_kind(conn, family_id, loan.loan_kind_id()).await?;
     }
     update_loan_row(conn, family_id, &loan).await?;

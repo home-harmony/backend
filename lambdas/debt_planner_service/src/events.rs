@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tracing::info;
 
 use domain::{
-    debt::{LoanPayment, LoanRepository, PendingLedgerizationPayment},
+    debt::{LedgerSweepClaim, LoanPayment, LoanRepository, PendingLedgerizationPayment},
     errors::DomainError,
     events::DomainEvent,
     shared_kernel::{EventPublisher, LoanPaymentId},
@@ -17,6 +17,8 @@ use infrastructure::events::consumer::{self, EventHandler};
 const METRIC_NAMESPACE: &str = "FamilyLedger/Debt";
 const METRIC_PENDING_NAME: &str = "PendingLoanPayments";
 const METRIC_STALE_NAME: &str = "StalePendingLoanPayments";
+/// Payments marked `ledger_failed_at` by this sweep run (`LN-51`); alarmed at `>= 1`.
+const METRIC_FAILED_NAME: &str = "FailedLoanPaymentLedgerizations";
 const PENDING_THRESHOLD_MINUTES: i64 = 10;
 const STALE_THRESHOLD_HOURS: i64 = 1;
 const SWEEP_SCAN_LIMIT: u32 = 500;
@@ -51,13 +53,18 @@ pub enum JobKind {
     ReconciliationSweep,
 }
 
-/// Summary returned by [`run_reconciliation_sweep`] for observability and testing (`LN-21`, `LN-31`).
+/// Summary returned by [`run_reconciliation_sweep`] for observability and testing
+/// (`LN-21`, `LN-31`, `LN-51`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SweepReport {
+    /// Payments and reversals republished by this run.
     pub pending_count: usize,
+    /// Republished entries pending for more than one hour.
     pub stale_count: usize,
     pub republished_payment_ids: Vec<LoanPaymentId>,
     pub republished_reversal_payment_ids: Vec<LoanPaymentId>,
+    /// Payments this run marked `ledger_failed_at` after `MAX_LEDGER_ATTEMPTS` republishes.
+    pub failed_payment_ids: Vec<LoanPaymentId>,
 }
 
 impl<R> DebtEventConsumer<'_, R>
@@ -140,6 +147,7 @@ where
                 "stale_count": report.stale_count,
                 "republished_payment_ids": report.republished_payment_ids,
                 "republished_reversal_payment_ids": report.republished_reversal_payment_ids,
+                "failed_payment_ids": report.failed_payment_ids,
             }))
         }
     }
@@ -154,8 +162,9 @@ where
     consumer::consume_batch(&handler, &event.records).await
 }
 
-/// Scans payments awaiting ledgerization for `>= 10` minutes, republishes `LoanPaymentRecorded`,
-/// and emits CloudWatch EMF count metrics for pending and `> 1h` stale payments (`LN-21`).
+/// Claims payments awaiting ledgerization for `>= 10` minutes (bounded, fair order, failure
+/// marking: `LN-51`), republishes `LoanPaymentRecorded` / `LoanPaymentReversed`, and emits
+/// CloudWatch EMF count metrics for pending, `> 1h` stale and newly failed payments (`LN-21`).
 pub async fn run_reconciliation_sweep<R, P>(
     loans: &R,
     publisher: &P,
@@ -181,21 +190,22 @@ where
 {
     let cutoff = now - TimeDelta::minutes(PENDING_THRESHOLD_MINUTES);
     let pending = loans
-        .find_pending_ledgerization(cutoff, SWEEP_SCAN_LIMIT)
+        .claim_pending_ledgerization(now, cutoff, SWEEP_SCAN_LIMIT)
         .await?;
     let pending_reversals = loans
-        .find_pending_reversal_ledgerization(cutoff, SWEEP_SCAN_LIMIT)
+        .claim_pending_reversal_ledgerization(now, cutoff, SWEEP_SCAN_LIMIT)
         .await?;
     let report = build_sweep_report(&pending, &pending_reversals, now);
-    // Emit EMF counts before `PutEvents` so EventBridge/IAM outages never blind `TreatMissingData: notBreaching` alarms.
+    // Emit EMF counts before `PutEvents` so EventBridge/IAM outages never blind the alarms.
     emit_metrics(&report, now);
-    let events = collect_sweep_events(&pending, &pending_reversals);
+    let events = collect_sweep_events(&pending.republish, &pending_reversals.republish);
     if !events.is_empty() {
         publisher.publish(&events).await?;
     }
     info!(
         pending_count = report.pending_count,
         stale_count = report.stale_count,
+        failed_count = report.failed_payment_ids.len(),
         "loan payment reconciliation sweep completed"
     );
     Ok(report)
@@ -217,28 +227,38 @@ fn collect_sweep_events(
 }
 
 fn build_sweep_report(
-    pending: &[PendingLedgerizationPayment],
-    pending_reversals: &[LoanPayment],
+    pending: &LedgerSweepClaim<PendingLedgerizationPayment>,
+    pending_reversals: &LedgerSweepClaim<LoanPayment>,
     now: DateTime<Utc>,
 ) -> SweepReport {
-    let stale_cutoff = TimeDelta::hours(STALE_THRESHOLD_HOURS);
+    let is_stale = |since: DateTime<Utc>| {
+        now.signed_duration_since(since) > TimeDelta::hours(STALE_THRESHOLD_HOURS)
+    };
     let stale_payments = pending
+        .republish
         .iter()
-        .filter(|entry| now.signed_duration_since(entry.payment.created_at()) > stale_cutoff)
+        .filter(|entry| is_stale(entry.payment.created_at()))
         .count();
     let stale_reversals = pending_reversals
+        .republish
         .iter()
-        .filter(|payment| {
-            payment
-                .reversed_at()
-                .is_some_and(|ts| now.signed_duration_since(ts) > stale_cutoff)
-        })
+        .filter(|payment| payment.reversed_at().is_some_and(is_stale))
         .count();
     SweepReport {
-        pending_count: pending.len() + pending_reversals.len(),
+        pending_count: pending.republish.len() + pending_reversals.republish.len(),
         stale_count: stale_payments + stale_reversals,
-        republished_payment_ids: pending.iter().map(|entry| entry.payment.id()).collect(),
-        republished_reversal_payment_ids: pending_reversals.iter().map(LoanPayment::id).collect(),
+        republished_payment_ids: pending.republish.iter().map(|e| e.payment.id()).collect(),
+        republished_reversal_payment_ids: pending_reversals
+            .republish
+            .iter()
+            .map(LoanPayment::id)
+            .collect(),
+        failed_payment_ids: pending
+            .newly_failed
+            .iter()
+            .chain(&pending_reversals.newly_failed)
+            .copied()
+            .collect(),
     }
 }
 
@@ -253,13 +273,15 @@ fn emit_sweep_metrics(report: &SweepReport, now: DateTime<Utc>) {
                 "Dimensions": [["Environment"]],
                 "Metrics": [
                     { "Name": METRIC_PENDING_NAME, "Unit": "Count" },
-                    { "Name": METRIC_STALE_NAME, "Unit": "Count" }
+                    { "Name": METRIC_STALE_NAME, "Unit": "Count" },
+                    { "Name": METRIC_FAILED_NAME, "Unit": "Count" }
                 ],
             }],
         },
         "Environment": environment,
         METRIC_PENDING_NAME: report.pending_count,
         METRIC_STALE_NAME: report.stale_count,
+        METRIC_FAILED_NAME: report.failed_payment_ids.len(),
     });
     println!("{line}");
 }
@@ -274,7 +296,7 @@ mod tests {
     use domain::{
         debt::{
             Loan, LoanName, LoanPayment, LoanPaymentIdempotencyPayload, LoanPaymentListFilter,
-            LoanPaymentParams, LoanWithKind, RecordLoanPaymentOutcome,
+            LoanPaymentParams, LoanWithKind, PaymentPurpose, RecordLoanPaymentOutcome,
         },
         ledger::AccountAccess,
         shared_kernel::{
@@ -284,7 +306,7 @@ mod tests {
     };
     use infrastructure::events::SpyPublisher;
 
-    struct OnePendingRepo(PendingLedgerizationPayment);
+    struct OnePendingRepo(PendingLedgerizationPayment, LoanPaymentId);
 
     impl LoanRepository for OnePendingRepo {
         async fn find_by_id(
@@ -319,6 +341,7 @@ mod tests {
             F: Fn(
                     &mut Loan,
                     &AccountAccess,
+                    Option<NaiveDate>,
                 ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>
                 + Send
                 + Sync,
@@ -349,12 +372,16 @@ mod tests {
         ) -> Result<(), DomainError> {
             Ok(())
         }
-        async fn find_pending_ledgerization(
+        async fn claim_pending_ledgerization(
             &self,
             _: DateTime<Utc>,
+            _: DateTime<Utc>,
             _: u32,
-        ) -> Result<Vec<PendingLedgerizationPayment>, DomainError> {
-            Ok(vec![self.0.clone()])
+        ) -> Result<LedgerSweepClaim<PendingLedgerizationPayment>, DomainError> {
+            Ok(LedgerSweepClaim {
+                republish: vec![self.0.clone()],
+                newly_failed: vec![self.1],
+            })
         }
         async fn reverse_payment<
             F: Fn(
@@ -382,12 +409,16 @@ mod tests {
         ) -> Result<(), DomainError> {
             Ok(())
         }
-        async fn find_pending_reversal_ledgerization(
+        async fn claim_pending_reversal_ledgerization(
             &self,
             _: DateTime<Utc>,
+            _: DateTime<Utc>,
             _: u32,
-        ) -> Result<Vec<LoanPayment>, DomainError> {
-            Ok(Vec::new())
+        ) -> Result<LedgerSweepClaim<LoanPayment>, DomainError> {
+            Ok(LedgerSweepClaim {
+                republish: Vec::new(),
+                newly_failed: Vec::new(),
+            })
         }
     }
 
@@ -409,24 +440,32 @@ mod tests {
                 interest_portion: NonNegativeMoney::new(Decimal::new(1_000, 2), eur.clone())
                     .unwrap(),
                 remaining_balance: NonNegativeMoney::new(Decimal::new(91_000, 2), eur).unwrap(),
+                purpose: PaymentPurpose::Installment,
                 prev_next_payment_date: NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+                prev_payment_due_day: 15,
                 linked_transaction_id: None,
                 idempotency_key: Uuid::new_v4(),
                 created_at: now - TimeDelta::hours(2),
                 reversed_at: None,
                 reversed_by: None,
                 reversal_transaction_id: None,
+                ledger_attempts: 1,
+                ledger_failed_at: None,
             }),
             loan_name: LoanName::try_new("Car Loan").unwrap(),
         };
-        let repo = OnePendingRepo(pending);
+        let repo = OnePendingRepo(pending, LoanPaymentId::now_v7());
         let publisher = SpyPublisher::failing("eventbridge down");
         let mut emitted = Vec::new();
         let err = run_reconciliation_sweep_with_emitter(&repo, &publisher, now, |report, _| {
-            emitted.push((report.pending_count, report.stale_count));
+            emitted.push((
+                report.pending_count,
+                report.stale_count,
+                report.failed_payment_ids.len(),
+            ));
         })
         .await;
         assert!(err.is_err());
-        assert_eq!(emitted, vec![(1, 1)]);
+        assert_eq!(emitted, vec![(1, 1, 1)]);
     }
 }

@@ -1,4 +1,4 @@
-//! Layer 2b Axum `oneshot()` integration tests for `/loans/{id}/payments` (`LN-47`).
+//! Layer 2b Axum `oneshot()` integration tests for `/loans/{id}/payments` (`LN-47`, `LN-50`).
 
 mod common;
 
@@ -141,6 +141,25 @@ async fn ln_47_post_loan_payment_idempotency_replay_returns_200_and_conflicts_re
     .await
     .unwrap();
 
+    // (e) Identical body with a different purpose -> 409 IDEMPOTENCY_CONFLICT.
+    let mut diff_purpose = body.clone();
+    diff_purpose["purpose"] = json!("extra");
+    assert_problem(
+        app.clone(),
+        post_req(
+            &format!("/loans/{}/payments", l1.id()),
+            fx.member.user_id,
+            &fid,
+            &diff_purpose.to_string(),
+        )
+        .unwrap(),
+        StatusCode::CONFLICT,
+        "IDEMPOTENCY_CONFLICT",
+    )
+    .await
+    .unwrap();
+    assert_eq!(p1["purpose"], "installment");
+
     // (d) Same key K against L2 -> 409 IDEMPOTENCY_CONFLICT.
     assert_problem(
         app,
@@ -161,6 +180,63 @@ async fn ln_47_post_loan_payment_idempotency_replay_returns_200_and_conflicts_re
     assert_eq!(snapshot[0].current_balance().amount(), dec!(760.00));
     assert_eq!(snapshot[1].current_balance().amount(), dec!(1000.00));
     assert_eq!(spy.events().await.len(), 1);
+}
+
+#[tokio::test]
+async fn ln_50_post_loan_payment_rejects_paid_at_outside_window_with_422() {
+    let fx = RoleMatrixFixture::new();
+    let sys = seed_system_kind("mortgage", "Mortgage", 1).unwrap();
+    let loan = sample_loan(
+        fx.family_id,
+        sys.id(),
+        "Dated",
+        dec!(1000.00),
+        LoanStatus::Active,
+        None,
+    );
+    let acct = eur_account(fx.member.member_id, false);
+    let repo = Arc::new(InMemoryLoanRepo::with_loans_and_accounts(
+        vec![(loan.clone(), sys.name().clone())],
+        vec![(fx.family_id, acct.clone())],
+    ));
+    let app = app_with(&fx, sys, repo, Arc::new(SpyPublisher::new()));
+    let fid = fx.family_header();
+    let uri = format!("/loans/{}/payments", loan.id());
+    let post = |paid_at: &str| {
+        let body = payment_body(
+            acct.account_id,
+            "110.00",
+            "100.00",
+            "10.00",
+            paid_at,
+            Uuid::new_v4(),
+        );
+        post_req(&uri, fx.member.user_id, &fid, &body.to_string()).unwrap()
+    };
+
+    // Before opened_at (2026-11-01) and after tomorrow -> 422 INVALID_PAYMENT_DATE.
+    for bad in ["2026-10-31", "2099-01-01"] {
+        assert_problem(
+            app.clone(),
+            post(bad),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "INVALID_PAYMENT_DATE",
+        )
+        .await
+        .unwrap();
+    }
+    // A payment on 2026-12-05 moves the lower bound: 2026-12-04 is now rejected.
+    let (status, _, json) = send_json(app.clone(), post("2026-12-05")).await.unwrap();
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(json["purpose"], "installment");
+    assert_problem(
+        app,
+        post("2026-12-04"),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "INVALID_PAYMENT_DATE",
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -272,7 +348,7 @@ async fn post_loan_payment_records_partial_and_payoff_and_emits_expected_events(
         "250.00",
         "240.00",
         "10.00",
-        "2026-12-15",
+        "2026-12-05",
         Uuid::new_v4(),
     );
     let (s1, _, j1) = send_json(
@@ -291,7 +367,7 @@ async fn post_loan_payment_records_partial_and_payoff_and_emits_expected_events(
         "770.00",
         "760.00",
         "10.00",
-        "2027-01-15",
+        "2026-12-08",
         Uuid::new_v4(),
     );
     let (s2, _, j2) = send_json(
@@ -838,7 +914,7 @@ async fn reverse_loan_payment_enforces_seven_actor_rbac_validation_and_reopens_p
                 "1010.00",
                 "1000.00",
                 "10.00",
-                "2026-12-15",
+                "2026-12-05",
                 Uuid::new_v4(),
             )
             .to_string(),
@@ -916,7 +992,7 @@ async fn reverse_loan_payment_enforces_seven_actor_rbac_validation_and_reopens_p
                     "110.00",
                     "100.00",
                     "10.00",
-                    "2026-12-15",
+                    "2026-12-05",
                     Uuid::new_v4(),
                 )
                 .to_string(),
@@ -998,7 +1074,7 @@ async fn ln_29_http_reverse_payment_enforces_latest_only_already_reversed_and_de
                 "250.00",
                 "240.00",
                 "10.00",
-                "2026-12-15",
+                "2026-12-05",
                 Uuid::new_v4(),
             )
             .to_string(),
@@ -1018,7 +1094,7 @@ async fn ln_29_http_reverse_payment_enforces_latest_only_already_reversed_and_de
                 "250.00",
                 "240.00",
                 "10.00",
-                "2027-01-15",
+                "2026-12-08",
                 Uuid::new_v4(),
             )
             .to_string(),
@@ -1153,6 +1229,8 @@ fn sample_loan(
 ) -> Loan {
     let eur = CurrencyCode::try_new("EUR").unwrap_or_else(|_| unreachable!());
     let d = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap_or(NaiveDate::MIN);
+    // LN-50: opened before every `paid_at` used here (the HTTP handlers read the real clock).
+    let opened_at = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap_or(NaiveDate::MIN);
     Loan::reconstitute(LoanParams {
         id: LoanId::new_v4(),
         family_id,
@@ -1168,7 +1246,7 @@ fn sample_loan(
         monthly_payment: PositiveMoney::new(dec!(250.00), eur).unwrap_or_else(|_| unreachable!()),
         next_payment_date: d,
         payment_due_day: 15,
-        opened_at: d,
+        opened_at,
         expected_payoff_date: None,
         status,
         created_at: DateTime::UNIX_EPOCH,
@@ -1190,6 +1268,7 @@ fn payment_body(
         "interest_portion": { "amount": interest, "currency": "EUR" },
         "paid_at": paid_at,
         "source_account_id": source_account_id.to_string(),
+        "purpose": "installment",
         "idempotency_key": idempotency_key.to_string(),
     })
 }

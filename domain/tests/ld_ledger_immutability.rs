@@ -15,8 +15,8 @@ use domain::ledger::{
     CategoryName, CategoryParams, CreateCategoryParams, RecordCashWithdrawalParams,
     RecordExpenseParams, RecordIncomeParams, RecordLoanPaymentTxParams, RecordTransferParams, Tag,
     Transaction, TransactionCapabilities, TransactionDescription, TransactionIdempotencyPayload,
-    TransactionKind, TransactionParams, UpdateCategoryParams, derive_reversal_idempotency_key,
-    loan_payment_occurred_at,
+    TransactionKind, TransactionParams, UpdateCategoryParams, derive_loan_payment_idempotency_key,
+    derive_reversal_idempotency_key, loan_payment_occurred_at,
 };
 use domain::shared_kernel::{
     AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, GuestPermission, HexColor,
@@ -3860,7 +3860,23 @@ fn ld_28_record_loan_payment_builds_transaction_and_ordered_events() -> Result<(
     assert_eq!(tx.category_id(), None);
     assert_eq!(tx.description(), description.as_ref());
     assert_eq!(tx.amount(), &amount);
-    assert_eq!(tx.idempotency_key(), payment_id.into_inner());
+    // Revised 2026-12-09: derived, domain-separated key (not the raw payment id).
+    let derived = derive_loan_payment_idempotency_key(family_id, payment_id);
+    assert_eq!(tx.idempotency_key(), derived);
+    assert_eq!(
+        derived,
+        derive_loan_payment_idempotency_key(family_id, payment_id)
+    );
+    assert_eq!(derived.get_version_num(), 8);
+    assert_ne!(derived, payment_id.into_inner());
+    assert_ne!(
+        derived,
+        derive_reversal_idempotency_key(family_id, payment_id.into_inner())
+    );
+    assert_ne!(
+        derived,
+        derive_loan_payment_idempotency_key(FamilyId::new_v4(), payment_id)
+    );
     assert_eq!(tx.occurred_at(), loan_payment_occurred_at(paid_at));
     assert_eq!(
         tx.occurred_at(),
@@ -3974,6 +3990,11 @@ fn ld_31_reverse_loan_payment_creates_standalone_reversal_and_emits_reversal_led
         t_record,
     )?;
 
+    // Given state (revised 2026-12-09): T carries the derived loan-payment key.
+    assert_eq!(
+        orig.idempotency_key(),
+        derive_loan_payment_idempotency_key(family_id, payment_id)
+    );
     let (reversal, events) =
         Transaction::reverse_loan_payment_at(&orig, false, payment_id, reversed_by, t_rev)?;
 

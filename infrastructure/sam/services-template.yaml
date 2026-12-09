@@ -756,10 +756,30 @@ Resources:
         - Name: Environment
           Value: !Ref Environment
       Statistic: Maximum
-      Period: 900
+      # Two 15-minute sweep runs per period, so one late run never leaves an empty period.
+      Period: 1800
       EvaluationPeriods: 1
       Threshold: 0
       ComparisonOperator: GreaterThanThreshold
+      # A sweep that stops emitting (Lambda/Scheduler down) must surface as INSUFFICIENT_DATA.
+      TreatMissingData: missing
+
+  DebtFailedLoanPaymentLedgerizationsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "familyledger-debt-failed-ledgerizations-${Environment}"
+      AlarmDescription: "A loan payment exhausted its ledger republishes (ledger_failed_at set); follow runbook §4.8"
+      Namespace: FamilyLedger/Debt
+      MetricName: FailedLoanPaymentLedgerizations
+      Dimensions:
+        - Name: Environment
+          Value: !Ref Environment
+      Statistic: Sum
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      # Each failed payment is counted once (the run that marks it); no data is not an incident.
       TreatMissingData: notBreaching
 
 Outputs:

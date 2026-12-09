@@ -201,7 +201,8 @@ fn domain_error_status_and_code(err: &DomainError) -> (StatusCode, &'static str)
         E::InvalidInterestRate { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_INTEREST_RATE"),
         E::LoanOverpayment { .. } => (S::UNPROCESSABLE_ENTITY, "LOAN_OVERPAYMENT"),
         E::InvalidPaymentSplit { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_PAYMENT_SPLIT"),
-        E::PlanHorizonExceeded { .. } => (S::UNPROCESSABLE_ENTITY, "PLAN_HORIZON_EXCEEDED"),
+        E::InvalidPaymentDueDay { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_PAYMENT_DUE_DAY"),
+        E::InvalidPaymentDate { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_PAYMENT_DATE"),
         E::ExchangeRateUnavailable { .. } => (S::UNPROCESSABLE_ENTITY, "EXCHANGE_RATE_UNAVAILABLE"),
         E::InvariantViolation { .. } => (S::UNPROCESSABLE_ENTITY, "INVARIANT_VIOLATION"),
     }
@@ -668,8 +669,19 @@ mod tests {
                 "INVALID_PAYMENT_SPLIT",
             ),
             (
-                E::PlanHorizonExceeded { months: 600 },
-                "PLAN_HORIZON_EXCEEDED",
+                E::InvalidPaymentDueDay {
+                    payment_due_day: 31,
+                    next_payment_date: d(2026, 12, 15),
+                },
+                "INVALID_PAYMENT_DUE_DAY",
+            ),
+            (
+                E::InvalidPaymentDate {
+                    paid_at: d(2026, 12, 12),
+                    earliest: d(2026, 11, 15),
+                    latest: d(2026, 12, 11),
+                },
+                "INVALID_PAYMENT_DATE",
             ),
             (
                 E::ExchangeRateUnavailable {
@@ -678,6 +690,10 @@ mod tests {
                 "EXCHANGE_RATE_UNAVAILABLE",
             ),
         ]
+    }
+
+    fn d(year: i32, month: u32, day: u32) -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(year, month, day).unwrap()
     }
 
     fn api_json_test_app() -> Router {

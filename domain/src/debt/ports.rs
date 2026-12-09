@@ -51,6 +51,17 @@ pub struct PendingLedgerizationPayment {
     pub loan_name: LoanName,
 }
 
+/// Result of one bounded reconciliation-sweep claim (`LN-21`, `LN-31`, `LN-51`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerSweepClaim<T> {
+    /// Candidates to republish; their `ledger_attempts` was incremented and
+    /// `last_republished_at` set to `now` before this claim returned.
+    pub republish: Vec<T>,
+    /// Payments that reached [`super::MAX_LEDGER_ATTEMPTS`] and were marked
+    /// `ledger_failed_at = now` by this claim (not republished).
+    pub newly_failed: Vec<LoanPaymentId>,
+}
+
 /// Persistence port for the [`Loan`] aggregate root (`debt_loans`).
 pub trait LoanRepository: Send + Sync {
     /// Read-only lookup of a [`Loan`] in `family_id` with its joined `LoanKindName`
@@ -84,7 +95,8 @@ pub trait LoanRepository: Send + Sync {
         F: Fn(&mut Loan) -> Result<(T, Vec<DomainEvent>), DomainError> + Send + Sync;
 
     /// Atomically verifies idempotency, locks the [`Loan`] (`FOR UPDATE`) and payer account
-    /// (`FOR KEY SHARE`), invokes `op(&mut loan, &payer_account)`, updates the loan row, and
+    /// (`FOR KEY SHARE`), loads the latest **non-reversed** payment's `paid_at` (`LN-50`),
+    /// invokes `op(&mut loan, &payer_account, latest_paid_at)`, updates the loan row, and
     /// inserts the child [`LoanPayment`] inside an OCC-retried transaction.
     fn record_payment<F>(
         &self,
@@ -96,7 +108,11 @@ pub trait LoanRepository: Send + Sync {
         op: F,
     ) -> impl Future<Output = Result<(RecordLoanPaymentOutcome, Vec<DomainEvent>), DomainError>> + Send
     where
-        F: Fn(&mut Loan, &AccountAccess) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>
+        F: Fn(
+                &mut Loan,
+                &AccountAccess,
+                Option<NaiveDate>,
+            ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>
             + Send
             + Sync;
 
@@ -110,7 +126,8 @@ pub trait LoanRepository: Send + Sync {
     ) -> impl Future<Output = Result<Vec<LoanPayment>, DomainError>> + Send;
 
     /// Idempotently links a ledgerized [`TransactionId`] to `payment_id` when
-    /// `linked_transaction_id IS NULL` (`LN-48`).
+    /// `linked_transaction_id IS NULL` (`LN-48`), resetting the ledger sync bookkeeping
+    /// (`ledger_attempts = 0`, `last_republished_at = NULL`, `ledger_failed_at = NULL`, `LN-51`).
     fn link_payment_transaction(
         &self,
         family_id: FamilyId,
@@ -118,13 +135,19 @@ pub trait LoanRepository: Send + Sync {
         transaction_id: TransactionId,
     ) -> impl Future<Output = Result<(), DomainError>> + Send;
 
-    /// Read-only scan of payments still awaiting ledgerization (`linked_transaction_id IS NULL`)
-    /// created at or before `created_before`, ordered oldest-first and capped at `limit` (`LN-21`).
-    fn find_pending_ledgerization(
+    /// Bounded sweep claim of payments awaiting ledgerization (`linked_transaction_id IS NULL`,
+    /// `ledger_failed_at IS NULL`, created at or before `created_before`; `LN-21`, `LN-51`).
+    ///
+    /// Marks up to `limit` candidates with `ledger_attempts >= MAX_LEDGER_ATTEMPTS` as failed
+    /// (`ledger_failed_at = now`), then claims up to `limit` others ordered by
+    /// `last_republished_at ASC NULLS FIRST, created_at, id`, incrementing `ledger_attempts` and
+    /// setting `last_republished_at = now` (tenant-qualified updates).
+    fn claim_pending_ledgerization(
         &self,
+        now: DateTime<Utc>,
         created_before: DateTime<Utc>,
         limit: u32,
-    ) -> impl Future<Output = Result<Vec<PendingLedgerizationPayment>, DomainError>> + Send;
+    ) -> impl Future<Output = Result<LedgerSweepClaim<PendingLedgerizationPayment>, DomainError>> + Send;
 
     /// Atomically locks the [`Loan`] (`FOR UPDATE`), target [`LoanPayment`], latest non-reversed
     /// payment ID (`ORDER BY created_at DESC, id DESC LIMIT 1`), and payer account (`FOR KEY SHARE`),
@@ -147,7 +170,7 @@ pub trait LoanRepository: Send + Sync {
             + Sync;
 
     /// Idempotently links a standalone reversal [`TransactionId`] to `payment_id` when
-    /// `reversal_transaction_id IS NULL` (`LN-31`).
+    /// `reversal_transaction_id IS NULL` (`LN-31`), resetting the ledger sync bookkeeping (`LN-51`).
     fn link_payment_reversal_transaction(
         &self,
         family_id: FamilyId,
@@ -155,13 +178,17 @@ pub trait LoanRepository: Send + Sync {
         reversal_transaction_id: TransactionId,
     ) -> impl Future<Output = Result<(), DomainError>> + Send;
 
-    /// Read-only scan of reversed payments awaiting reversal ledgerization (`reversed_at <= reversed_before`,
-    /// `linked_transaction_id IS NOT NULL`, `reversal_transaction_id IS NULL`), oldest-first (`LN-31`).
-    fn find_pending_reversal_ledgerization(
+    /// Bounded sweep claim of reversed payments awaiting reversal ledgerization
+    /// (`reversed_at <= reversed_before`, `linked_transaction_id IS NOT NULL`,
+    /// `reversal_transaction_id IS NULL`, `ledger_failed_at IS NULL`; `LN-31`, `LN-51`), with
+    /// the same failure marking, ordering and bookkeeping as
+    /// [`Self::claim_pending_ledgerization`].
+    fn claim_pending_reversal_ledgerization(
         &self,
+        now: DateTime<Utc>,
         reversed_before: DateTime<Utc>,
         limit: u32,
-    ) -> impl Future<Output = Result<Vec<LoanPayment>, DomainError>> + Send;
+    ) -> impl Future<Output = Result<LedgerSweepClaim<LoanPayment>, DomainError>> + Send;
 }
 
 /// Persistence port for the [`LoanKind`] entity (global system + family custom loan kinds).

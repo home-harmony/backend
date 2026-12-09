@@ -2,13 +2,14 @@
 
 use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction, types::Decimal};
+use tracing::warn;
 use uuid::Uuid;
 
 use domain::{
     accounts::AccountKind,
     debt::{
-        Loan, LoanName, LoanPayment, LoanPaymentIdempotencyPayload, LoanPaymentListFilter,
-        LoanPaymentParams, PendingLedgerizationPayment, RecordLoanPaymentOutcome,
+        Loan, LoanPayment, LoanPaymentIdempotencyPayload, LoanPaymentListFilter, LoanPaymentParams,
+        PaymentPurpose, RecordLoanPaymentOutcome,
     },
     errors::DomainError,
     events::DomainEvent,
@@ -24,17 +25,26 @@ use super::loan_repository::{
     parse_positive, reconstitute_loan, update_loan_row,
 };
 
+/// Column list shared by every `debt_loan_payments` read mapped onto [`LoanPaymentRow`].
+macro_rules! payment_columns {
+    () => {
+        "id, loan_id, family_id, paid_at, amount_value, amount_currency, \
+         principal_portion, interest_portion, remaining_balance, linked_transaction_id, \
+         created_at, idempotency_key, source_account_id, recorded_by, purpose, \
+         prev_next_payment_date, prev_payment_due_day, reversed_at, reversed_by, \
+         reversal_transaction_id, ledger_attempts, ledger_failed_at"
+    };
+}
+pub(super) use payment_columns;
+
 const PG_UNIQUE_VIOLATION: &str = "23505";
 const MAX_LIST_FETCH_LIMIT: u32 = 51;
-const MAX_PENDING_SCAN_LIMIT: u32 = 500;
 
-const SELECT_PAYMENT_BY_IDEMPOTENCY_SQL: &str = "\
-    SELECT id, loan_id, family_id, paid_at, amount_value, amount_currency, \
-           principal_portion, interest_portion, remaining_balance, linked_transaction_id, \
-           created_at, idempotency_key, source_account_id, recorded_by, \
-           prev_next_payment_date, reversed_at, reversed_by, reversal_transaction_id \
-    FROM debt_loan_payments \
-    WHERE family_id = $1 AND idempotency_key = $2";
+const SELECT_PAYMENT_BY_IDEMPOTENCY_SQL: &str = concat!(
+    "SELECT ",
+    payment_columns!(),
+    " FROM debt_loan_payments WHERE family_id = $1 AND idempotency_key = $2"
+);
 
 const LOCK_PAYER_ACCOUNT_SQL: &str = "\
     SELECT id, owner_member_id, kind, currency, deleted_at \
@@ -46,59 +56,50 @@ const INSERT_PAYMENT_SQL: &str = "\
     INSERT INTO debt_loan_payments ( \
         id, loan_id, family_id, paid_at, amount_value, amount_currency, \
         principal_portion, interest_portion, remaining_balance, linked_transaction_id, \
-        created_at, idempotency_key, source_account_id, recorded_by, \
-        prev_next_payment_date, reversed_at, reversed_by, reversal_transaction_id \
+        created_at, idempotency_key, source_account_id, recorded_by, purpose, \
+        prev_next_payment_date, prev_payment_due_day, reversed_at, reversed_by, \
+        reversal_transaction_id, ledger_attempts, last_republished_at, ledger_failed_at \
     ) VALUES ( \
         $1, $2, $3, $4, $5, $6, \
         $7, $8, $9, $10, \
-        $11, $12, $13, $14, \
-        $15, $16, $17, $18 \
+        $11, $12, $13, $14, $15, \
+        $16, $17, $18, $19, \
+        $20, $21, NULL, $22 \
     )";
 
-const LIST_PAYMENTS_HEAD_SQL: &str = "\
-    SELECT id, loan_id, family_id, paid_at, amount_value, amount_currency, \
-           principal_portion, interest_portion, remaining_balance, linked_transaction_id, \
-           created_at, idempotency_key, source_account_id, recorded_by, \
-           prev_next_payment_date, reversed_at, reversed_by, reversal_transaction_id \
-    FROM debt_loan_payments \
-    WHERE family_id = $1 AND loan_id = $2 \
-    ORDER BY paid_at DESC, id DESC \
-    LIMIT $3";
+const LIST_PAYMENTS_HEAD_SQL: &str = concat!(
+    "SELECT ",
+    payment_columns!(),
+    " FROM debt_loan_payments \
+      WHERE family_id = $1 AND loan_id = $2 \
+      ORDER BY paid_at DESC, id DESC \
+      LIMIT $3"
+);
 
-const LIST_PAYMENTS_AFTER_CURSOR_SQL: &str = "\
-    SELECT id, loan_id, family_id, paid_at, amount_value, amount_currency, \
-           principal_portion, interest_portion, remaining_balance, linked_transaction_id, \
-           created_at, idempotency_key, source_account_id, recorded_by, \
-           prev_next_payment_date, reversed_at, reversed_by, reversal_transaction_id \
-    FROM debt_loan_payments \
-    WHERE family_id = $1 AND loan_id = $2 AND (paid_at, id) < ($3, $4) \
-    ORDER BY paid_at DESC, id DESC \
-    LIMIT $5";
+const LIST_PAYMENTS_AFTER_CURSOR_SQL: &str = concat!(
+    "SELECT ",
+    payment_columns!(),
+    " FROM debt_loan_payments \
+      WHERE family_id = $1 AND loan_id = $2 AND (paid_at, id) < ($3, $4) \
+      ORDER BY paid_at DESC, id DESC \
+      LIMIT $5"
+);
 
+/// `LN-48` link + `LN-51` reset of the ledger sync bookkeeping for the next step.
 const LINK_PAYMENT_TRANSACTION_SQL: &str = "\
     UPDATE debt_loan_payments \
-    SET linked_transaction_id = $3 \
+    SET linked_transaction_id = $3, ledger_attempts = 0, last_republished_at = NULL, \
+        ledger_failed_at = NULL \
     WHERE family_id = $1 AND id = $2 AND linked_transaction_id IS NULL";
 
-const FIND_PENDING_LEDGERIZATION_SQL: &str = "\
-    SELECT p.id, p.loan_id, p.family_id, p.paid_at, p.amount_value, p.amount_currency, \
-           p.principal_portion, p.interest_portion, p.remaining_balance, p.linked_transaction_id, \
-           p.created_at, p.idempotency_key, p.source_account_id, p.recorded_by, \
-           p.prev_next_payment_date, p.reversed_at, p.reversed_by, p.reversal_transaction_id, \
-           l.name AS loan_name \
-    FROM debt_loan_payments p \
-    JOIN debt_loans l ON l.family_id = p.family_id AND l.id = p.loan_id \
-    WHERE p.linked_transaction_id IS NULL AND p.created_at <= $1 \
-    ORDER BY p.created_at ASC, p.id ASC \
-    LIMIT $2";
+const PAYMENT_EXISTS_SQL: &str = "\
+    SELECT EXISTS (SELECT 1 FROM debt_loan_payments WHERE family_id = $1 AND id = $2)";
 
-const SELECT_PAYMENT_BY_ID_SQL: &str = "\
-    SELECT id, loan_id, family_id, paid_at, amount_value, amount_currency, \
-           principal_portion, interest_portion, remaining_balance, linked_transaction_id, \
-           created_at, idempotency_key, source_account_id, recorded_by, \
-           prev_next_payment_date, reversed_at, reversed_by, reversal_transaction_id \
-    FROM debt_loan_payments \
-    WHERE family_id = $1 AND loan_id = $2 AND id = $3";
+const SELECT_PAYMENT_BY_ID_SQL: &str = concat!(
+    "SELECT ",
+    payment_columns!(),
+    " FROM debt_loan_payments WHERE family_id = $1 AND loan_id = $2 AND id = $3"
+);
 
 const SELECT_LATEST_NON_REVERSED_ID_SQL: &str = "\
     SELECT id \
@@ -107,28 +108,25 @@ const SELECT_LATEST_NON_REVERSED_ID_SQL: &str = "\
     ORDER BY created_at DESC, id DESC \
     LIMIT 1";
 
+/// `LN-50`: the newest `paid_at` among non-reversed payments (reversed ones are ignored).
+const SELECT_LATEST_NON_REVERSED_PAID_AT_SQL: &str = "\
+    SELECT paid_at \
+    FROM debt_loan_payments \
+    WHERE family_id = $1 AND loan_id = $2 AND reversed_at IS NULL \
+    ORDER BY paid_at DESC, id DESC \
+    LIMIT 1";
+
 const MARK_PAYMENT_REVERSED_SQL: &str = "\
     UPDATE debt_loan_payments \
     SET reversed_at = $4, reversed_by = $5 \
     WHERE family_id = $1 AND loan_id = $2 AND id = $3 AND reversed_at IS NULL";
 
+/// `LN-31` link + `LN-51` reset of the ledger sync bookkeeping.
 const LINK_PAYMENT_REVERSAL_TRANSACTION_SQL: &str = "\
     UPDATE debt_loan_payments \
-    SET reversal_transaction_id = $3 \
+    SET reversal_transaction_id = $3, ledger_attempts = 0, last_republished_at = NULL, \
+        ledger_failed_at = NULL \
     WHERE family_id = $1 AND id = $2 AND reversal_transaction_id IS NULL";
-
-const FIND_PENDING_REVERSAL_LEDGERIZATION_SQL: &str = "\
-    SELECT id, loan_id, family_id, paid_at, amount_value, amount_currency, \
-           principal_portion, interest_portion, remaining_balance, linked_transaction_id, \
-           created_at, idempotency_key, source_account_id, recorded_by, \
-           prev_next_payment_date, reversed_at, reversed_by, reversal_transaction_id \
-    FROM debt_loan_payments \
-    WHERE reversed_at IS NOT NULL \
-      AND linked_transaction_id IS NOT NULL \
-      AND reversal_transaction_id IS NULL \
-      AND reversed_at <= $1 \
-    ORDER BY reversed_at ASC, id ASC \
-    LIMIT $2";
 
 pub(super) struct RecordPaymentAttempt<'a> {
     pub family_id: FamilyId,
@@ -136,6 +134,12 @@ pub(super) struct RecordPaymentAttempt<'a> {
     pub source_account_id: AccountId,
     pub idempotency_key: Uuid,
     pub expected: &'a LoanPaymentIdempotencyPayload,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LinkStep {
+    Payment,
+    Reversal,
 }
 
 type PaymentAmounts = (
@@ -152,48 +156,29 @@ type ReversalLinks = (
 );
 
 #[derive(sqlx::FromRow)]
-struct LoanPaymentRow {
-    id: Uuid,
-    loan_id: Uuid,
-    family_id: Uuid,
-    paid_at: NaiveDate,
-    amount_value: Decimal,
-    amount_currency: String,
-    principal_portion: Decimal,
-    interest_portion: Decimal,
-    remaining_balance: Decimal,
-    linked_transaction_id: Option<Uuid>,
-    created_at: DateTime<Utc>,
-    idempotency_key: Uuid,
-    source_account_id: Uuid,
-    recorded_by: Uuid,
-    prev_next_payment_date: NaiveDate,
-    reversed_at: Option<DateTime<Utc>>,
-    reversed_by: Option<Uuid>,
-    reversal_transaction_id: Option<Uuid>,
-}
-
-#[derive(sqlx::FromRow)]
-struct PendingLoanPaymentRow {
-    id: Uuid,
-    loan_id: Uuid,
-    family_id: Uuid,
-    paid_at: NaiveDate,
-    amount_value: Decimal,
-    amount_currency: String,
-    principal_portion: Decimal,
-    interest_portion: Decimal,
-    remaining_balance: Decimal,
-    linked_transaction_id: Option<Uuid>,
-    created_at: DateTime<Utc>,
-    idempotency_key: Uuid,
-    source_account_id: Uuid,
-    recorded_by: Uuid,
-    prev_next_payment_date: NaiveDate,
-    reversed_at: Option<DateTime<Utc>>,
-    reversed_by: Option<Uuid>,
-    reversal_transaction_id: Option<Uuid>,
-    loan_name: String,
+pub(super) struct LoanPaymentRow {
+    pub(super) id: Uuid,
+    pub(super) loan_id: Uuid,
+    pub(super) family_id: Uuid,
+    pub(super) paid_at: NaiveDate,
+    pub(super) amount_value: Decimal,
+    pub(super) amount_currency: String,
+    pub(super) principal_portion: Decimal,
+    pub(super) interest_portion: Decimal,
+    pub(super) remaining_balance: Decimal,
+    pub(super) linked_transaction_id: Option<Uuid>,
+    pub(super) created_at: DateTime<Utc>,
+    pub(super) idempotency_key: Uuid,
+    pub(super) source_account_id: Uuid,
+    pub(super) recorded_by: Uuid,
+    pub(super) purpose: String,
+    pub(super) prev_next_payment_date: NaiveDate,
+    pub(super) prev_payment_due_day: i16,
+    pub(super) reversed_at: Option<DateTime<Utc>>,
+    pub(super) reversed_by: Option<Uuid>,
+    pub(super) reversal_transaction_id: Option<Uuid>,
+    pub(super) ledger_attempts: i16,
+    pub(super) ledger_failed_at: Option<DateTime<Utc>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -211,7 +196,11 @@ pub(super) async fn attempt_record_payment<F>(
     op: &F,
 ) -> Result<Result<(RecordLoanPaymentOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error>
 where
-    F: Fn(&mut Loan, &AccountAccess) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>,
+    F: Fn(
+        &mut Loan,
+        &AccountAccess,
+        Option<NaiveDate>,
+    ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>,
 {
     let mut tx = pool.begin().await?;
     let result = run_record_payment(&mut tx, params, op).await;
@@ -285,40 +274,13 @@ pub(super) async fn attempt_link_payment_transaction(
     payment_id: LoanPaymentId,
     transaction_id: TransactionId,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query(LINK_PAYMENT_TRANSACTION_SQL)
-        .bind(family_id.into_inner())
-        .bind(payment_id.into_inner())
-        .bind(transaction_id.into_inner())
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-pub(super) async fn fetch_pending_ledgerization(
-    pool: &PgPool,
-    created_before: DateTime<Utc>,
-    limit: u32,
-) -> Result<Vec<PendingLedgerizationPayment>, DomainError> {
-    let mut tx = pool
-        .begin_with("BEGIN READ ONLY")
-        .await
-        .map_err(|err| internal_err("Failed to begin read-only pending payments tx", err))?;
-
-    let clamped = i64::from(limit.clamp(1, MAX_PENDING_SCAN_LIMIT));
-    let rows = sqlx::query_as::<_, PendingLoanPaymentRow>(FIND_PENDING_LEDGERIZATION_SQL)
-        .bind(created_before)
-        .bind(clamped)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|err| internal_err("Failed to query pending ledgerization payments", err))?;
-
-    tx.commit()
-        .await
-        .map_err(|err| internal_err("Failed to commit read-only pending payments tx", err))?;
-
-    rows.into_iter().map(reconstitute_pending_payment).collect()
+    attempt_link_step(
+        pool,
+        LINK_PAYMENT_TRANSACTION_SQL,
+        LinkStep::Payment,
+        (family_id, payment_id, transaction_id),
+    )
+    .await
 }
 
 pub(super) async fn attempt_link_payment_reversal_transaction(
@@ -327,40 +289,50 @@ pub(super) async fn attempt_link_payment_reversal_transaction(
     payment_id: LoanPaymentId,
     reversal_transaction_id: TransactionId,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query(LINK_PAYMENT_REVERSAL_TRANSACTION_SQL)
-        .bind(family_id.into_inner())
-        .bind(payment_id.into_inner())
-        .bind(reversal_transaction_id.into_inner())
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(())
+    attempt_link_step(
+        pool,
+        LINK_PAYMENT_REVERSAL_TRANSACTION_SQL,
+        LinkStep::Reversal,
+        (family_id, payment_id, reversal_transaction_id),
+    )
+    .await
 }
 
-pub(super) async fn fetch_pending_reversal_ledgerization(
+/// Runs one idempotent link `UPDATE`; when it touches 0 rows and the payment does not exist in
+/// the family, logs a warning (the message is still acknowledged).
+async fn attempt_link_step(
     pool: &PgPool,
-    reversed_before: DateTime<Utc>,
-    limit: u32,
-) -> Result<Vec<LoanPayment>, DomainError> {
-    let mut tx = pool
-        .begin_with("BEGIN READ ONLY")
-        .await
-        .map_err(|err| internal_err("Failed to begin read-only pending reversals tx", err))?;
-
-    let clamped = i64::from(limit.clamp(1, MAX_PENDING_SCAN_LIMIT));
-    let rows = sqlx::query_as::<_, LoanPaymentRow>(FIND_PENDING_REVERSAL_LEDGERIZATION_SQL)
-        .bind(reversed_before)
-        .bind(clamped)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|err| internal_err("Failed to query pending reversal payments", err))?;
-
-    tx.commit()
-        .await
-        .map_err(|err| internal_err("Failed to commit read-only pending reversals tx", err))?;
-
-    rows.into_iter().map(reconstitute_loan_payment).collect()
+    sql: &'static str,
+    step: LinkStep,
+    (family_id, payment_id, transaction_id): (FamilyId, LoanPaymentId, TransactionId),
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let result = sqlx::query(sql)
+        .bind(family_id.into_inner())
+        .bind(payment_id.into_inner())
+        .bind(transaction_id.into_inner())
+        .execute(&mut *tx)
+        .await?;
+    let exists = if result.rows_affected() == 0 {
+        sqlx::query_scalar::<_, bool>(PAYMENT_EXISTS_SQL)
+            .bind(family_id.into_inner())
+            .bind(payment_id.into_inner())
+            .fetch_one(&mut *tx)
+            .await?
+    } else {
+        true
+    };
+    tx.commit().await?;
+    if !exists {
+        warn!(
+            %family_id,
+            %payment_id,
+            %transaction_id,
+            ?step,
+            "ledger link for unknown loan payment acknowledged without effect"
+        );
+    }
+    Ok(())
 }
 
 async fn run_reverse_payment<F>(
@@ -421,6 +393,18 @@ async fn fetch_latest_non_reversed_id(
     .transpose()
 }
 
+async fn fetch_latest_non_reversed_paid_at(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    loan_id: LoanId,
+) -> Result<Option<NaiveDate>, sqlx::Error> {
+    sqlx::query_scalar::<_, NaiveDate>(SELECT_LATEST_NON_REVERSED_PAID_AT_SQL)
+        .bind(family_id.into_inner())
+        .bind(loan_id.into_inner())
+        .fetch_optional(conn)
+        .await
+}
+
 async fn mark_payment_reversed_row(
     conn: &mut PgConnection,
     family_id: FamilyId,
@@ -448,7 +432,11 @@ async fn run_record_payment<F>(
     op: &F,
 ) -> Result<(RecordLoanPaymentOutcome, Vec<DomainEvent>), TxFailure>
 where
-    F: Fn(&mut Loan, &AccountAccess) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>,
+    F: Fn(
+        &mut Loan,
+        &AccountAccess,
+        Option<NaiveDate>,
+    ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>,
 {
     if let Some(row) =
         fetch_payment_by_idempotency(conn, params.family_id, params.idempotency_key).await?
@@ -461,7 +449,9 @@ where
     let mut loan = lock_loan(conn, params.family_id, params.loan_id).await?;
     let payer_account =
         lock_payer_account(conn, params.family_id, params.source_account_id).await?;
-    let (payment, events) = op(&mut loan, &payer_account)?;
+    let latest_paid_at =
+        fetch_latest_non_reversed_paid_at(conn, params.family_id, params.loan_id).await?;
+    let (payment, events) = op(&mut loan, &payer_account, latest_paid_at)?;
     update_loan_row(conn, params.family_id, &loan).await?;
     insert_payment_row(conn, &payment).await?;
     Ok((RecordLoanPaymentOutcome::Created(payment), events))
@@ -530,7 +520,9 @@ async fn insert_payment_row(
         .bind(payment.idempotency_key())
         .bind(payment.source_account_id().into_inner())
         .bind(payment.recorded_by().into_inner())
+        .bind(payment.purpose().as_str())
         .bind(payment.prev_next_payment_date())
+        .bind(i16::from(payment.prev_payment_due_day()))
         .bind(payment.reversed_at())
         .bind(payment.reversed_by().map(MemberId::into_inner))
         .bind(
@@ -538,6 +530,8 @@ async fn insert_payment_row(
                 .reversal_transaction_id()
                 .map(TransactionId::into_inner),
         )
+        .bind(ledger_attempts_to_sql(payment.ledger_attempts()))
+        .bind(payment.ledger_failed_at())
         .execute(conn)
         .await;
 
@@ -614,6 +608,11 @@ fn is_unique_violation(err: &sqlx::Error) -> bool {
     )
 }
 
+/// `ledger_attempts` is `SMALLINT`; the domain counter never exceeds `MAX_LEDGER_ATTEMPTS`.
+fn ledger_attempts_to_sql(attempts: u16) -> i16 {
+    i16::try_from(attempts).unwrap_or(i16::MAX)
+}
+
 fn reconstitute_payer_account(row: PayerAccountRow) -> Result<AccountAccess, DomainError> {
     let kind = AccountKind::try_from(row.kind.as_str())
         .map_err(|err| internal_err("Invalid persisted account kind", err))?;
@@ -669,10 +668,31 @@ fn parse_reversal_links(row: &LoanPaymentRow) -> Result<ReversalLinks, DomainErr
     Ok((linked, reversed_by, reversal_tx))
 }
 
-fn reconstitute_loan_payment(row: LoanPaymentRow) -> Result<LoanPayment, DomainError> {
+/// Parses `purpose`, `prev_payment_due_day` and `ledger_attempts` (`LN-16`, `LN-28`, `LN-51`).
+fn parse_schedule_and_bookkeeping(
+    row: &LoanPaymentRow,
+) -> Result<(PaymentPurpose, u8, u16), DomainError> {
+    let purpose = PaymentPurpose::try_from(row.purpose.as_str())
+        .map_err(|err| internal_err("Invalid persisted payment purpose", err))?;
+    let due_day = u8::try_from(row.prev_payment_due_day)
+        .ok()
+        .filter(|day| (1..=31).contains(day))
+        .ok_or_else(|| {
+            internal_err(
+                "Invalid persisted prev_payment_due_day",
+                row.prev_payment_due_day,
+            )
+        })?;
+    let attempts = u16::try_from(row.ledger_attempts)
+        .map_err(|err| internal_err("Invalid persisted ledger_attempts", err))?;
+    Ok((purpose, due_day, attempts))
+}
+
+pub(super) fn reconstitute_loan_payment(row: LoanPaymentRow) -> Result<LoanPayment, DomainError> {
     let (amount, principal_portion, interest_portion, remaining_balance) =
         parse_payment_amounts(&row)?;
     let (linked_transaction_id, reversed_by, reversal_transaction_id) = parse_reversal_links(&row)?;
+    let (purpose, prev_payment_due_day, ledger_attempts) = parse_schedule_and_bookkeeping(&row)?;
 
     Ok(LoanPayment::reconstitute(LoanPaymentParams {
         id: LoanPaymentId::try_from_uuid(row.id)
@@ -690,42 +710,18 @@ fn reconstitute_loan_payment(row: LoanPaymentRow) -> Result<LoanPayment, DomainE
         principal_portion,
         interest_portion,
         remaining_balance,
+        purpose,
         prev_next_payment_date: row.prev_next_payment_date,
+        prev_payment_due_day,
         linked_transaction_id,
         idempotency_key: row.idempotency_key,
         created_at: row.created_at,
         reversed_at: row.reversed_at,
         reversed_by,
         reversal_transaction_id,
+        ledger_attempts,
+        ledger_failed_at: row.ledger_failed_at,
     }))
-}
-
-fn reconstitute_pending_payment(
-    row: PendingLoanPaymentRow,
-) -> Result<PendingLedgerizationPayment, DomainError> {
-    let loan_name = LoanName::try_new(row.loan_name)
-        .map_err(|err| internal_err("Invalid persisted loan_name on pending payment", err))?;
-    let payment = reconstitute_loan_payment(LoanPaymentRow {
-        id: row.id,
-        loan_id: row.loan_id,
-        family_id: row.family_id,
-        paid_at: row.paid_at,
-        amount_value: row.amount_value,
-        amount_currency: row.amount_currency,
-        principal_portion: row.principal_portion,
-        interest_portion: row.interest_portion,
-        remaining_balance: row.remaining_balance,
-        linked_transaction_id: row.linked_transaction_id,
-        created_at: row.created_at,
-        idempotency_key: row.idempotency_key,
-        source_account_id: row.source_account_id,
-        recorded_by: row.recorded_by,
-        prev_next_payment_date: row.prev_next_payment_date,
-        reversed_at: row.reversed_at,
-        reversed_by: row.reversed_by,
-        reversal_transaction_id: row.reversal_transaction_id,
-    })?;
-    Ok(PendingLedgerizationPayment { payment, loan_name })
 }
 
 #[cfg(test)]
@@ -748,10 +744,14 @@ mod tests {
             idempotency_key: Uuid::new_v4(),
             source_account_id: AccountId::new_v4().into_inner(),
             recorded_by: MemberId::new_v4().into_inner(),
+            purpose: "installment".to_owned(),
             prev_next_payment_date: NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+            prev_payment_due_day: 15,
             reversed_at: None,
             reversed_by: None,
             reversal_transaction_id: None,
+            ledger_attempts: 0,
+            ledger_failed_at: None,
         }
     }
 
@@ -760,7 +760,16 @@ mod tests {
         let row = valid_payment_row();
         let payment = reconstitute_loan_payment(row).expect("valid payment row");
         assert_eq!(payment.amount().currency().as_str(), "EUR");
+        assert_eq!(payment.purpose(), PaymentPurpose::Installment);
+        assert_eq!(payment.prev_payment_due_day(), 15);
         assert_eq!(payment.ledger_status(), "pending");
+
+        let mut failed = valid_payment_row();
+        failed.ledger_attempts = 8;
+        failed.ledger_failed_at = Some(Utc::now());
+        let failed = reconstitute_loan_payment(failed).expect("valid failed row");
+        assert_eq!(failed.ledger_attempts(), 8);
+        assert_eq!(failed.ledger_status(), "failed");
     }
 
     #[test]
@@ -785,5 +794,21 @@ mod tests {
             reconstitute_loan_payment(bad_interest),
             Err(DomainError::Internal { .. })
         ));
+    }
+
+    #[test]
+    fn reconstitute_loan_payment_rejects_corrupt_purpose_due_day_and_attempts() {
+        let mut bad_purpose = valid_payment_row();
+        bad_purpose.purpose = "bonus".to_owned();
+        let mut bad_day = valid_payment_row();
+        bad_day.prev_payment_due_day = 32;
+        let mut bad_attempts = valid_payment_row();
+        bad_attempts.ledger_attempts = -1;
+        for row in [bad_purpose, bad_day, bad_attempts] {
+            assert!(matches!(
+                reconstitute_loan_payment(row),
+                Err(DomainError::Internal { .. })
+            ));
+        }
     }
 }

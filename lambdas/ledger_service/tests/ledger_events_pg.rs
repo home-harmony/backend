@@ -29,6 +29,7 @@ use domain::{
         AccountAccess, AmendOutcome, AmendedPair, ListedTransaction, MutationTargetState,
         RecordOutcome, RecordTransactionContext, ReverseLoanPaymentOutcome, Transaction,
         TransactionIdempotencyPayload, TransactionListFilter, TransactionRepository,
+        derive_loan_payment_idempotency_key,
     },
     shared_kernel::{
         AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, LoanId, LoanPaymentId,
@@ -288,7 +289,7 @@ async fn ledger_events_reports_malformed_and_publish_failures_for_sqs_retry() {
 
 #[tokio::test]
 #[ignore = "requires Docker (run: cargo test -p ledger_service --test ledger_events_pg -- --ignored)"]
-async fn ld_29_ledger_events_handles_duplicate_loan_payment_recorded_idempotently() -> Result<()> {
+async fn ld_29_ledger_events_republishes_both_events_on_every_duplicate_delivery() -> Result<()> {
     let (_container, pool) = start_migrated_postgres().await?;
     let fam_repo = DsqlFamilyRepository::new(pool.clone());
     let acct_repo = DsqlPaymentAccountRepository::new(pool.clone());
@@ -319,20 +320,32 @@ async fn ld_29_ledger_events_handles_duplicate_loan_payment_recorded_idempotentl
          WHERE family_id = $1 AND kind = 'loan_payment' AND idempotency_key = $2",
     )
     .bind(family_id.into_inner())
-    .bind(payment_id.into_inner())
+    .bind(derive_loan_payment_idempotency_key(family_id, payment_id))
     .fetch_one(&pool)
     .await?;
-    assert_eq!(row_count, 1, "LD-29: exactly 1 loan_payment row");
+    assert_eq!(
+        row_count, 1,
+        "LD-29: exactly 1 loan_payment row (LD-28 derived key)"
+    );
 
     let published = publisher.events().await;
+    assert_eq!(
+        published.len(),
+        6,
+        "LD-29: 2 events on each of 3 deliveries"
+    );
     let recorded_events: Vec<_> = published
         .iter()
         .filter(|e| matches!(e, DomainEvent::TransactionRecorded { .. }))
         .collect();
     assert_eq!(
         recorded_events.len(),
-        1,
-        "LD-29: TransactionRecorded published once"
+        3,
+        "LD-29 (revised): TransactionRecorded published on every delivery"
+    );
+    assert!(
+        recorded_events.windows(2).all(|w| w[0] == w[1]),
+        "LD-29: replayed TransactionRecorded is rebuilt from the stored row, identical to the first"
     );
 
     let ledgerized_tx_ids: Vec<_> = published

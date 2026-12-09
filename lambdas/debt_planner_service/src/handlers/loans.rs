@@ -5,6 +5,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use chrono::Utc;
 
 use api::{
     auth::AuthClaims,
@@ -191,7 +192,7 @@ where
     let loan_kind_id = req.loan_kind_id;
     let params = build_register_params(claims, req)?;
     let kind = find_visible_kind(&*state.loan_kind_repo, claims, loan_kind_id).await?;
-    let (loan, events) = Loan::register(params, &kind)?;
+    let (loan, events) = Loan::register_at(params, &kind, Utc::now())?;
     state.loan_repo.insert_new(&loan).await?;
     publish_best_effort(&*state.publisher, &events).await;
     Ok(LoanResponse::new(&loan, kind.name().clone()))
@@ -211,11 +212,12 @@ where
     let loan_kind_id = req.loan_kind_id;
     let params = build_update_params(claims, req)?;
     let kind = find_visible_kind(&*state.loan_kind_repo, claims, loan_kind_id).await?;
+    let now = Utc::now();
     let updated = state
         .loan_repo
         .update(claims.family_id, loan_id, |loan| {
             // Cloned per attempt because OCC retries may re-execute this closure.
-            let events = loan.update(params.clone(), &kind)?;
+            let events = loan.update_at(params.clone(), &kind, now)?;
             Ok((LoanResponse::new(&*loan, kind.name().clone()), events))
         })
         .await?;
@@ -232,10 +234,11 @@ where
     L: LoanRepository,
     P: EventPublisher,
 {
+    let now = Utc::now();
     let updated = state
         .loan_repo
         .update(claims.family_id, loan_id, |loan| {
-            let events = loan.soft_delete(claims.actor())?;
+            let events = loan.soft_delete_at(claims.actor(), now)?;
             Ok(((), events))
         })
         .await?;
@@ -269,6 +272,7 @@ fn build_register_params(
         )?,
         monthly_payment: parse_positive_money(&req.monthly_payment, "monthly_payment")?,
         next_payment_date: req.next_payment_date,
+        payment_due_day: req.payment_due_day,
         opened_at: req.opened_at,
         expected_payoff_date: req.expected_payoff_date,
     })
@@ -287,6 +291,7 @@ fn build_update_params(
         )?,
         monthly_payment: parse_positive_money(&req.monthly_payment, "monthly_payment")?,
         next_payment_date: req.next_payment_date,
+        payment_due_day: req.payment_due_day,
         expected_payoff_date: req.expected_payoff_date,
         status: req.status,
     })

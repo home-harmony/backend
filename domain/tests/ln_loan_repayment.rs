@@ -1,5 +1,6 @@
 //! Blind spec-backed conformance tests for `backend/specs/domain/loan-repayment.md`
-//! (`LN-03`..`LN-08`, `LN-10`..`LN-11`, `LN-13`..`LN-20`, `LN-32`..`LN-43`, `LN-46`).
+//! (`LN-03`..`LN-08`, `LN-10`..`LN-11`, `LN-13`..`LN-20`, `LN-28`..`LN-30`, `LN-32`..`LN-43`,
+//! `LN-46`, `LN-49`, `LN-50`).
 
 use std::collections::BTreeMap;
 
@@ -14,9 +15,9 @@ use domain::{
     accounts::AccountKind,
     debt::{
         AnnualInterestRate, ExcludedLoan, Loan, LoanKind, LoanKindName, LoanKindParams, LoanName,
-        LoanStatus, PlanLoanInput, PlanLoanStatus, PlanResult, RecordLoanPaymentParams,
-        RegisterLoanParams, RepaymentPlanCalculator, RepaymentPlanInput, Strategy,
-        UpdateLoanParams, plan_loan_input_from_loan,
+        LoanStatus, PaymentPurpose, PlanLoanInput, PlanLoanStatus, PlanResult,
+        RecordLoanPaymentParams, RegisterLoanParams, RepaymentPlanCalculator, RepaymentPlanInput,
+        Strategy, UpdateLoanParams, plan_loan_input_from_loan,
     },
     errors::DomainError,
     events::DomainEvent,
@@ -78,7 +79,8 @@ fn ln_04_create_custom_loan_kind_generates_code_and_emits_event() {
 }
 
 #[test]
-fn ln_05_soft_deleted_loan_kind_preserves_loan_ref_and_blocks_new_loans_or_renames() {
+fn ln_05_soft_deleted_loan_kind_preserves_loan_ref_blocks_new_uses_and_allows_unchanged_kind_edits()
+{
     let family_id = FamilyId::new_v4();
     let owner = actor(Role::Owner);
     let now = base_time();
@@ -89,8 +91,17 @@ fn ln_05_soft_deleted_loan_kind_preserves_loan_ref_and_blocks_new_loans_or_renam
         now,
     )
     .unwrap();
-    let (loan, _) =
+    let (k1, _) = LoanKind::create_custom_at(
+        family_id,
+        owner,
+        LoanKindName::try_new("Other").unwrap(),
+        now,
+    )
+    .unwrap();
+    let (mut loan, _) =
         Loan::register_at(sample_loan_params(family_id, owner).unwrap(), &kind, now).unwrap();
+    let (mut loan2, _) =
+        Loan::register_at(sample_loan_params(family_id, owner).unwrap(), &k1, now).unwrap();
 
     let events = kind
         .soft_delete_at(owner, now + Duration::minutes(1))
@@ -110,6 +121,24 @@ fn ln_05_soft_deleted_loan_kind_preserves_loan_ref_and_blocks_new_loans_or_renam
             loan_kind_id: kind.id(),
         })
     );
+
+    // (d) loan_kind_id unchanged: the deleted kind is not re-validated.
+    let events = loan
+        .update_at(update_status_params(owner, LoanStatus::Paused), &kind, now)
+        .unwrap();
+    assert!(events.is_empty());
+    assert_eq!(loan.status(), LoanStatus::Paused);
+    assert_eq!(loan.name().as_str(), "Apartment");
+    assert_eq!(loan.loan_kind_id(), kind.id());
+
+    // (e) switching another loan to the deleted kind is rejected.
+    assert_eq!(
+        loan2.update_at(update_status_params(owner, LoanStatus::Active), &kind, now),
+        Err(DomainError::LoanKindDeleted {
+            loan_kind_id: kind.id(),
+        })
+    );
+    assert_eq!(loan2.loan_kind_id(), k1.id());
 }
 
 #[test]
@@ -195,6 +224,7 @@ fn ln_07_update_loan_mutates_allowed_fields_and_preserves_immutables() {
         annual_interest_rate: AnnualInterestRate::from_percent_str("6.25").unwrap(),
         monthly_payment: PositiveMoney::new(dec!(300.00), eur).unwrap(),
         next_payment_date: d(2027, 1, 20),
+        payment_due_day: Some(20),
         expected_payoff_date: Some(d(2029, 1, 20)),
         status: LoanStatus::Active,
     };
@@ -214,6 +244,7 @@ fn ln_07_update_loan_mutates_allowed_fields_and_preserves_immutables() {
         annual_interest_rate: AnnualInterestRate::from_percent_str("6.25").unwrap(),
         monthly_payment: PositiveMoney::new(dec!(300.00), mdl).unwrap(),
         next_payment_date: d(2027, 1, 20),
+        payment_due_day: None,
         expected_payoff_date: None,
         status: LoanStatus::Active,
     };
@@ -221,10 +252,12 @@ fn ln_07_update_loan_mutates_allowed_fields_and_preserves_immutables() {
         loan.update_at(bad_curr_upd, &k2, now),
         Err(DomainError::CurrencyMismatch { .. })
     ));
+    assert_eq!(loan.name().as_str(), "Refinanced");
+    assert_eq!(loan.monthly_payment().amount(), dec!(300.00));
 }
 
 #[test]
-fn ln_08_status_transitions_allow_active_paused_only_and_reject_paidoff() {
+fn ln_08_status_transitions_allow_active_paused_and_paidoff_field_edits_only() {
     let family_id = FamilyId::new_v4();
     let owner = actor(Role::Owner);
     let kind = system_kind().unwrap();
@@ -277,12 +310,14 @@ fn ln_08_status_transitions_allow_active_paused_only_and_reject_paidoff() {
             &eur,
         ),
         &account,
+        None,
         now,
     )
     .unwrap();
     assert_eq!(loan.status(), LoanStatus::PaidOff);
 
-    for target in [LoanStatus::Active, LoanStatus::Paused, LoanStatus::PaidOff] {
+    for target in [LoanStatus::Active, LoanStatus::Paused] {
+        let before = loan.clone();
         assert_eq!(
             loan.update_at(update_status_params(owner, target), &kind, now),
             Err(DomainError::InvalidStatusTransition {
@@ -290,7 +325,25 @@ fn ln_08_status_transitions_allow_active_paused_only_and_reject_paidoff() {
                 to: target,
             })
         );
+        assert_eq!(loan, before);
     }
+
+    // PaidOff -> PaidOff: editable fields change, status stays, 0 events (`IMP-6`).
+    let (other_kind, _) = LoanKind::create_custom_at(
+        family_id,
+        owner,
+        LoanKindName::try_new("Closed").unwrap(),
+        now,
+    )
+    .unwrap();
+    let mut rename = update_status_params(owner, LoanStatus::PaidOff);
+    rename.name = LoanName::try_new("Old car loan").unwrap();
+    let events = loan.update_at(rename, &other_kind, now).unwrap();
+    assert!(events.is_empty());
+    assert_eq!(loan.status(), LoanStatus::PaidOff);
+    assert_eq!(loan.name().as_str(), "Old car loan");
+    assert_eq!(loan.loan_kind_id(), other_kind.id());
+    assert_eq!(loan.current_balance().amount(), dec!(0.00));
 }
 
 #[test]
@@ -349,6 +402,78 @@ fn ln_11_foreign_loan_kind_rejected_on_register_and_update() {
 }
 
 #[test]
+fn ln_49_register_validates_explicit_payment_due_day_against_next_payment_date() {
+    let owner = actor(Role::Owner);
+    let kind = system_kind().unwrap();
+    let register = |due_day: Option<u8>, next: NaiveDate| {
+        let mut params = sample_loan_params(FamilyId::new_v4(), owner).unwrap();
+        params.payment_due_day = due_day;
+        params.next_payment_date = next;
+        Loan::register_at(params, &kind, base_time()).map(|(loan, _)| loan.payment_due_day())
+    };
+
+    assert_eq!(register(None, d(2026, 12, 15)), Ok(15));
+    assert_eq!(register(Some(31), d(2027, 2, 28)), Ok(31));
+    assert_eq!(register(Some(31), d(2027, 4, 30)), Ok(31));
+    assert_eq!(register(Some(29), d(2027, 2, 28)), Ok(29));
+    assert_eq!(
+        register(Some(31), d(2026, 12, 15)),
+        Err(DomainError::InvalidPaymentDueDay {
+            payment_due_day: 31,
+            next_payment_date: d(2026, 12, 15),
+        })
+    );
+    for out_of_range in [0_u8, 32] {
+        assert_eq!(
+            register(Some(out_of_range), d(2026, 12, 15)),
+            Err(DomainError::InvalidPaymentDueDay {
+                payment_due_day: out_of_range,
+                next_payment_date: d(2026, 12, 15),
+            })
+        );
+    }
+}
+
+#[test]
+fn ln_49_update_keeps_derives_or_validates_payment_due_day() {
+    let owner = actor(Role::Owner);
+    let kind = system_kind().unwrap();
+    let now = base_time();
+    let mut params = sample_loan_params(FamilyId::new_v4(), owner).unwrap();
+    params.next_payment_date = d(2027, 1, 31);
+    params.payment_due_day = Some(31);
+    let (base_loan, _) = Loan::register_at(params, &kind, now).unwrap();
+    let update = |due_day: Option<u8>, next: NaiveDate| {
+        let mut loan = base_loan.clone();
+        let mut upd = update_status_params(owner, LoanStatus::Active);
+        upd.payment_due_day = due_day;
+        upd.next_payment_date = next;
+        loan.update_at(upd, &kind, now)
+            .map(|_| loan.payment_due_day())
+    };
+
+    // (g) omitted, date unchanged -> stays 31.
+    assert_eq!(update(None, d(2027, 1, 31)), Ok(31));
+    // (h) omitted, date changed -> derived 10.
+    assert_eq!(update(None, d(2027, 2, 10)), Ok(10));
+    // (i) explicit 31 with a February date -> stays 31 (no downgrade to 28).
+    assert_eq!(update(Some(31), d(2027, 2, 28)), Ok(31));
+    // Explicit day inconsistent with the date -> rejected, loan unchanged.
+    let mut loan = base_loan.clone();
+    let mut bad = update_status_params(owner, LoanStatus::Active);
+    bad.payment_due_day = Some(15);
+    bad.next_payment_date = d(2027, 2, 28);
+    assert_eq!(
+        loan.update_at(bad, &kind, now),
+        Err(DomainError::InvalidPaymentDueDay {
+            payment_due_day: 15,
+            next_payment_date: d(2027, 2, 28),
+        })
+    );
+    assert_eq!(loan, base_loan);
+}
+
+#[test]
 fn ln_13_payment_split_invariant_rejects_mismatched_sums_and_accepts_exact() {
     let mut loan = default_b3_loan();
     let m1 = actor(Role::Member);
@@ -367,6 +492,7 @@ fn ln_13_payment_split_invariant_rejects_mismatched_sums_and_accepts_exact() {
                 &eur
             ),
             &account,
+            None,
             now
         ),
         Err(DomainError::InvalidPaymentSplit {
@@ -386,6 +512,7 @@ fn ln_13_payment_split_invariant_rejects_mismatched_sums_and_accepts_exact() {
                 &eur
             ),
             &account,
+            None,
             now
         ),
         Err(DomainError::InvalidPaymentSplit {
@@ -407,6 +534,7 @@ fn ln_13_payment_split_invariant_rejects_mismatched_sums_and_accepts_exact() {
                 &eur,
             ),
             &account,
+            None,
             now,
         )
         .unwrap();
@@ -432,6 +560,7 @@ fn ln_14_payment_rejects_principal_overpayment_and_accepts_exact_balance() {
                 &eur
             ),
             &account,
+            None,
             now,
         ),
         Err(DomainError::LoanOverpayment {
@@ -450,6 +579,7 @@ fn ln_14_payment_rejects_principal_overpayment_and_accepts_exact_balance() {
                 &eur,
             ),
             &account,
+            None,
             now,
         )
         .unwrap();
@@ -476,10 +606,11 @@ fn ln_15_payment_rejects_currency_mismatch_across_portions_and_account() {
         amount: PositiveMoney::new(dec!(250.00), usd.clone()).unwrap(),
         principal_portion: NonNegativeMoney::new(dec!(240.00), eur.clone()).unwrap(),
         interest_portion: NonNegativeMoney::new(dec!(10.00), eur.clone()).unwrap(),
+        purpose: PaymentPurpose::Installment,
         idempotency_key: Uuid::new_v4(),
     };
     assert_eq!(
-        loan.record_payment_at(bad_amount, &eur_acct, now),
+        loan.record_payment_at(bad_amount, &eur_acct, None, now),
         Err(DomainError::CurrencyMismatch {
             expected: eur.clone(),
             actual: usd.clone(),
@@ -492,10 +623,11 @@ fn ln_15_payment_rejects_currency_mismatch_across_portions_and_account() {
         amount: PositiveMoney::new(dec!(250.00), eur.clone()).unwrap(),
         principal_portion: NonNegativeMoney::new(dec!(240.00), usd.clone()).unwrap(),
         interest_portion: NonNegativeMoney::new(dec!(10.00), eur.clone()).unwrap(),
+        purpose: PaymentPurpose::Installment,
         idempotency_key: Uuid::new_v4(),
     };
     assert_eq!(
-        loan.record_payment_at(bad_principal, &eur_acct, now),
+        loan.record_payment_at(bad_principal, &eur_acct, None, now),
         Err(DomainError::CurrencyMismatch {
             expected: eur.clone(),
             actual: usd.clone(),
@@ -508,10 +640,11 @@ fn ln_15_payment_rejects_currency_mismatch_across_portions_and_account() {
         amount: PositiveMoney::new(dec!(250.00), eur.clone()).unwrap(),
         principal_portion: NonNegativeMoney::new(dec!(240.00), eur.clone()).unwrap(),
         interest_portion: NonNegativeMoney::new(dec!(10.00), usd.clone()).unwrap(),
+        purpose: PaymentPurpose::Installment,
         idempotency_key: Uuid::new_v4(),
     };
     assert_eq!(
-        loan.record_payment_at(bad_interest, &eur_acct, now),
+        loan.record_payment_at(bad_interest, &eur_acct, None, now),
         Err(DomainError::CurrencyMismatch {
             expected: eur.clone(),
             actual: usd,
@@ -529,6 +662,7 @@ fn ln_15_payment_rejects_currency_mismatch_across_portions_and_account() {
                 &eur
             ),
             &mdl_acct,
+            None,
             now
         ),
         Err(DomainError::CurrencyMismatch {
@@ -553,15 +687,21 @@ fn ln_16_record_payment_reduces_balance_builds_v7_child_and_emits_event() {
         amount: PositiveMoney::new(dec!(250.00), eur.clone()).unwrap(),
         principal_portion: NonNegativeMoney::new(dec!(240.00), eur.clone()).unwrap(),
         interest_portion: NonNegativeMoney::new(dec!(10.00), eur).unwrap(),
+        purpose: PaymentPurpose::Installment,
         idempotency_key: key,
     };
-    let (payment, events) = loan.record_payment_at(params, &account, now).unwrap();
+    let (payment, events) = loan.record_payment_at(params, &account, None, now).unwrap();
 
     assert_eq!(loan.current_balance().amount(), dec!(760.00));
     assert_eq!(payment.id().into_inner().get_version_num(), 7);
     assert_eq!(payment.remaining_balance().amount(), dec!(760.00));
     assert_eq!(payment.source_account_id(), account.account_id);
     assert_eq!(payment.recorded_by(), m1.member_id());
+    assert_eq!(payment.purpose(), PaymentPurpose::Installment);
+    assert_eq!(payment.prev_next_payment_date(), d(2026, 12, 15));
+    assert_eq!(payment.prev_payment_due_day(), 15);
+    assert_eq!(payment.ledger_attempts(), 0);
+    assert_eq!(payment.ledger_failed_at(), None);
     assert_eq!(payment.linked_transaction_id(), None);
     assert_eq!(payment.ledger_status(), "pending");
     assert_eq!(payment.created_at(), now);
@@ -616,6 +756,7 @@ fn ln_17_final_payment_transitions_to_paidoff_and_emits_events_in_order() {
                 &eur,
             ),
             &account,
+            None,
             now,
         )
         .unwrap();
@@ -636,79 +777,73 @@ fn ln_17_final_payment_transitions_to_paidoff_and_emits_events_in_order() {
 }
 
 #[test]
-fn ln_18_next_payment_date_advances_with_payment_due_day_anchoring() {
+fn ln_18_installment_covers_one_due_date_extra_never_moves_schedule_paid_at_ignored() {
+    use PaymentPurpose::{Extra, Installment};
     let m1 = actor(Role::Member);
     let account = active_eur_account(m1.member_id());
-    let eur = CurrencyCode::try_new("EUR").unwrap();
     let now = base_time();
 
-    for (paid_at, expected_next) in [
-        (d(2026, 12, 10), d(2026, 12, 15)),
-        (d(2026, 12, 14), d(2026, 12, 15)),
-        (d(2026, 12, 15), d(2027, 1, 15)),
-        (d(2027, 2, 20), d(2027, 3, 15)),
+    // (a) early, (b) on time, (c) late with a missed instalment, (d) extra on any date.
+    for (purpose, paid_at, expected_next) in [
+        (Installment, d(2026, 12, 10), d(2027, 1, 15)),
+        (Installment, d(2026, 12, 15), d(2027, 1, 15)),
+        (Installment, d(2027, 1, 20), d(2027, 1, 15)),
+        (Extra, d(2026, 12, 3), d(2026, 12, 15)),
+        (Extra, d(2027, 3, 1), d(2026, 12, 15)),
     ] {
         let mut loan = default_b3_loan();
         let (p, _) = loan
-            .record_payment_at(
-                payment_params(m1, paid_at, dec!(100.00), dec!(90.00), dec!(10.00), &eur),
-                &account,
-                now,
-            )
+            .record_payment_at(purpose_params(m1, paid_at, purpose), &account, None, now)
             .unwrap();
+        assert_eq!(p.purpose(), purpose);
         assert_eq!(p.prev_next_payment_date(), d(2026, 12, 15));
+        assert_eq!(p.prev_payment_due_day(), 15);
         assert_eq!(loan.next_payment_date(), expected_next);
+        assert_eq!(loan.payment_due_day(), 15);
     }
 
-    // 31st due-day sequence across short and leap months.
-    let mut eom_loan = loan_with_schedule(d(2027, 1, 31), 31);
-    for (paid_at, expected_next) in [
-        (d(2027, 1, 31), d(2027, 2, 28)),
-        (d(2027, 2, 28), d(2027, 3, 31)),
-        (d(2027, 3, 31), d(2027, 4, 30)),
-        (d(2027, 4, 30), d(2027, 5, 31)),
-    ] {
-        eom_loan
+    // (e) two instalments on the same day cover two due dates.
+    let mut twice = default_b3_loan();
+    for _ in 0..2 {
+        twice
             .record_payment_at(
-                payment_params(m1, paid_at, dec!(100.00), dec!(90.00), dec!(10.00), &eur),
+                purpose_params(m1, d(2026, 12, 10), Installment),
                 &account,
+                Some(d(2026, 12, 10)),
                 now,
             )
             .unwrap();
-        assert_eq!(eom_loan.next_payment_date(), expected_next);
     }
+    assert_eq!(twice.next_payment_date(), d(2027, 2, 15));
 
-    let mut leap_loan = loan_with_schedule(d(2028, 2, 29), 31);
-    leap_loan
-        .record_payment_at(
-            payment_params(
-                m1,
-                d(2028, 2, 29),
-                dec!(100.00),
-                dec!(90.00),
-                dec!(10.00),
-                &eur,
-            ),
+    // Anchor day 31 across short and leap months; anchor day 28 stays on the 28th.
+    assert_installment_sequence(
+        (d(2027, 1, 31), 31),
+        &[
+            d(2027, 2, 28),
+            d(2027, 3, 31),
+            d(2027, 4, 30),
+            d(2027, 5, 31),
+        ],
+    );
+    assert_installment_sequence((d(2028, 2, 29), 31), &[d(2028, 3, 31)]);
+    assert_installment_sequence((d(2027, 1, 28), 28), &[d(2027, 2, 28), d(2027, 3, 28)]);
+}
+
+fn assert_installment_sequence(start: (NaiveDate, u8), expected: &[NaiveDate]) {
+    let m1 = actor(Role::Member);
+    let account = active_eur_account(m1.member_id());
+    let mut loan = loan_with_schedule(start.0, start.1);
+    for expected_next in expected {
+        let result = loan.record_payment_at(
+            purpose_params(m1, d(2026, 12, 10), PaymentPurpose::Installment),
             &account,
-            now,
-        )
-        .unwrap();
-    assert_eq!(leap_loan.next_payment_date(), d(2028, 3, 31));
-
-    // 28th due-day stays on the 28th after February.
-    let mut day28_loan = loan_with_schedule(d(2027, 1, 28), 28);
-    for (paid_at, expected_next) in [
-        (d(2027, 1, 28), d(2027, 2, 28)),
-        (d(2027, 2, 28), d(2027, 3, 28)),
-    ] {
-        day28_loan
-            .record_payment_at(
-                payment_params(m1, paid_at, dec!(100.00), dec!(90.00), dec!(10.00), &eur),
-                &account,
-                now,
-            )
-            .unwrap();
-        assert_eq!(day28_loan.next_payment_date(), expected_next);
+            Some(d(2026, 12, 10)),
+            base_time(),
+        );
+        assert!(result.is_ok(), "instalment rejected: {result:?}");
+        assert_eq!(loan.next_payment_date(), *expected_next);
+        assert_eq!(loan.payment_due_day(), start.1);
     }
 }
 
@@ -736,6 +871,7 @@ fn ln_19_payment_rejects_paused_paidoff_and_soft_deleted_loans() {
                 &eur
             ),
             &account,
+            None,
             now,
         ),
         Err(DomainError::LoanNotActive {
@@ -756,6 +892,7 @@ fn ln_19_payment_rejects_paused_paidoff_and_soft_deleted_loans() {
                 &eur,
             ),
             &account,
+            None,
             now,
         )
         .unwrap();
@@ -770,6 +907,7 @@ fn ln_19_payment_rejects_paused_paidoff_and_soft_deleted_loans() {
                 &eur
             ),
             &account,
+            None,
             now,
         ),
         Err(DomainError::LoanNotActive {
@@ -791,6 +929,7 @@ fn ln_19_payment_rejects_paused_paidoff_and_soft_deleted_loans() {
                 &eur
             ),
             &account,
+            None,
             now,
         ),
         Err(DomainError::LoanDeleted {
@@ -824,6 +963,7 @@ fn ln_20_payment_authorization_runs_before_state_and_supports_guest_helpers() {
                 &eur
             ),
             &m2_deleted,
+            None,
             now,
         ),
         Err(DomainError::AccountDeleted {
@@ -853,6 +993,7 @@ fn ln_20_payment_authorization_runs_before_state_and_supports_guest_helpers() {
                     &eur
                 ),
                 &m2_active,
+                None,
                 now,
             )
             .is_ok()
@@ -882,6 +1023,7 @@ fn ln_20_payment_authorization_runs_before_state_and_supports_guest_helpers() {
                     &eur
                 ),
                 &guest_own_acct,
+                None,
                 now,
             )
             .is_ok()
@@ -897,6 +1039,7 @@ fn ln_20_payment_authorization_runs_before_state_and_supports_guest_helpers() {
                 &eur
             ),
             &m2_active,
+            None,
             now,
         ),
         Err(DomainError::InsufficientRole { role: Role::Guest })
@@ -946,6 +1089,7 @@ fn ln_20_payment_authorization_runs_before_state_and_supports_guest_helpers() {
                     &eur
                 ),
                 acct,
+                None,
                 now,
             ),
             Err(DomainError::InsufficientRole {
@@ -968,10 +1112,83 @@ fn ln_20_payment_authorization_runs_before_state_and_supports_guest_helpers() {
                     &eur
                 ),
                 &m2_active,
+                None,
                 now,
             )
             .is_ok()
     );
+}
+
+#[test]
+fn ln_50_paid_at_must_lie_between_opened_or_latest_non_reversed_payment_and_tomorrow() {
+    let owner = actor(Role::Owner);
+    let kind = system_kind().unwrap();
+    let account = active_eur_account(owner.member_id());
+    let now = d(2026, 12, 10).and_hms_opt(10, 0, 0).unwrap().and_utc();
+    let mut params = sample_loan_params(FamilyId::new_v4(), owner).unwrap();
+    params.opened_at = d(2025, 3, 1);
+    let (base_loan, _) = Loan::register_at(params, &kind, now).unwrap();
+    // Latest non-reversed payment 2026-11-15; the later reversed one (2026-12-01) is ignored,
+    // so the repository passes `Some(2026-11-15)`.
+    let latest_non_reversed = Some(d(2026, 11, 15));
+    let pay = |paid_at: NaiveDate, latest: Option<NaiveDate>| {
+        let mut loan = base_loan.clone();
+        let params = purpose_params(owner, paid_at, PaymentPurpose::Installment);
+        let result = loan.record_payment_at(params, &account, latest, now);
+        (result.map(|(payment, _)| payment.paid_at()), loan)
+    };
+
+    for ok_date in [d(2026, 11, 15), d(2026, 12, 11)] {
+        assert_eq!(pay(ok_date, latest_non_reversed).0, Ok(ok_date));
+    }
+    // (f) first payment of a loan with no payments, on `opened_at`.
+    assert_eq!(pay(d(2025, 3, 1), None).0, Ok(d(2025, 3, 1)));
+
+    for bad_date in [d(2026, 12, 12), d(2025, 2, 28), d(2026, 11, 14)] {
+        let (result, loan_after) = pay(bad_date, latest_non_reversed);
+        assert_eq!(
+            result,
+            Err(DomainError::InvalidPaymentDate {
+                paid_at: bad_date,
+                earliest: d(2026, 11, 15),
+                latest: d(2026, 12, 11),
+            })
+        );
+        assert_eq!(loan_after, base_loan);
+    }
+
+    // Order: after loan-state checks, before currency checks.
+    let mut paused = base_loan.clone();
+    paused
+        .update_at(update_status_params(owner, LoanStatus::Paused), &kind, now)
+        .unwrap();
+    assert!(matches!(
+        paused.record_payment_at(
+            purpose_params(owner, d(2030, 1, 1), PaymentPurpose::Extra),
+            &account,
+            None,
+            now
+        ),
+        Err(DomainError::LoanNotActive { .. })
+    ));
+    let usd = CurrencyCode::try_new("USD").unwrap();
+    let mut loan = base_loan.clone();
+    assert!(matches!(
+        loan.record_payment_at(
+            payment_params(
+                owner,
+                d(2030, 1, 1),
+                dec!(10.00),
+                dec!(10.00),
+                dec!(0.00),
+                &usd
+            ),
+            &account,
+            None,
+            now
+        ),
+        Err(DomainError::InvalidPaymentDate { .. })
+    ));
 }
 
 #[test]
@@ -1010,14 +1227,31 @@ fn ln_46_suggested_split_computes_half_even_interest_excess_and_currency_check()
     odd_params.annual_interest_rate = AnnualInterestRate::from_percent_str("10").unwrap();
     let (odd_loan, _) = Loan::register_at(odd_params, &kind, base_time()).unwrap();
     let odd_split = odd_loan
-        .suggested_split(&PositiveMoney::new(dec!(50.00), eur).unwrap())
+        .suggested_split(&PositiveMoney::new(dec!(50.00), eur.clone()).unwrap())
         .unwrap();
     assert_eq!(odd_split.interest_portion.amount(), dec!(2.78));
     assert_eq!(odd_split.principal_portion.amount(), dec!(47.22));
+
+    // True half-even ties at 6 %: 1.00 -> 0.005 -> 0.00; 3.00 -> 0.015 -> 0.02.
+    for (balance, exp_int, exp_prin, exp_excess) in [
+        (dec!(1.00), dec!(0.00), dec!(1.00), dec!(9.00)),
+        (dec!(3.00), dec!(0.02), dec!(3.00), dec!(6.98)),
+    ] {
+        let mut tie_params = sample_loan_params(FamilyId::new_v4(), owner).unwrap();
+        tie_params.current_balance = PositiveMoney::new(balance, eur.clone()).unwrap();
+        tie_params.annual_interest_rate = AnnualInterestRate::from_percent_str("6").unwrap();
+        let (tie_loan, _) = Loan::register_at(tie_params, &kind, base_time()).unwrap();
+        let split = tie_loan
+            .suggested_split(&PositiveMoney::new(dec!(10.00), eur.clone()).unwrap())
+            .unwrap();
+        assert_eq!(split.interest_portion.amount(), exp_int);
+        assert_eq!(split.principal_portion.amount(), exp_prin);
+        assert_eq!(split.excess.amount(), exp_excess);
+    }
 }
 
 #[test]
-fn ln_28_reverse_latest_payment_restores_balance_date_and_emits_event() {
+fn ln_28_reverse_latest_payment_restores_balance_schedule_and_requires_payment_source_account() {
     let eur = CurrencyCode::try_new("EUR").unwrap();
     let kind = system_kind().unwrap();
     let owner = actor(Role::Owner);
@@ -1030,10 +1264,11 @@ fn ln_28_reverse_latest_payment_restores_balance_date_and_emits_event() {
         ],
     );
     let m1_acct = active_eur_account(m1.member_id());
-    let deleted_acct = AccountAccess {
+    let deleted_m1_acct = AccountAccess {
         is_deleted: true,
-        ..active_eur_account(m1.member_id())
+        ..m1_acct.clone()
     };
+    let other_acct_b = active_eur_account(m1.member_id());
     let t1 = base_time();
     let t2 = t1 + Duration::minutes(5);
     let t_rev = t2 + Duration::minutes(10);
@@ -1041,6 +1276,7 @@ fn ln_28_reverse_latest_payment_restores_balance_date_and_emits_event() {
     let mut params = sample_loan_params(FamilyId::new_v4(), owner).unwrap();
     params.current_balance = PositiveMoney::new(dec!(1240.00), eur.clone()).unwrap();
     params.next_payment_date = d(2026, 11, 15);
+    params.opened_at = d(2025, 3, 1);
     let (mut loan, _) = Loan::register_at(params, &kind, t1).unwrap();
 
     let (p1, _) = loan
@@ -1054,6 +1290,7 @@ fn ln_28_reverse_latest_payment_restores_balance_date_and_emits_event() {
                 &eur,
             ),
             &m1_acct,
+            None,
             t1,
         )
         .unwrap();
@@ -1064,26 +1301,45 @@ fn ln_28_reverse_latest_payment_restores_balance_date_and_emits_event() {
         .record_payment_at(
             payment_params(
                 owner,
-                d(2026, 12, 15),
+                d(2026, 12, 10),
                 dec!(250.00),
                 dec!(240.00),
                 dec!(10.00),
                 &eur,
             ),
             &m1_acct,
+            Some(d(2026, 11, 15)),
             t2,
         )
         .unwrap();
     assert_eq!(loan.current_balance().amount(), dec!(760.00));
     assert_eq!(loan.next_payment_date(), d(2027, 1, 15));
+    assert_eq!(p2.prev_payment_due_day(), 15);
 
-    // Reversing P2 even after payer account was soft-deleted succeeds for authorized M1.
+    // A PUT after P2 moves the schedule to the 31st; the reversal restores date and anchor.
+    let mut moved = update_status_params(owner, LoanStatus::Active);
+    moved.next_payment_date = d(2027, 1, 31);
+    moved.payment_due_day = Some(31);
+    loan.update_at(moved, &kind, t2).unwrap();
+    assert_eq!(loan.payment_due_day(), 31);
+
+    // Payer account B is not P2's source account: invariant violation, state unchanged.
     let p2_id = p2.id();
+    let before = (loan.clone(), p2.clone());
+    assert!(matches!(
+        loan.reverse_latest_payment_at(m1, &mut p2, Some(p2_id), &other_acct_b, t_rev),
+        Err(DomainError::InvariantViolation { .. })
+    ));
+    assert_eq!((loan.clone(), p2.clone()), before);
+
+    // Reversing P2 even after its payer account was soft-deleted succeeds for authorized M1.
     let events = loan
-        .reverse_latest_payment_at(m1, &mut p2, Some(p2_id), &deleted_acct, t_rev)
+        .reverse_latest_payment_at(m1, &mut p2, Some(p2_id), &deleted_m1_acct, t_rev)
         .unwrap();
     assert_eq!(loan.current_balance().amount(), dec!(1000.00));
     assert_eq!(loan.next_payment_date(), d(2026, 12, 15));
+    assert_eq!(loan.payment_due_day(), p2.prev_payment_due_day());
+    assert_eq!(loan.payment_due_day(), 15);
     assert_eq!(p2.reversed_at(), Some(t_rev));
     assert_eq!(p2.reversed_by(), Some(m1.member_id()));
     assert_eq!(
@@ -1130,6 +1386,7 @@ fn ln_29_reverse_rejects_non_latest_and_already_reversed_payments() {
                 &eur,
             ),
             &acct,
+            None,
             t1,
         )
         .unwrap();
@@ -1144,6 +1401,7 @@ fn ln_29_reverse_rejects_non_latest_and_already_reversed_payments() {
                 &eur,
             ),
             &acct,
+            Some(d(2026, 12, 15)),
             t2,
         )
         .unwrap();
@@ -1194,6 +1452,7 @@ fn ln_30_reverse_handles_paid_off_reopen_paused_preserved_and_deleted_rejected()
                 &eur,
             ),
             &acct,
+            None,
             now,
         )
         .unwrap();
@@ -1223,6 +1482,7 @@ fn ln_30_reverse_handles_paid_off_reopen_paused_preserved_and_deleted_rejected()
                 &eur,
             ),
             &acct,
+            None,
             now,
         )
         .unwrap();
@@ -1249,6 +1509,7 @@ fn ln_30_reverse_handles_paid_off_reopen_paused_preserved_and_deleted_rejected()
                 &eur,
             ),
             &acct,
+            None,
             now,
         )
         .unwrap();
@@ -1271,8 +1532,13 @@ fn actor(role: Role) -> FamilyActor {
     FamilyActor::new(MemberId::new_v4(), role, perms)
 }
 
+/// `2027-06-01T09:00:00Z` — after every `paid_at` used below, so `LN-50`'s upper bound
+/// (`today + 1`) never interferes with rules that are not about payment dates.
 fn base_time() -> DateTime<Utc> {
-    DateTime::UNIX_EPOCH + Duration::days(20_000)
+    d(2027, 6, 1)
+        .and_hms_opt(9, 0, 0)
+        .unwrap_or_else(|| unreachable!())
+        .and_utc()
 }
 
 fn system_kind() -> Result<LoanKind, DomainError> {
@@ -1301,6 +1567,7 @@ fn update_status_params(actor: FamilyActor, status: LoanStatus) -> UpdateLoanPar
             .unwrap_or_else(|_| unreachable!()),
         monthly_payment: PositiveMoney::new(dec!(300.00), eur).unwrap_or_else(|_| unreachable!()),
         next_payment_date: d(2026, 12, 15),
+        payment_due_day: None,
         expected_payoff_date: None,
         status,
     }
@@ -1361,7 +1628,27 @@ fn payment_params(
             .unwrap_or_else(|_| unreachable!()),
         interest_portion: NonNegativeMoney::new(interest, currency.clone())
             .unwrap_or_else(|_| unreachable!()),
+        purpose: PaymentPurpose::Installment,
         idempotency_key: Uuid::new_v4(),
+    }
+}
+
+/// `250.00 = 240.00 + 10.00 EUR` payment with an explicit `purpose` (`LN-18`, `LN-50`).
+fn purpose_params(
+    actor: FamilyActor,
+    paid_at: NaiveDate,
+    purpose: PaymentPurpose,
+) -> RecordLoanPaymentParams {
+    RecordLoanPaymentParams {
+        purpose,
+        ..payment_params(
+            actor,
+            paid_at,
+            dec!(250.00),
+            dec!(240.00),
+            dec!(10.00),
+            &eur(),
+        )
     }
 }
 
@@ -1383,6 +1670,7 @@ fn sample_loan_params(
         annual_interest_rate: AnnualInterestRate::from_percent_str("7.99")?,
         monthly_payment: PositiveMoney::new(dec!(300.00), eur)?,
         next_payment_date: date,
+        payment_due_day: None,
         opened_at: date,
         expected_payoff_date: None,
     })
@@ -1649,18 +1937,25 @@ fn ln_37_baseline_runs_minimums_only_without_rollover_and_computes_savings() {
 }
 
 #[test]
-fn ln_38_horizon_cap_fails_when_nothing_pays_off_and_reports_unpaid_when_partial() {
+fn ln_38_horizon_cap_returns_ok_with_unpaid_loans_even_when_nothing_pays_off() {
+    // (a) one loan 10000.00 @ 36 % (interest 300.00), min 100.00: nothing ever pays off.
     let big_id = LoanId::new_v4();
     let big = active_plan_loan(big_id, dec!(10000.00), "36", dec!(100.00));
-    let err = RepaymentPlanCalculator::simulate(&RepaymentPlanInput {
-        strategy: Strategy::Avalanche,
-        plan_currency: eur(),
-        start_month: ym(2026, 12),
-        extra_budget: non_neg_eur(Decimal::ZERO),
-        loans: vec![big.clone()],
-    });
-    assert_eq!(err, Err(DomainError::PlanHorizonExceeded { months: 600 }));
+    for strategy in [Strategy::Avalanche, Strategy::Snowball] {
+        let alone = run_plan(strategy, Decimal::ZERO, vec![big.clone()]);
+        assert_eq!(alone.summary.months, 600);
+        assert_eq!(alone.summary.payoff_month, None);
+        let big_sum = &alone.loan_summaries[0];
+        assert_eq!(big_sum.loan_id, big_id);
+        assert_eq!(big_sum.payoff_month, None);
+        assert!(big_sum.negative_amortization);
+        assert!(big_sum.remaining_balance.amount() > Decimal::ZERO);
+        let month_600 = alone.projections.last().unwrap();
+        assert_eq!(month_600.month_index, 600);
+        assert!(month_600.loans[0].ending_balance.amount() > Decimal::ZERO);
+    }
 
+    // (b) plus a 0 % loan 100.00 with min 50.00: it pays off in month 2, the big one never does.
     let small_id = LoanId::new_v4();
     let small = active_plan_loan(small_id, dec!(100.00), "0", dec!(50.00));
     let partial = run_plan(Strategy::Snowball, Decimal::ZERO, vec![big, small]);
@@ -1678,6 +1973,7 @@ fn ln_38_horizon_cap_fails_when_nothing_pays_off_and_reports_unpaid_when_partial
         .find(|s| s.loan_id == big_id)
         .unwrap();
     assert_eq!(small_sum.payoff_month_index, Some(2));
+    assert_eq!(small_sum.payoff_month, Some(ym(2027, 1)));
     assert_eq!(big_sum.payoff_month, None);
     assert!(big_sum.remaining_balance.amount() > Decimal::ZERO);
 }
@@ -1686,14 +1982,9 @@ fn ln_38_horizon_cap_fails_when_nothing_pays_off_and_reports_unpaid_when_partial
 fn ln_38_high_apr_payday_negative_amortization_does_not_overflow_decimal() {
     let payday_id = LoanId::new_v4();
     let payday = active_plan_loan(payday_id, dec!(1000.00), "999.9999", dec!(10.00));
-    let err = RepaymentPlanCalculator::simulate(&RepaymentPlanInput {
-        strategy: Strategy::Avalanche,
-        plan_currency: eur(),
-        start_month: ym(2026, 12),
-        extra_budget: non_neg_eur(Decimal::ZERO),
-        loans: vec![payday.clone()],
-    });
-    assert_eq!(err, Err(DomainError::PlanHorizonExceeded { months: 600 }));
+    let alone = run_plan(Strategy::Avalanche, Decimal::ZERO, vec![payday.clone()]);
+    assert_eq!(alone.summary.payoff_month, None);
+    assert!(alone.loan_summaries[0].negative_amortization);
 
     let normal_id = LoanId::new_v4();
     let normal = active_plan_loan(normal_id, dec!(500.00), "10", dec!(250.00));
@@ -1715,30 +2006,19 @@ fn ln_38_high_apr_payday_negative_amortization_does_not_overflow_decimal() {
 
 #[test]
 fn ln_39_negative_amortization_flag_set_when_payment_at_or_below_interest() {
+    // 10000.00 @ 36 % -> interest 300.00; minimum 250.00.
     let id = LoanId::new_v4();
     let neg_loan = active_plan_loan(id, dec!(10000.00), "36", dec!(250.00));
-    let err = RepaymentPlanCalculator::simulate(&RepaymentPlanInput {
-        strategy: Strategy::Avalanche,
-        plan_currency: eur(),
-        start_month: ym(2026, 12),
-        extra_budget: non_neg_eur(Decimal::ZERO),
-        loans: vec![neg_loan.clone()],
-    });
-    assert_eq!(err, Err(DomainError::PlanHorizonExceeded { months: 600 }));
 
-    // Add extra=100 -> strategy succeeds (350 > 300 -> negative_amortization == false) while
-    // paired with a small loan at extra=0 -> big loan hits negative amortization.
-    let ok_plan = run_plan(Strategy::Avalanche, dec!(100.00), vec![neg_loan.clone()]);
-    assert!(!ok_plan.loan_summaries[0].negative_amortization);
+    let no_extra = run_plan(Strategy::Avalanche, Decimal::ZERO, vec![neg_loan.clone()]);
+    assert_eq!(no_extra.loan_summaries[0].loan_id, id);
+    assert!(no_extra.loan_summaries[0].negative_amortization);
+    assert_eq!(no_extra.loan_summaries[0].payoff_month, None);
 
-    let tiny = active_plan_loan(LoanId::new_v4(), dec!(50.00), "0", dec!(50.00));
-    let mixed = run_plan(Strategy::Avalanche, Decimal::ZERO, vec![neg_loan, tiny]);
-    let big_sum = mixed
-        .loan_summaries
-        .iter()
-        .find(|s| s.loan_id == id)
-        .unwrap();
-    assert!(big_sum.negative_amortization);
+    // extra 100.00 targets this loan: payment 350.00 > 300.00 interest.
+    let with_extra = run_plan(Strategy::Avalanche, dec!(100.00), vec![neg_loan]);
+    assert!(!with_extra.loan_summaries[0].negative_amortization);
+    assert!(with_extra.loan_summaries[0].payoff_month.is_some());
 }
 
 #[test]
@@ -1766,6 +2046,7 @@ fn ln_40_excludes_paused_paid_off_and_deleted_loans_and_builds_from_aggregates()
                 &eur(),
             ),
             &payer,
+            None,
             base_time(),
         )
         .unwrap();
@@ -1850,9 +2131,6 @@ proptest! {
                 loans: loans.clone(),
             }) {
                 Ok(plan) => plan,
-                Err(DomainError::PlanHorizonExceeded { .. }) => {
-                    continue;
-                }
                 Err(other) => {
                     prop_assert!(false, "unexpected simulation error: {other}");
                     continue;
@@ -1896,9 +2174,6 @@ proptest! {
                 loans: loans.clone(),
             }) {
                 Ok(plan) => plan,
-                Err(DomainError::PlanHorizonExceeded { .. }) => {
-                    continue;
-                }
                 Err(other) => {
                     prop_assert!(false, "unexpected simulation error: {other}");
                     continue;
@@ -1958,10 +2233,6 @@ proptest! {
                     );
                 }
             }
-            (
-                Ok(_) | Err(DomainError::PlanHorizonExceeded { .. }),
-                Ok(_) | Err(DomainError::PlanHorizonExceeded { .. }),
-            ) => {}
             (a_res, s_res) => {
                 prop_assert!(
                     false,

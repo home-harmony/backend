@@ -216,6 +216,93 @@ async fn loans_rejects_foreign_or_deleted_kinds_and_invalid_status_transitions()
 }
 
 #[tokio::test]
+async fn ln_05_put_loan_with_unchanged_soft_deleted_kind_returns_200() {
+    let fx = RoleMatrixFixture::new();
+    let mut retired = seed_custom_kind(fx.family_id, "Retired").unwrap();
+    let on_retired = sample_loan(fx.family_id, retired.id(), "Kept", LoanStatus::Active, None);
+    retired
+        .soft_delete_at(
+            FamilyActor::new(MemberId::new_v4(), Role::Owner, &[]),
+            DateTime::UNIX_EPOCH,
+        )
+        .unwrap();
+    let kinds = Arc::new(InMemoryLoanKindRepo::with_kinds(vec![retired.clone()]));
+    let loans = Arc::new(InMemoryLoanRepo::with_loans(vec![(
+        on_retired.clone(),
+        retired.name().clone(),
+    )]));
+    let app = app_with(&fx, kinds, loans, Arc::new(SpyPublisher::new()));
+    let body = update_loan_body(retired.id(), "paused").to_string();
+    let path = format!("/loans/{}", on_retired.id());
+    let req = put_req(&path, fx.owner.user_id, &fx.family_header(), &body).unwrap();
+    let (status, _, json) = send_json(app, req).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["loan_kind_id"], retired.id().to_string());
+    assert_eq!(json["status"], "paused");
+}
+
+#[tokio::test]
+async fn ln_49_post_and_put_loans_validate_payment_due_day_with_422() {
+    let fx = RoleMatrixFixture::new();
+    let sys = seed_system_kind("mortgage", "Mortgage", 1).unwrap();
+    let app = app_with(
+        &fx,
+        empty_kinds(sys.clone()),
+        Arc::new(InMemoryLoanRepo::default()),
+        Arc::new(SpyPublisher::new()),
+    );
+    let (fid, uid) = (fx.family_header(), fx.owner.user_id);
+
+    // Omitted -> derived from next_payment_date (15); explicit 31 vs 2026-12-15 -> 422.
+    let (status, _, created) = send_json(
+        app.clone(),
+        post_req(
+            "/loans",
+            uid,
+            &fid,
+            &create_loan_body(sys.id(), "EUR").to_string(),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["payment_due_day"], 15);
+    let mut mismatch = create_loan_body(sys.id(), "EUR");
+    mismatch["payment_due_day"] = json!(31);
+    let req = post_req("/loans", uid, &fid, &mismatch.to_string()).unwrap();
+    assert_problem(
+        app.clone(),
+        req,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "INVALID_PAYMENT_DUE_DAY",
+    )
+    .await
+    .unwrap();
+
+    // PUT moving to 2027-02-28 with day 31 keeps the anchor; day 30 with 2027-01-15 -> 422.
+    let path = format!("/loans/{}", created["id"].as_str().unwrap_or_default());
+    let mut end_of_month = update_loan_body(sys.id(), "active");
+    end_of_month["next_payment_date"] = json!("2027-02-28");
+    end_of_month["payment_due_day"] = json!(31);
+    let req = put_req(&path, uid, &fid, &end_of_month.to_string()).unwrap();
+    let (status, _, updated) = send_json(app.clone(), req).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["payment_due_day"], 31);
+    let mut bad_put = update_loan_body(sys.id(), "active");
+    bad_put["payment_due_day"] = json!(30);
+    let req = put_req(&path, uid, &fid, &bad_put.to_string()).unwrap();
+    assert_problem(
+        app,
+        req,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "INVALID_PAYMENT_DUE_DAY",
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn loans_validates_currency_money_rates_and_names() {
     let fx = RoleMatrixFixture::new();
     let sys = seed_system_kind("mortgage", "Mortgage", 1).unwrap();
@@ -832,11 +919,7 @@ async fn assert_status_transition_errors(
     let uid = fx.owner.user_id;
     let to_paid = update_loan_body(sys_kind, "paid_off").to_string();
     let from_paid = update_loan_body(sys_kind, "active").to_string();
-    for (loan_id, body) in [
-        (active_id, &to_paid),
-        (paid_off_id, &from_paid),
-        (paid_off_id, &to_paid),
-    ] {
+    for (loan_id, body) in [(active_id, &to_paid), (paid_off_id, &from_paid)] {
         assert_problem(
             app.clone(),
             put_req(&format!("/loans/{loan_id}"), uid, &fid, body)?,
@@ -845,6 +928,15 @@ async fn assert_status_transition_errors(
         )
         .await?;
     }
+    // LN-08 (IMP-10): PaidOff -> PaidOff field edits are allowed.
+    let (status, _, json) = send_json(
+        app,
+        put_req(&format!("/loans/{paid_off_id}"), uid, &fid, &to_paid)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["status"], "paid_off");
+    assert_eq!(json["name"], "Refinanced Mortgage");
     Ok(())
 }
 

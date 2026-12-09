@@ -254,20 +254,30 @@ async fn assert_debt_loan_payments_sprint4_columns(pool: &PgPool) -> Result<()> 
          WHERE table_schema = 'public' AND table_name = 'debt_loan_payments' \
            AND column_name IN ( \
              'source_account_id', 'recorded_by', 'prev_next_payment_date', \
-             'reversed_at', 'reversed_by', 'reversal_transaction_id' \
+             'reversed_at', 'reversed_by', 'reversal_transaction_id', 'purpose', \
+             'prev_payment_due_day', 'ledger_attempts', 'last_republished_at', \
+             'ledger_failed_at' \
            ) \
          ORDER BY column_name",
     )
     .fetch_all(pool)
     .await?;
+    let col = |name: &str, ty: &str, nullable: &str| {
+        (name.to_owned(), ty.to_owned(), nullable.to_owned())
+    };
     assert_eq!(
         rows,
         vec![
+            col("last_republished_at", "timestamp with time zone", "YES"),
+            col("ledger_attempts", "smallint", "NO"),
+            col("ledger_failed_at", "timestamp with time zone", "YES"),
             (
                 "prev_next_payment_date".to_owned(),
                 "date".to_owned(),
                 "NO".to_owned()
             ),
+            col("prev_payment_due_day", "smallint", "NO"),
+            col("purpose", "character varying", "NO"),
             ("recorded_by".to_owned(), "uuid".to_owned(), "NO".to_owned()),
             (
                 "reversal_transaction_id".to_owned(),

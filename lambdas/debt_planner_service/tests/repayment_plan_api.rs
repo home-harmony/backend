@@ -114,8 +114,9 @@ async fn ln_44_post_generate_repayment_plan_computes_recomputes_and_checks_curre
         "amount": { "amount": "200.00", "currency": "EUR" },
         "principal_portion": { "amount": "200.00", "currency": "EUR" },
         "interest_portion": { "amount": "0.00", "currency": "EUR" },
-        "paid_at": "2026-12-10",
+        "paid_at": "2026-12-05",
         "source_account_id": eur_acct.account_id,
+        "purpose": "extra",
         "idempotency_key": Uuid::new_v4()
     });
     let pay_req = post_req(
@@ -371,8 +372,27 @@ async fn post_generate_repayment_plan_enforces_seven_actor_rbac_and_validation_e
         assert_problem(app.clone(), req, StatusCode::FORBIDDEN, "INSUFFICIENT_ROLE").await?;
     }
 
-    // Unknown field -> 400 INVALID_JSON; negative extra_budget -> 422 NEGATIVE_AMOUNT;
-    // unpayable within 600 months -> 422 PLAN_HORIZON_EXCEEDED.
+    // LN-38 (IMP-15): unpayable within 600 months -> 200 with the loan reported unpaid.
+    let unpayable = json!({
+        "strategy": "avalanche",
+        "extra_budget": { "amount": "0.00", "currency": "EUR" }
+    });
+    let req = post_req(
+        "/loans/repayment-plan/generate",
+        fx.owner.user_id,
+        &fx.family_header(),
+        &unpayable.to_string(),
+    )?;
+    let (status, _, plan): (StatusCode, _, Value) = send_json(app.clone(), req).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(plan["summary"]["payoff_month"].is_null());
+    assert!(plan["loan_summaries"][0]["payoff_month"].is_null());
+    assert_ne!(
+        plan["loan_summaries"][0]["remaining_balance"]["amount"],
+        "0.00"
+    );
+
+    // Unknown field -> 400 INVALID_JSON; negative extra_budget -> 422 NEGATIVE_AMOUNT.
     let bad_cases = [
         (
             json!({
@@ -390,14 +410,6 @@ async fn post_generate_repayment_plan_enforces_seven_actor_rbac_and_validation_e
             }),
             StatusCode::UNPROCESSABLE_ENTITY,
             "NEGATIVE_AMOUNT",
-        ),
-        (
-            json!({
-                "strategy": "avalanche",
-                "extra_budget": { "amount": "0.00", "currency": "EUR" }
-            }),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "PLAN_HORIZON_EXCEEDED",
         ),
     ];
     for (body, expected_status, expected_code) in bad_cases {
@@ -458,7 +470,10 @@ fn register_loan(
             annual_interest_rate: AnnualInterestRate::from_percent_str(rate_percent)?,
             monthly_payment: PositiveMoney::new(monthly, cur)?,
             next_payment_date: date,
-            opened_at: date,
+            payment_due_day: None,
+            // LN-50: opened before the payments recorded through HTTP (real clock).
+            opened_at: NaiveDate::from_ymd_opt(2026, 11, 1)
+                .ok_or_else(|| anyhow::anyhow!("date"))?,
             expected_payoff_date: None,
         },
         kind,
@@ -476,6 +491,7 @@ fn pause_loan(loan: &mut Loan, actor: FamilyActor, kind: &LoanKind) -> Result<()
             annual_interest_rate: loan.annual_interest_rate(),
             monthly_payment: loan.monthly_payment().clone(),
             next_payment_date: loan.next_payment_date(),
+            payment_due_day: None,
             expected_payoff_date: loan.expected_payoff_date(),
             status: LoanStatus::Paused,
         },
@@ -510,6 +526,76 @@ impl domain::debt::LinkedObligationsReader for FixedObligationsReader {
     ) -> Result<domain::shared_kernel::NonNegativeMoney, domain::errors::DomainError> {
         domain::shared_kernel::NonNegativeMoney::new(self.1, self.0.clone())
     }
+}
+
+#[tokio::test]
+async fn ln_45_fx_conversion_rounds_half_even_and_clamps_nonzero_to_one_cent() -> Result<()> {
+    let fx = RoleMatrixFixture::new();
+    let kind = seed_system_kind("personal_loan", "Personal Loan", 1)?;
+    let owner = to_family_actor(&fx.owner);
+    // 2.50 MDL x 0.05 = 0.125 EUR -> half-even 0.12 (half-up would give 0.13).
+    let tie = register_loan(
+        fx.family_id,
+        owner,
+        &kind,
+        "Tie MDL",
+        "MDL",
+        dec!(10.00),
+        dec!(2.50),
+        "0",
+        dec!(2.50),
+    )?;
+    // 0.05 MDL x 0.05 = 0.0025 EUR -> 0.00 -> clamped to 0.01.
+    let tiny = register_loan(
+        fx.family_id,
+        owner,
+        &kind,
+        "Tiny MDL",
+        "MDL",
+        dec!(10.00),
+        dec!(0.05),
+        "0",
+        dec!(0.05),
+    )?;
+    let (tie_id, tiny_id) = (tie.id().to_string(), tiny.id().to_string());
+    let rates = Arc::new(FakeExchangeRateReader::default());
+    rates.set_rate("EUR", "MDL", dec!(0.05)).await;
+    let app = test_app_with_rates(
+        Arc::new(InMemoryLoanKindRepo::with_kinds(vec![kind.clone()])),
+        Arc::new(InMemoryLoanRepo::with_loans(vec![
+            (tie, kind.name().clone()),
+            (tiny, kind.name().clone()),
+        ])),
+        Arc::new(InMemoryMembershipReader::from_fixture(&fx)),
+        rates,
+        Arc::new(SpyPublisher::new()),
+    );
+    let body = json!({
+        "strategy": "avalanche",
+        "extra_budget": { "amount": "0.00", "currency": "EUR" }
+    });
+    let req = post_req(
+        "/loans/repayment-plan/generate",
+        fx.owner.user_id,
+        &fx.family_header(),
+        &body.to_string(),
+    )?;
+    let (status, _, plan): (StatusCode, _, Value) = send_json(app, req).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(plan["plan_currency"], "EUR");
+    let month_one = plan["projections"][0]["loans"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let starting = |id: &str| {
+        month_one
+            .iter()
+            .find(|entry| entry["loan_id"] == id)
+            .map(|entry| entry["starting_balance"]["amount"].clone())
+    };
+    assert_eq!(starting(&tie_id), Some(json!("0.12")));
+    assert_eq!(starting(&tiny_id), Some(json!("0.01")));
+    Ok(())
 }
 
 #[tokio::test]

@@ -5,7 +5,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use chrono::NaiveTime;
+use chrono::{NaiveTime, Utc};
 
 use api::{
     auth::AuthClaims,
@@ -133,6 +133,8 @@ where
     P: EventPublisher,
 {
     let actor = claims.actor();
+    // `IMP-14`: one clock reading per request, reused across OCC retries.
+    let now = Utc::now();
     let (payment, events) = state
         .loan_repo
         .reverse_payment(
@@ -140,7 +142,7 @@ where
             loan_id,
             payment_id,
             move |loan, payment, latest_id, payer| {
-                loan.reverse_latest_payment(actor, payment, latest_id, payer)
+                loan.reverse_latest_payment_at(actor, payment, latest_id, payer, now)
             },
         )
         .await?;
@@ -161,6 +163,8 @@ where
     let source_account_id = req.source_account_id;
     let idempotency_key = req.idempotency_key;
     let (expected, params) = build_payment_attempt(claims, loan_id, req)?;
+    // `IMP-14`: one clock reading per request, reused across OCC retries.
+    let now = Utc::now();
     let (outcome, events) = state
         .loan_repo
         .record_payment(
@@ -169,7 +173,9 @@ where
             source_account_id,
             idempotency_key,
             &expected,
-            move |loan, payer| loan.record_payment(params.clone(), payer),
+            move |loan, payer, latest_paid_at| {
+                loan.record_payment_at(params.clone(), payer, latest_paid_at, now)
+            },
         )
         .await?;
 
@@ -200,6 +206,7 @@ fn build_payment_attempt(
         amount: amount.clone(),
         principal_portion: principal_portion.clone(),
         interest_portion: interest_portion.clone(),
+        purpose: req.purpose,
     };
     let params = RecordLoanPaymentParams {
         actor: claims.actor(),
@@ -207,6 +214,7 @@ fn build_payment_attempt(
         amount,
         principal_portion,
         interest_portion,
+        purpose: req.purpose,
         idempotency_key: req.idempotency_key,
     };
     Ok((expected, params))

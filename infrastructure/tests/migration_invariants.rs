@@ -179,6 +179,11 @@ fn table_migrations_match_schema_catalog_and_invite_check() {
         "reversed_at",
         "reversed_by",
         "reversal_transaction_id",
+        "purpose                 VARCHAR(16)   NOT NULL CHECK (purpose IN ('installment','extra'))",
+        "prev_payment_due_day    SMALLINT      NOT NULL CHECK (prev_payment_due_day BETWEEN 1 AND 31)",
+        "ledger_attempts         SMALLINT      NOT NULL DEFAULT 0 CHECK (ledger_attempts >= 0)",
+        "last_republished_at     TIMESTAMPTZ",
+        "ledger_failed_at        TIMESTAMPTZ",
     ] {
         assert!(
             loan_payments_sql.contains(col),
@@ -225,6 +230,24 @@ fn index_migrations_use_async_and_rewrite_cleanly_for_postgres() {
             .contains("ON debt_loan_payments (family_id, loan_id, paid_at, id)"),
         "idx_loan_payments must keyset-index (family_id, loan_id, paid_at, id)"
     );
+    for (idx, columns) in [
+        (
+            42,
+            "(linked_transaction_id, ledger_failed_at, last_republished_at, created_at, id)",
+        ),
+        (
+            43,
+            "(reversal_transaction_id, ledger_failed_at, last_republished_at, created_at, id)",
+        ),
+    ] {
+        assert!(
+            migrations[idx]
+                .sql
+                .as_str()
+                .contains(&format!("ON debt_loan_payments {columns}")),
+            "LN-51 sweep index {idx} must cover {columns}"
+        );
+    }
     assert!(
         migrations[3]
             .sql

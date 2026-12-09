@@ -13,12 +13,12 @@ pub mod value_objects;
 pub use loan::{Loan, LoanParams, RegisterLoanParams, UpdateLoanParams};
 pub use loan_kind::{LoanKind, LoanKindParams};
 pub use loan_payment::{
-    LoanPayment, LoanPaymentIdempotencyPayload, LoanPaymentParams, RecordLoanPaymentParams,
-    SuggestedPaymentSplit,
+    LoanPayment, LoanPaymentIdempotencyPayload, LoanPaymentParams, MAX_LEDGER_ATTEMPTS,
+    PaymentPurpose, RecordLoanPaymentParams, SuggestedPaymentSplit,
 };
 pub use ports::{
-    LinkedObligationsReader, LoanKindRepository, LoanPaymentListFilter, LoanRepository,
-    LoanWithKind, PendingLedgerizationPayment, RecordLoanPaymentOutcome,
+    LedgerSweepClaim, LinkedObligationsReader, LoanKindRepository, LoanPaymentListFilter,
+    LoanRepository, LoanWithKind, PendingLedgerizationPayment, RecordLoanPaymentOutcome,
     ZeroLinkedObligationsReader,
 };
 pub use repayment::{

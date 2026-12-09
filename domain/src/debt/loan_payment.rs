@@ -1,5 +1,7 @@
 //! `LoanPayment` child entity and payment value types (`ADR-0008`, `ADR-0009`).
 
+use std::fmt;
+
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -16,6 +18,21 @@ use crate::{
 
 const LEDGER_STATUS_LEDGERIZED: &str = "ledgerized";
 const LEDGER_STATUS_PENDING: &str = "pending";
+const LEDGER_STATUS_FAILED: &str = "failed";
+
+/// Number of reconciliation-sweep republishes after which a payment whose current ledger step
+/// is still incomplete is marked `ledger_failed_at` and no longer republished (`LN-51`).
+pub const MAX_LEDGER_ATTEMPTS: u16 = 8;
+
+/// What a recorded payment covers on the bank's repayment schedule (`LN-18`, `IMP-4` D).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaymentPurpose {
+    /// Covers exactly one scheduled due date: `next_payment_date` advances one month.
+    Installment,
+    /// Additional prepayment: never moves the schedule.
+    Extra,
+}
 
 /// Parameters for recording a new payment against an active [`super::Loan`].
 #[derive(Debug, Clone)]
@@ -25,6 +42,7 @@ pub struct RecordLoanPaymentParams {
     pub amount: PositiveMoney,
     pub principal_portion: NonNegativeMoney,
     pub interest_portion: NonNegativeMoney,
+    pub purpose: PaymentPurpose,
     pub idempotency_key: Uuid,
 }
 
@@ -41,13 +59,20 @@ pub struct LoanPaymentParams {
     pub principal_portion: NonNegativeMoney,
     pub interest_portion: NonNegativeMoney,
     pub remaining_balance: NonNegativeMoney,
+    pub purpose: PaymentPurpose,
     pub prev_next_payment_date: NaiveDate,
+    pub prev_payment_due_day: u8,
     pub linked_transaction_id: Option<TransactionId>,
     pub idempotency_key: Uuid,
     pub created_at: DateTime<Utc>,
     pub reversed_at: Option<DateTime<Utc>>,
     pub reversed_by: Option<MemberId>,
     pub reversal_transaction_id: Option<TransactionId>,
+    /// Ledger sync bookkeeping, read-only in the domain (`LN-51`): sweep republishes of the
+    /// current ledger step. `last_republished_at` stays persistence-only.
+    pub ledger_attempts: u16,
+    /// Set by the sweep once `ledger_attempts` reached [`MAX_LEDGER_ATTEMPTS`] (`LN-51`).
+    pub ledger_failed_at: Option<DateTime<Utc>>,
 }
 
 /// Normalized request payload compared when replaying an existing `idempotency_key`.
@@ -60,6 +85,7 @@ pub struct LoanPaymentIdempotencyPayload {
     pub amount: PositiveMoney,
     pub principal_portion: NonNegativeMoney,
     pub interest_portion: NonNegativeMoney,
+    pub purpose: PaymentPurpose,
 }
 
 /// Interest/principal breakdown returned by [`super::Loan::suggested_split`].
@@ -84,13 +110,28 @@ pub struct LoanPayment {
     principal_portion: NonNegativeMoney,
     interest_portion: NonNegativeMoney,
     remaining_balance: NonNegativeMoney,
+    purpose: PaymentPurpose,
     prev_next_payment_date: NaiveDate,
+    prev_payment_due_day: u8,
     linked_transaction_id: Option<TransactionId>,
     idempotency_key: Uuid,
     created_at: DateTime<Utc>,
     reversed_at: Option<DateTime<Utc>>,
     reversed_by: Option<MemberId>,
     reversal_transaction_id: Option<TransactionId>,
+    ledger_attempts: u16,
+    ledger_failed_at: Option<DateTime<Utc>>,
+}
+
+impl PaymentPurpose {
+    /// Returns the canonical wire / storage representation (`"installment"` or `"extra"`).
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Installment => "installment",
+            Self::Extra => "extra",
+        }
+    }
 }
 
 impl LoanPayment {
@@ -112,13 +153,17 @@ impl LoanPayment {
             principal_portion: params.principal_portion,
             interest_portion: params.interest_portion,
             remaining_balance: params.remaining_balance,
+            purpose: params.purpose,
             prev_next_payment_date: params.prev_next_payment_date,
+            prev_payment_due_day: params.prev_payment_due_day,
             linked_transaction_id: params.linked_transaction_id,
             idempotency_key: params.idempotency_key,
             created_at: params.created_at,
             reversed_at: params.reversed_at,
             reversed_by: params.reversed_by,
             reversal_transaction_id: params.reversal_transaction_id,
+            ledger_attempts: params.ledger_attempts,
+            ledger_failed_at: params.ledger_failed_at,
         }
     }
 
@@ -133,7 +178,8 @@ impl LoanPayment {
             && self.paid_at == expected.paid_at
             && self.amount == expected.amount
             && self.principal_portion == expected.principal_portion
-            && self.interest_portion == expected.interest_portion;
+            && self.interest_portion == expected.interest_portion
+            && self.purpose == expected.purpose;
 
         if matches {
             return Ok(());
@@ -178,10 +224,15 @@ impl LoanPayment {
         self.linked_transaction_id.is_some()
     }
 
-    /// Returns `"ledgerized"` or `"pending"` for HTTP serialization.
+    /// Returns `"failed"`, `"ledgerized"` or `"pending"` for HTTP serialization (`LN-51`).
+    ///
+    /// `"failed"` wins: a failed **reversal** step shows `"failed"` although the payment itself
+    /// was ledgerized (`reversed_at` set, `reversal_transaction_id == None`).
     #[must_use]
     pub const fn ledger_status(&self) -> &'static str {
-        if self.is_ledgerized() {
+        if self.ledger_failed_at.is_some() {
+            LEDGER_STATUS_FAILED
+        } else if self.is_ledgerized() {
             LEDGER_STATUS_LEDGERIZED
         } else {
             LEDGER_STATUS_PENDING
@@ -271,5 +322,45 @@ impl LoanPayment {
     #[must_use]
     pub const fn reversal_transaction_id(&self) -> Option<TransactionId> {
         self.reversal_transaction_id
+    }
+
+    #[must_use]
+    pub const fn purpose(&self) -> PaymentPurpose {
+        self.purpose
+    }
+
+    #[must_use]
+    pub const fn prev_payment_due_day(&self) -> u8 {
+        self.prev_payment_due_day
+    }
+
+    #[must_use]
+    pub const fn ledger_attempts(&self) -> u16 {
+        self.ledger_attempts
+    }
+
+    #[must_use]
+    pub const fn ledger_failed_at(&self) -> Option<DateTime<Utc>> {
+        self.ledger_failed_at
+    }
+}
+
+impl fmt::Display for PaymentPurpose {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl TryFrom<&str> for PaymentPurpose {
+    type Error = DomainError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "installment" => Ok(Self::Installment),
+            "extra" => Ok(Self::Extra),
+            other => Err(DomainError::InvariantViolation {
+                message: format!("Unknown payment purpose '{other}'"),
+            }),
+        }
     }
 }
