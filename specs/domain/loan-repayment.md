@@ -9,7 +9,7 @@
 - **Sources**: [ADR-0007](../../../documentation/decisions/0007-loan-kind-dictionary.md), [ADR-0008](../../../documentation/decisions/0008-loan-payment-child-entity.md), [ADR-0009](../../../documentation/decisions/0009-event-driven-loan-payment-ledger.md) (all revised 2026-12-04), [`sprint_4_plan.md`](../../../documentation/roadmap/sprint-4/sprint_4_plan.md) §4 (`S4-P0-3` – `S4-P0-17`, decided 2026-12-04)
 - **Slices**: B1 `LN-01..05` · B2 `LN-06..12` · B3 `LN-13..20`, `LN-46..47` · B4 `LN-21`, `LN-48` · B6 (stretch) `LN-28..31` · B7 `LN-32..43` · B8 `LN-44..45`. **`LN-22..27` are reserved for Sprint 5** (credit-card linking, `S4-P0-2`/`-10`/`-18`) and intentionally not written.
 
-> `LN-01..21`, `LN-32..43`, and `LN-46..48` (Slices B1–B4, B7) are `Approved`. Remaining rules (`B6` stretch `LN-28..31`, `B8` `LN-44..45`) stay `Draft` until their slice starts, so `spec_traceability` stays green.
+> `LN-01..21`, `LN-32..48` (Slices B1–B4, B7–B8) are `Approved`. Remaining rules (`B6` stretch `LN-28..31`) stay `Draft` until their slice starts, so `spec_traceability` stays green.
 
 ---
 
@@ -139,8 +139,8 @@ All rows use plan currency `EUR`, `extra_budget = 0.00` unless stated. "Minimum"
 
 | ID | Status | Origin | Given State | Action / Input | Expected Result / Next State |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `LN-44` | `Draft` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | **(2b)** Family `home_currency = EUR`, two active `EUR` loans; caller with debt read access (`Guest([ViewLoans])` included) | `POST /loans/repayment-plan/generate` with `strategy = avalanche`, `extra_budget = 200.00 EUR`; then with `extra_budget` in `USD` | First: `200` with the strategy result and the baseline summary; no row written to `debt_repayment_plans`; the same call after a new payment returns a different result. Second: `422 CURRENCY_MISMATCH` |
-| `LN-45` | `Draft` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | **(2b)** `home_currency = MDL`; loans in `MDL`, `EUR`, `USD`; a stored `EUR→MDL` rate, no `USD→MDL` rate | `POST /loans/repayment-plan/generate { .. }` | `422 EXCHANGE_RATE_UNAVAILABLE` listing exactly `["USD/MDL"]`. With a `USD→MDL` rate added: `200`, all balances and minimums converted to `MDL` with the latest stored rate |
+| `LN-44` | `Approved` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | **(2b)** Family `home_currency = EUR`, two active `EUR` loans; caller with debt read access (`Guest([ViewLoans])` included) | `POST /loans/repayment-plan/generate` with `strategy = avalanche`, `extra_budget = 200.00 EUR`; then with `extra_budget` in `USD` | First: `200` with the strategy result and the baseline summary; no row written to `debt_repayment_plans`; the same call after a new payment returns a different result. Second: `422 CURRENCY_MISMATCH` |
+| `LN-45` | `Approved` | `doc:documentation/roadmap/sprint-4/sprint_4_plan.md` | **(2b)** `home_currency = MDL`; loans in `MDL`, `EUR`, `USD`; a stored `EUR→MDL` rate, no `USD→MDL` rate | `POST /loans/repayment-plan/generate { .. }` | `422 EXCHANGE_RATE_UNAVAILABLE` listing exactly `["USD/MDL"]`. With a `USD→MDL` rate added: `200`, all balances and minimums converted to `MDL` with the latest stored rate |
 
 ---
 

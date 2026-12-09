@@ -30,8 +30,8 @@ use crate::{
 };
 
 /// `GET /loans` — lists family loans (`ViewLoans`).
-pub async fn get_loans<K, L, M, P>(
-    State(state): State<AppState<K, L, M, P>>,
+pub async fn get_loans<K, L, M, E, O, P>(
+    State(state): State<AppState<K, L, M, E, O, P>>,
     claims: AuthClaims,
     query: Result<Query<ListLoansQuery>, QueryRejection>,
 ) -> Response
@@ -39,6 +39,8 @@ where
     K: Send + Sync + 'static,
     L: LoanRepository + Send + Sync + 'static,
     M: Send + Sync + 'static,
+    E: Send + Sync + 'static,
+    O: Send + Sync + 'static,
     P: Send + Sync + 'static,
 {
     let params = match query {
@@ -59,8 +61,8 @@ where
 }
 
 /// `POST /loans` — registers a new loan (`ManageLoans`).
-pub async fn post_loans<K, L, M, P>(
-    State(state): State<AppState<K, L, M, P>>,
+pub async fn post_loans<K, L, M, E, O, P>(
+    State(state): State<AppState<K, L, M, E, O, P>>,
     claims: AuthClaims,
     ApiJson(req): ApiJson<CreateLoanRequest>,
 ) -> Response
@@ -68,6 +70,8 @@ where
     K: LoanKindRepository + Send + Sync + 'static,
     L: LoanRepository + Send + Sync + 'static,
     M: Send + Sync + 'static,
+    E: Send + Sync + 'static,
+    O: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     match create_loan_workflow(&state, &claims, req).await {
@@ -77,8 +81,8 @@ where
 }
 
 /// `GET /loans/{id}` — loads loan details (`ViewLoans`; `410 LOAN_DELETED` if soft-deleted).
-pub async fn get_loan<K, L, M, P>(
-    State(state): State<AppState<K, L, M, P>>,
+pub async fn get_loan<K, L, M, E, O, P>(
+    State(state): State<AppState<K, L, M, E, O, P>>,
     claims: AuthClaims,
     Path(raw_id): Path<String>,
 ) -> Response
@@ -86,6 +90,8 @@ where
     K: Send + Sync + 'static,
     L: LoanRepository + Send + Sync + 'static,
     M: Send + Sync + 'static,
+    E: Send + Sync + 'static,
+    O: Send + Sync + 'static,
     P: Send + Sync + 'static,
 {
     let loan_id = match parse_path_loan_id(&raw_id) {
@@ -99,8 +105,8 @@ where
 }
 
 /// `PUT /loans/{id}` — updates mutable loan details (`ManageLoans`).
-pub async fn put_loan<K, L, M, P>(
-    State(state): State<AppState<K, L, M, P>>,
+pub async fn put_loan<K, L, M, E, O, P>(
+    State(state): State<AppState<K, L, M, E, O, P>>,
     claims: AuthClaims,
     Path(raw_id): Path<String>,
     ApiJson(req): ApiJson<UpdateLoanRequest>,
@@ -109,6 +115,8 @@ where
     K: LoanKindRepository + Send + Sync + 'static,
     L: LoanRepository + Send + Sync + 'static,
     M: Send + Sync + 'static,
+    E: Send + Sync + 'static,
+    O: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let loan_id = match parse_path_loan_id(&raw_id) {
@@ -122,8 +130,8 @@ where
 }
 
 /// `DELETE /loans/{id}` — soft-deletes an active loan (`ManageLoans`).
-pub async fn delete_loan<K, L, M, P>(
-    State(state): State<AppState<K, L, M, P>>,
+pub async fn delete_loan<K, L, M, E, O, P>(
+    State(state): State<AppState<K, L, M, E, O, P>>,
     claims: AuthClaims,
     Path(raw_id): Path<String>,
 ) -> Response
@@ -131,6 +139,8 @@ where
     K: Send + Sync + 'static,
     L: LoanRepository + Send + Sync + 'static,
     M: Send + Sync + 'static,
+    E: Send + Sync + 'static,
+    O: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let loan_id = match parse_path_loan_id(&raw_id) {
@@ -168,8 +178,8 @@ async fn get_loan_workflow<L: LoanRepository>(
     LoanDetailResponse::from_with_kind(&pair)
 }
 
-async fn create_loan_workflow<K, L, M, P>(
-    state: &AppState<K, L, M, P>,
+async fn create_loan_workflow<K, L, M, E, O, P>(
+    state: &AppState<K, L, M, E, O, P>,
     claims: &AuthClaims,
     req: CreateLoanRequest,
 ) -> Result<LoanResponse, DomainError>
@@ -187,8 +197,8 @@ where
     Ok(LoanResponse::new(&loan, kind.name().clone()))
 }
 
-async fn update_loan_workflow<K, L, M, P>(
-    state: &AppState<K, L, M, P>,
+async fn update_loan_workflow<K, L, M, E, O, P>(
+    state: &AppState<K, L, M, E, O, P>,
     claims: &AuthClaims,
     loan_id: LoanId,
     req: UpdateLoanRequest,
@@ -213,8 +223,8 @@ where
     Ok(updated.value)
 }
 
-async fn delete_loan_workflow<K, L, M, P>(
-    state: &AppState<K, L, M, P>,
+async fn delete_loan_workflow<K, L, M, E, O, P>(
+    state: &AppState<K, L, M, E, O, P>,
     claims: &AuthClaims,
     loan_id: LoanId,
 ) -> Result<(), DomainError>

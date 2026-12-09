@@ -6,12 +6,14 @@ use uuid::Uuid;
 
 use domain::{
     debt::{
-        LenderName, Loan, LoanKind, LoanKindName, LoanName, LoanPayment, LoanStatus, LoanWithKind,
+        ExcludedLoan, LenderName, Loan, LoanKind, LoanKindName, LoanMonthEntry, LoanName,
+        LoanPayment, LoanPayoffSummary, LoanStatus, LoanWithKind, MonthlyProjection,
+        PlanLoanStatus, PlanResult, PlanSummary, Strategy,
     },
     errors::DomainError,
     shared_kernel::{
-        AccountId, FamilyId, LoanId, LoanKindId, LoanPaymentId, MemberId, NonNegativeMoney,
-        PositiveMoney, TransactionId,
+        AccountId, CurrencyCode, FamilyId, LoanId, LoanKindId, LoanPaymentId, MemberId,
+        NonNegativeMoney, PositiveMoney, SignedMoney, TransactionId, YearMonth,
     },
 };
 
@@ -191,6 +193,77 @@ pub struct LoanPaymentResponse {
     pub created_at: DateTime<Utc>,
 }
 
+/// Request body for `POST /loans/repayment-plan/generate`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenerateRepaymentPlanRequest {
+    pub strategy: Strategy,
+    pub extra_budget: MoneyInput,
+}
+
+/// Summary of either the requested strategy or the minimum-only baseline.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PlanSummaryResponse {
+    pub months: u32,
+    pub total_interest: NonNegativeMoney,
+    pub payoff_month: Option<YearMonth>,
+}
+
+/// Per-loan payoff summary returned inside [`RepaymentPlanResponse`].
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LoanPayoffSummaryResponse {
+    pub loan_id: LoanId,
+    pub payoff_month: Option<YearMonth>,
+    pub payoff_month_index: Option<u32>,
+    pub total_interest: NonNegativeMoney,
+    pub total_paid: NonNegativeMoney,
+    pub remaining_balance: NonNegativeMoney,
+    pub negative_amortization: bool,
+}
+
+/// Per-loan breakdown for a single month inside [`MonthlyProjectionResponse`].
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LoanMonthEntryResponse {
+    pub loan_id: LoanId,
+    pub starting_balance: NonNegativeMoney,
+    pub interest: NonNegativeMoney,
+    pub principal: SignedMoney,
+    pub payment: NonNegativeMoney,
+    pub ending_balance: NonNegativeMoney,
+}
+
+/// Monthly portfolio projection inside [`RepaymentPlanResponse`].
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct MonthlyProjectionResponse {
+    pub month_index: u32,
+    pub year_month: YearMonth,
+    pub loans: Vec<LoanMonthEntryResponse>,
+    pub total_payment: NonNegativeMoney,
+    pub total_interest: NonNegativeMoney,
+    pub total_remaining_balance: NonNegativeMoney,
+}
+
+/// Excluded non-active or soft-deleted loan reported alongside the plan.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ExcludedLoanResponse {
+    pub loan_id: LoanId,
+    pub status: PlanLoanStatus,
+}
+
+/// Response body for `POST /loans/repayment-plan/generate` (`200 OK`, compute-only).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RepaymentPlanResponse {
+    pub strategy: Strategy,
+    pub plan_currency: CurrencyCode,
+    pub summary: PlanSummaryResponse,
+    pub baseline: PlanSummaryResponse,
+    pub interest_saved: SignedMoney,
+    pub months_saved: i32,
+    pub loan_summaries: Vec<LoanPayoffSummaryResponse>,
+    pub projections: Vec<MonthlyProjectionResponse>,
+    pub excluded_loans: Vec<ExcludedLoanResponse>,
+}
+
 impl LoanResponse {
     /// Builds a [`LoanResponse`] from a [`Loan`] and its joined [`LoanKindName`].
     #[must_use]
@@ -257,6 +330,94 @@ impl From<&LoanPayment> for LoanPaymentResponse {
     }
 }
 
+impl From<&LoanKind> for LoanKindResponse {
+    fn from(kind: &LoanKind) -> Self {
+        Self {
+            id: kind.id(),
+            family_id: kind.family_id(),
+            is_system: kind.is_system(),
+            code: kind.code().to_owned(),
+            name: kind.name().clone(),
+            deleted_at: kind.deleted_at(),
+        }
+    }
+}
+
+impl From<PlanSummary> for PlanSummaryResponse {
+    fn from(s: PlanSummary) -> Self {
+        Self {
+            months: s.months,
+            total_interest: s.total_interest,
+            payoff_month: s.payoff_month,
+        }
+    }
+}
+
+impl From<LoanPayoffSummary> for LoanPayoffSummaryResponse {
+    fn from(s: LoanPayoffSummary) -> Self {
+        Self {
+            loan_id: s.loan_id,
+            payoff_month: s.payoff_month,
+            payoff_month_index: s.payoff_month_index,
+            total_interest: s.total_interest,
+            total_paid: s.total_paid,
+            remaining_balance: s.remaining_balance,
+            negative_amortization: s.negative_amortization,
+        }
+    }
+}
+
+impl From<LoanMonthEntry> for LoanMonthEntryResponse {
+    fn from(e: LoanMonthEntry) -> Self {
+        Self {
+            loan_id: e.loan_id,
+            starting_balance: e.starting_balance,
+            interest: e.interest,
+            principal: e.principal,
+            payment: e.payment,
+            ending_balance: e.ending_balance,
+        }
+    }
+}
+
+impl From<MonthlyProjection> for MonthlyProjectionResponse {
+    fn from(p: MonthlyProjection) -> Self {
+        Self {
+            month_index: p.month_index,
+            year_month: p.year_month,
+            loans: p.loans.into_iter().map(Into::into).collect(),
+            total_payment: p.total_payment,
+            total_interest: p.total_interest,
+            total_remaining_balance: p.total_remaining_balance,
+        }
+    }
+}
+
+impl From<ExcludedLoan> for ExcludedLoanResponse {
+    fn from(e: ExcludedLoan) -> Self {
+        Self {
+            loan_id: e.loan_id,
+            status: e.status,
+        }
+    }
+}
+
+impl From<PlanResult> for RepaymentPlanResponse {
+    fn from(r: PlanResult) -> Self {
+        Self {
+            strategy: r.strategy,
+            plan_currency: r.plan_currency,
+            summary: r.summary.into(),
+            baseline: r.baseline.into(),
+            interest_saved: r.interest_saved,
+            months_saved: r.months_saved,
+            loan_summaries: r.loan_summaries.into_iter().map(Into::into).collect(),
+            projections: r.projections.into_iter().map(Into::into).collect(),
+            excluded_loans: r.excluded_loans.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
 fn build_suggested_next_payment(
     loan: &Loan,
 ) -> Result<Option<SuggestedNextPaymentResponse>, DomainError> {
@@ -277,17 +438,4 @@ fn build_suggested_next_payment(
         principal_portion: split.principal_portion,
         interest_portion: split.interest_portion,
     }))
-}
-
-impl From<&LoanKind> for LoanKindResponse {
-    fn from(kind: &LoanKind) -> Self {
-        Self {
-            id: kind.id(),
-            family_id: kind.family_id(),
-            is_system: kind.is_system(),
-            code: kind.code().to_owned(),
-            name: kind.name().clone(),
-            deleted_at: kind.deleted_at(),
-        }
-    }
 }

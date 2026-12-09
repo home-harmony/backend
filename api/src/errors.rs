@@ -35,6 +35,13 @@ pub struct ApiError {
     pub code: String,
 }
 
+#[derive(Serialize)]
+struct ExchangeRateProblem {
+    #[serde(flatten)]
+    base: ApiError,
+    missing_pairs: Vec<String>,
+}
+
 impl ApiError {
     /// Builds an RFC 9457 Problem Details error response payload.
     pub fn problem(status: StatusCode, code: impl Into<String>, detail: impl Into<String>) -> Self {
@@ -73,16 +80,7 @@ where
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        (
-            status,
-            [
-                (header::CONTENT_TYPE, PROBLEM_JSON_CONTENT_TYPE),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            Json(self),
-        )
-            .into_response()
+        problem_response(status, self)
     }
 }
 
@@ -98,7 +96,30 @@ pub fn domain_error_response(err: DomainError) -> Response {
         .into_response();
     }
     let (status, code) = domain_error_status_and_code(&err);
-    ApiError::problem(status, code, err.to_string()).into_response()
+    let base = ApiError::problem(status, code, err.to_string());
+    if let DomainError::ExchangeRateUnavailable { missing_pairs } = err {
+        return problem_response(
+            status,
+            ExchangeRateProblem {
+                base,
+                missing_pairs,
+            },
+        );
+    }
+    base.into_response()
+}
+
+fn problem_response(status: StatusCode, body: impl Serialize) -> Response {
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, PROBLEM_JSON_CONTENT_TYPE),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Json(body),
+    )
+        .into_response()
 }
 
 /// Exhaustive lookup table (R8): adding a `DomainError` variant fails compilation until mapped.
@@ -240,6 +261,11 @@ mod tests {
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
             assert_eq!(content_type.as_deref(), Some("application/problem+json"));
             assert_eq!(json["code"], expected_code);
+            if expected_code == "EXCHANGE_RATE_UNAVAILABLE" {
+                assert_eq!(json["missing_pairs"], serde_json::json!(["USD/MDL"]));
+            } else {
+                assert!(json.get("missing_pairs").is_none());
+            }
         }
     }
 

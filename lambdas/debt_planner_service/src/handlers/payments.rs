@@ -38,8 +38,8 @@ struct ParsedPaymentsQuery {
 }
 
 /// `POST /loans/{id}/payments` — records an idempotent payment (`ViewLoans` + payer ledger rights).
-pub async fn post_loan_payment<K, L, M, P>(
-    State(state): State<AppState<K, L, M, P>>,
+pub async fn post_loan_payment<K, L, M, E, O, P>(
+    State(state): State<AppState<K, L, M, E, O, P>>,
     claims: AuthClaims,
     Path(raw_id): Path<String>,
     ApiJson(req): ApiJson<RecordLoanPaymentRequest>,
@@ -48,6 +48,8 @@ where
     K: Send + Sync + 'static,
     L: LoanRepository + Send + Sync + 'static,
     M: Send + Sync + 'static,
+    E: Send + Sync + 'static,
+    O: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let loan_id = match parse_path_loan_id(&raw_id) {
@@ -62,8 +64,8 @@ where
 }
 
 /// `GET /loans/{id}/payments` — lists payments for `loan_id` using keyset pagination (`ViewLoans`).
-pub async fn get_loan_payments<K, L, M, P>(
-    State(state): State<AppState<K, L, M, P>>,
+pub async fn get_loan_payments<K, L, M, E, O, P>(
+    State(state): State<AppState<K, L, M, E, O, P>>,
     claims: AuthClaims,
     Path(raw_id): Path<String>,
     query: Result<Query<ListLoanPaymentsQuery>, QueryRejection>,
@@ -72,6 +74,8 @@ where
     K: Send + Sync + 'static,
     L: LoanRepository + Send + Sync + 'static,
     M: Send + Sync + 'static,
+    E: Send + Sync + 'static,
+    O: Send + Sync + 'static,
     P: Send + Sync + 'static,
 {
     let loan_id = match parse_path_loan_id(&raw_id) {
@@ -88,8 +92,8 @@ where
     }
 }
 
-async fn record_payment_workflow<K, L, M, P>(
-    state: &AppState<K, L, M, P>,
+async fn record_payment_workflow<K, L, M, E, O, P>(
+    state: &AppState<K, L, M, E, O, P>,
     claims: &AuthClaims,
     loan_id: LoanId,
     req: RecordLoanPaymentRequest,
@@ -98,6 +102,37 @@ where
     L: LoanRepository,
     P: EventPublisher,
 {
+    let source_account_id = req.source_account_id;
+    let idempotency_key = req.idempotency_key;
+    let (expected, params) = build_payment_attempt(claims, loan_id, req)?;
+    let (outcome, events) = state
+        .loan_repo
+        .record_payment(
+            claims.family_id,
+            loan_id,
+            source_account_id,
+            idempotency_key,
+            &expected,
+            move |loan, payer| loan.record_payment(params.clone(), payer),
+        )
+        .await?;
+
+    match outcome {
+        RecordLoanPaymentOutcome::Created(payment) => {
+            publish_best_effort(&*state.publisher, &events).await;
+            Ok((StatusCode::CREATED, LoanPaymentResponse::from(&payment)))
+        }
+        RecordLoanPaymentOutcome::Replayed(payment) => {
+            Ok((StatusCode::OK, LoanPaymentResponse::from(&payment)))
+        }
+    }
+}
+
+fn build_payment_attempt(
+    claims: &AuthClaims,
+    loan_id: LoanId,
+    req: RecordLoanPaymentRequest,
+) -> Result<(LoanPaymentIdempotencyPayload, RecordLoanPaymentParams), DomainError> {
     let amount = parse_positive_money(&req.amount, "amount")?;
     let principal_portion = parse_non_negative_money(&req.principal_portion, "principal_portion")?;
     let interest_portion = parse_non_negative_money(&req.interest_portion, "interest_portion")?;
@@ -118,28 +153,7 @@ where
         interest_portion,
         idempotency_key: req.idempotency_key,
     };
-
-    let (outcome, events) = state
-        .loan_repo
-        .record_payment(
-            claims.family_id,
-            loan_id,
-            req.source_account_id,
-            req.idempotency_key,
-            &expected,
-            move |loan, payer| loan.record_payment(params.clone(), payer),
-        )
-        .await?;
-
-    match outcome {
-        RecordLoanPaymentOutcome::Created(payment) => {
-            publish_best_effort(&*state.publisher, &events).await;
-            Ok((StatusCode::CREATED, LoanPaymentResponse::from(&payment)))
-        }
-        RecordLoanPaymentOutcome::Replayed(payment) => {
-            Ok((StatusCode::OK, LoanPaymentResponse::from(&payment)))
-        }
-    }
+    Ok((expected, params))
 }
 
 async fn list_payments_workflow<L: LoanRepository>(

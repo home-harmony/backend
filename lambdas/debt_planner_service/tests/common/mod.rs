@@ -1,7 +1,10 @@
 //! Shared Layer 2b HTTP test harness and in-memory fakes for `debt_planner_service`.
 #![allow(dead_code)]
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -9,6 +12,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{HeaderMap, Method, Request, StatusCode, header},
 };
+use chrono::{DateTime, Utc};
 use lambda_http::{
     aws_lambda_events::apigw::{
         ApiGatewayRequestAuthorizer, ApiGatewayRequestAuthorizerJwtDescription,
@@ -16,25 +20,26 @@ use lambda_http::{
     },
     request::RequestContext,
 };
+use rust_decimal::Decimal;
 use serde_json::Value;
 use tokio::sync::Mutex;
 use tower::ServiceExt;
 
-use chrono::{DateTime, Utc};
 use debt_planner_service::{AppState, build_router};
 use domain::{
     debt::{
         Loan, LoanKind, LoanKindName, LoanKindParams, LoanKindRepository, LoanName, LoanPayment,
         LoanPaymentIdempotencyPayload, LoanPaymentListFilter, LoanPaymentParams, LoanRepository,
         LoanWithKind, PendingLedgerizationPayment, RecordLoanPaymentOutcome,
+        ZeroLinkedObligationsReader,
     },
     errors::DomainError,
     events::DomainEvent,
     family::{MemberAccess, MembershipReader},
-    ledger::AccountAccess,
+    ledger::{AccountAccess, ExchangeRateReader, FamilyCurrencyReader},
     shared_kernel::{
-        AccountId, FamilyActor, FamilyId, GuestPermission, LoanId, LoanKindId, LoanPaymentId,
-        MemberId, Role, TransactionId, Updated, UserId,
+        AccountId, CurrencyCode, FamilyActor, FamilyId, GuestPermission, LoanId, LoanKindId,
+        LoanPaymentId, MemberId, Role, TransactionId, Updated, UserId,
     },
 };
 use infrastructure::events::SpyPublisher;
@@ -90,11 +95,18 @@ pub struct InMemoryLoanRepo {
     fail_all: Option<String>,
 }
 
-/// In-memory [`MembershipReader`] fake for Layer 2b Axum handler tests.
+/// In-memory [`MembershipReader`] + [`FamilyCurrencyReader`] fake for Layer 2b Axum handler tests.
 #[derive(Default)]
 pub struct InMemoryMembershipReader {
     members: Mutex<Vec<(FamilyId, TestActor)>>,
+    home_currencies: Mutex<BTreeMap<FamilyId, CurrencyCode>>,
     fail_all: Option<String>,
+}
+
+/// In-memory [`ExchangeRateReader`] fake for Layer 2b plan FX tests.
+#[derive(Default)]
+pub struct FakeExchangeRateReader {
+    rates: Mutex<BTreeMap<(String, String), Decimal>>,
 }
 
 impl InMemoryLoanKindRepo {
@@ -487,8 +499,58 @@ impl InMemoryMembershipReader {
         ];
         Self {
             members: Mutex::new(members),
+            home_currencies: Mutex::new(BTreeMap::new()),
             fail_all: None,
         }
+    }
+
+    pub fn with_home_currency(fx: &RoleMatrixFixture, code: &str) -> Result<Self> {
+        let reader = Self::from_fixture(fx);
+        let currency = CurrencyCode::try_new(code)?;
+        let mut map = BTreeMap::new();
+        map.insert(fx.family_id, currency);
+        Ok(Self {
+            members: reader.members,
+            home_currencies: Mutex::new(map),
+            fail_all: None,
+        })
+    }
+}
+
+impl FakeExchangeRateReader {
+    pub fn with_rates(entries: Vec<(&str, &str, Decimal)>) -> Self {
+        let mut map = BTreeMap::new();
+        for (base, quote, rate) in entries {
+            map.insert((base.to_owned(), quote.to_owned()), rate);
+        }
+        Self {
+            rates: Mutex::new(map),
+        }
+    }
+
+    pub async fn set_rate(&self, base: &str, quote: &str, rate: Decimal) {
+        self.rates
+            .lock()
+            .await
+            .insert((base.to_owned(), quote.to_owned()), rate);
+    }
+}
+
+impl ExchangeRateReader for FakeExchangeRateReader {
+    async fn find_latest_rate(
+        &self,
+        base_currency: &CurrencyCode,
+        quote_currency: &CurrencyCode,
+    ) -> Result<Option<Decimal>, DomainError> {
+        Ok(self
+            .rates
+            .lock()
+            .await
+            .get(&(
+                base_currency.as_str().to_owned(),
+                quote_currency.as_str().to_owned(),
+            ))
+            .copied())
     }
 }
 
@@ -532,6 +594,24 @@ impl MembershipReader for InMemoryMembershipReader {
             .await
             .iter()
             .any(|(fid, actor)| *fid == family_id && actor.member_id == member_id))
+    }
+}
+
+impl FamilyCurrencyReader for InMemoryMembershipReader {
+    async fn find_home_currency(
+        &self,
+        family_id: FamilyId,
+    ) -> Result<Option<CurrencyCode>, DomainError> {
+        if let Some(message) = &self.fail_all {
+            return Err(DomainError::Internal {
+                message: message.clone(),
+            });
+        }
+        let guard = self.home_currencies.lock().await;
+        if let Some(currency) = guard.get(&family_id) {
+            return Ok(Some(currency.clone()));
+        }
+        Ok(Some(CurrencyCode::try_new("EUR")?))
     }
 }
 
@@ -590,7 +670,30 @@ pub fn test_app_with_loans(
     membership: Arc<InMemoryMembershipReader>,
     spy: Arc<SpyPublisher>,
 ) -> Router {
-    build_router(AppState::new(kind_repo, loan_repo, membership, spy))
+    test_app_with_rates(
+        kind_repo,
+        loan_repo,
+        membership,
+        Arc::new(FakeExchangeRateReader::default()),
+        spy,
+    )
+}
+
+pub fn test_app_with_rates(
+    kind_repo: Arc<InMemoryLoanKindRepo>,
+    loan_repo: Arc<InMemoryLoanRepo>,
+    membership: Arc<InMemoryMembershipReader>,
+    rate_reader: Arc<FakeExchangeRateReader>,
+    spy: Arc<SpyPublisher>,
+) -> Router {
+    build_router(AppState::new(
+        kind_repo,
+        loan_repo,
+        membership,
+        rate_reader,
+        Arc::new(ZeroLinkedObligationsReader),
+        spy,
+    ))
 }
 
 pub fn seed_system_kind(code: &str, name: &str, sort_order: i16) -> Result<LoanKind> {
