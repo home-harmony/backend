@@ -1,0 +1,207 @@
+//! `debt_events` SQS consumer and scheduled reconciliation sweep (`LN-21`, `LN-48`).
+
+use aws_lambda_events::event::sqs::{SqsBatchResponse, SqsEvent};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tracing::info;
+
+use domain::{
+    debt::{LoanRepository, PendingLedgerizationPayment},
+    errors::DomainError,
+    events::DomainEvent,
+    shared_kernel::{EventPublisher, LoanPaymentId},
+};
+use infrastructure::events::consumer::{self, EventHandler};
+
+const METRIC_NAMESPACE: &str = "FamilyLedger/Debt";
+const METRIC_PENDING_NAME: &str = "PendingLoanPayments";
+const METRIC_STALE_NAME: &str = "StalePendingLoanPayments";
+const PENDING_THRESHOLD_MINUTES: i64 = 10;
+const STALE_THRESHOLD_HOURS: i64 = 1;
+const SWEEP_SCAN_LIMIT: u32 = 500;
+
+/// Ports borrowed for a single `debt_events` Lambda invocation.
+pub struct Ports<'a, R, P> {
+    pub loans: &'a R,
+    pub publisher: &'a P,
+}
+
+/// SQS event handler linking ledgerized transactions back onto [`LoanPayment`](domain::debt::LoanPayment) rows.
+pub struct DebtEventConsumer<'a, R> {
+    pub loans: &'a R,
+}
+
+/// One Lambda invocation: an SQS batch or an EventBridge Scheduler sweep job.
+#[derive(Debug)]
+pub enum WorkerInput {
+    Sqs(SqsEvent),
+    Job(ScheduledJob),
+}
+
+/// Scheduler payload, e.g. `{"job": "reconciliation_sweep"}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct ScheduledJob {
+    pub job: JobKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
+    ReconciliationSweep,
+}
+
+/// Summary returned by [`run_reconciliation_sweep`] for observability and testing (`LN-21`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SweepReport {
+    pub pending_count: usize,
+    pub stale_count: usize,
+    pub republished_payment_ids: Vec<LoanPaymentId>,
+}
+
+impl<R> DebtEventConsumer<'_, R>
+where
+    R: LoanRepository,
+{
+    /// Processes one [`DomainEvent`]; unrelated events are acknowledged without action.
+    pub async fn handle_event(&self, event: &DomainEvent) -> Result<(), DomainError> {
+        let DomainEvent::LoanPaymentLedgerized {
+            family_id,
+            payment_id,
+            transaction_id,
+            ..
+        } = event
+        else {
+            return Ok(());
+        };
+
+        self.loans
+            .link_payment_transaction(*family_id, *payment_id, *transaction_id)
+            .await
+    }
+}
+
+impl<R> EventHandler for DebtEventConsumer<'_, R>
+where
+    R: LoanRepository,
+{
+    async fn handle(&self, event: &DomainEvent) -> Result<(), DomainError> {
+        self.handle_event(event).await
+    }
+}
+
+/// Classifies a raw Lambda payload: objects with a `job` key are scheduled jobs.
+pub fn parse_input(payload: Value) -> Result<WorkerInput, serde_json::Error> {
+    if payload.get("job").is_some() {
+        return serde_json::from_value(payload).map(WorkerInput::Job);
+    }
+    serde_json::from_value(payload).map(WorkerInput::Sqs)
+}
+
+/// Dispatches one `debt_events` invocation and returns the serialized response payload.
+pub async fn handle<R, P>(
+    ports: &Ports<'_, R, P>,
+    input: WorkerInput,
+    now: DateTime<Utc>,
+) -> Result<Value, DomainError>
+where
+    R: LoanRepository,
+    P: EventPublisher,
+{
+    match input {
+        WorkerInput::Sqs(event) => {
+            let response = handle_sqs_batch(ports.loans, &event).await;
+            serde_json::to_value(response).map_err(|err| DomainError::Internal {
+                message: format!("Cannot serialize SQS batch response: {err}"),
+            })
+        }
+        WorkerInput::Job(ScheduledJob {
+            job: JobKind::ReconciliationSweep,
+        }) => {
+            let report = run_reconciliation_sweep(ports.loans, ports.publisher, now).await?;
+            Ok(json!({
+                "job": "reconciliation_sweep",
+                "pending_count": report.pending_count,
+                "stale_count": report.stale_count,
+                "republished_payment_ids": report.republished_payment_ids,
+            }))
+        }
+    }
+}
+
+/// Handles one SQS batch for `debt_events` (`LN-48`).
+pub async fn handle_sqs_batch<R>(loans: &R, event: &SqsEvent) -> SqsBatchResponse
+where
+    R: LoanRepository,
+{
+    let handler = DebtEventConsumer { loans };
+    consumer::consume_batch(&handler, &event.records).await
+}
+
+/// Scans payments awaiting ledgerization for `>= 10` minutes, republishes `LoanPaymentRecorded`,
+/// and emits CloudWatch EMF count metrics for pending and `> 1h` stale payments (`LN-21`).
+pub async fn run_reconciliation_sweep<R, P>(
+    loans: &R,
+    publisher: &P,
+    now: DateTime<Utc>,
+) -> Result<SweepReport, DomainError>
+where
+    R: LoanRepository,
+    P: EventPublisher,
+{
+    let cutoff = now - TimeDelta::minutes(PENDING_THRESHOLD_MINUTES);
+    let pending = loans
+        .find_pending_ledgerization(cutoff, SWEEP_SCAN_LIMIT)
+        .await?;
+    let report = build_sweep_report(&pending, now);
+    if !pending.is_empty() {
+        let events: Vec<DomainEvent> = pending
+            .iter()
+            .map(PendingLedgerizationPayment::to_recorded_event)
+            .collect();
+        publisher.publish(&events).await?;
+    }
+    emit_sweep_metrics(&report, now);
+    info!(
+        pending_count = report.pending_count,
+        stale_count = report.stale_count,
+        "loan payment reconciliation sweep completed"
+    );
+    Ok(report)
+}
+
+fn build_sweep_report(pending: &[PendingLedgerizationPayment], now: DateTime<Utc>) -> SweepReport {
+    let stale_cutoff = TimeDelta::hours(STALE_THRESHOLD_HOURS);
+    let stale_count = pending
+        .iter()
+        .filter(|entry| now.signed_duration_since(entry.payment.created_at()) > stale_cutoff)
+        .count();
+    let republished_payment_ids = pending.iter().map(|entry| entry.payment.id()).collect();
+    SweepReport {
+        pending_count: pending.len(),
+        stale_count,
+        republished_payment_ids,
+    }
+}
+
+#[allow(clippy::print_stdout)]
+fn emit_sweep_metrics(report: &SweepReport, now: DateTime<Utc>) {
+    let environment = std::env::var("ENVIRONMENT").unwrap_or_else(|_| "dev".to_owned());
+    let line = json!({
+        "_aws": {
+            "Timestamp": now.timestamp_millis(),
+            "CloudWatchMetrics": [{
+                "Namespace": METRIC_NAMESPACE,
+                "Dimensions": [["Environment"]],
+                "Metrics": [
+                    { "Name": METRIC_PENDING_NAME, "Unit": "Count" },
+                    { "Name": METRIC_STALE_NAME, "Unit": "Count" }
+                ],
+            }],
+        },
+        "Environment": environment,
+        METRIC_PENDING_NAME: report.pending_count,
+        METRIC_STALE_NAME: report.stale_count,
+    });
+    println!("{line}");
+}

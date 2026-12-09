@@ -252,6 +252,128 @@ async fn loans_validates_currency_money_rates_and_names() {
 }
 
 #[tokio::test]
+async fn ln_09_post_and_put_loans_reject_linked_account_id_with_400_and_store_nothing() {
+    let fx = RoleMatrixFixture::new();
+    let sys = seed_system_kind("mortgage", "Mortgage", 1).unwrap();
+    let existing = sample_loan(fx.family_id, sys.id(), "Existing", LoanStatus::Active, None);
+    let loans = Arc::new(InMemoryLoanRepo::with_loans(vec![(
+        existing.clone(),
+        sys.name().clone(),
+    )]));
+    let spy = Arc::new(SpyPublisher::new());
+    let app = app_with(
+        &fx,
+        empty_kinds(sys.clone()),
+        Arc::clone(&loans),
+        Arc::clone(&spy),
+    );
+    let fid = fx.family_header();
+
+    let mut post_body = create_loan_body(sys.id(), "EUR");
+    post_body["linked_account_id"] = json!(Uuid::new_v4().to_string());
+    assert_problem(
+        app.clone(),
+        post_req("/loans", fx.owner.user_id, &fid, &post_body.to_string()).unwrap(),
+        StatusCode::BAD_REQUEST,
+        "INVALID_JSON",
+    )
+    .await
+    .unwrap();
+
+    let mut put_body = update_loan_body(sys.id(), "active");
+    put_body["linked_account_id"] = json!(Uuid::new_v4().to_string());
+    assert_problem(
+        app,
+        put_req(
+            &format!("/loans/{}", existing.id()),
+            fx.owner.user_id,
+            &fid,
+            &put_body.to_string(),
+        )
+        .unwrap(),
+        StatusCode::BAD_REQUEST,
+        "INVALID_JSON",
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(loans.loans_snapshot().await.len(), 1);
+    assert!(spy.events().await.is_empty());
+}
+
+#[tokio::test]
+async fn get_loan_includes_suggested_next_payment_capped_or_null_when_paid_off() {
+    let fx = RoleMatrixFixture::new();
+    let sys = seed_system_kind("mortgage", "Mortgage", 1).unwrap();
+    let eur = CurrencyCode::try_new("EUR").unwrap();
+    let d = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+    let small_active = Loan::reconstitute(LoanParams {
+        id: LoanId::new_v4(),
+        family_id: fx.family_id,
+        name: LoanName::try_new("Almost Paid").unwrap(),
+        lender: None,
+        loan_kind_id: sys.id(),
+        principal: PositiveMoney::new(dec!(2000.00), eur.clone()).unwrap(),
+        current_balance: NonNegativeMoney::new(dec!(100.00), eur.clone()).unwrap(),
+        annual_interest_rate: AnnualInterestRate::from_percent_str("12").unwrap(),
+        monthly_payment: PositiveMoney::new(dec!(250.00), eur).unwrap(),
+        next_payment_date: d,
+        payment_due_day: 15,
+        opened_at: d,
+        expected_payoff_date: None,
+        status: LoanStatus::Active,
+        created_at: DateTime::UNIX_EPOCH,
+        deleted_at: None,
+    });
+    let paid_off = sample_loan(fx.family_id, sys.id(), "Settled", LoanStatus::PaidOff, None);
+    let loans = Arc::new(InMemoryLoanRepo::with_loans(vec![
+        (small_active.clone(), sys.name().clone()),
+        (paid_off.clone(), sys.name().clone()),
+    ]));
+    let app = app_with(&fx, empty_kinds(sys), loans, Arc::new(SpyPublisher::new()));
+    let fid = fx.family_header();
+
+    let (st1, _, active_json) = send_json(
+        app.clone(),
+        get_req(
+            &format!("/loans/{}", small_active.id()),
+            fx.guest_view_loans.user_id,
+            &fid,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(
+        active_json["suggested_next_payment"]["amount"]["amount"],
+        "101.00"
+    );
+    assert_eq!(
+        active_json["suggested_next_payment"]["principal_portion"]["amount"],
+        "100.00"
+    );
+    assert_eq!(
+        active_json["suggested_next_payment"]["interest_portion"]["amount"],
+        "1.00"
+    );
+
+    let (st2, _, paid_json) = send_json(
+        app,
+        get_req(
+            &format!("/loans/{}", paid_off.id()),
+            fx.guest_view_loans.user_id,
+            &fid,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st2, StatusCode::OK);
+    assert!(paid_json["suggested_next_payment"].is_null());
+}
+
+#[tokio::test]
 async fn post_loans_masks_repo_errors_with_500_internal_error() {
     let fx = RoleMatrixFixture::new();
     let sys = seed_system_kind("mortgage", "Mortgage", 1).unwrap();
@@ -446,6 +568,7 @@ async fn assert_item_get_visibility(
     )
     .await?;
     anyhow::ensure!(status == StatusCode::OK && item["id"] == active_id.to_string());
+    anyhow::ensure!(item["suggested_next_payment"]["amount"]["amount"] == "250.00");
     assert_problem(
         app.clone(),
         get_req(&format!("/loans/{deleted_id}"), uid, &fid)?,
@@ -767,25 +890,37 @@ async fn assert_negative_and_zero_money_errors(
 ) -> anyhow::Result<()> {
     let fid = fx.family_header();
     let uid = fx.owner.user_id;
-    let mut neg_bal = create_loan_body(kind_id, "EUR");
-    neg_bal["current_balance"] = json!({"amount": "-0.01", "currency": "EUR"});
-    assert_problem(
-        app.clone(),
-        post_req("/loans", uid, &fid, &neg_bal.to_string())?,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "NEGATIVE_AMOUNT",
-    )
-    .await?;
+    for bad_amount in ["-0.01", "0.00"] {
+        let mut bad_bal = create_loan_body(kind_id, "EUR");
+        bad_bal["current_balance"] = json!({"amount": bad_amount, "currency": "EUR"});
+        assert_problem(
+            app.clone(),
+            post_req("/loans", uid, &fid, &bad_bal.to_string())?,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "NON_POSITIVE_AMOUNT",
+        )
+        .await?;
+    }
 
     let mut zero_principal = create_loan_body(kind_id, "EUR");
     zero_principal["principal"] = json!({"amount": "0.00", "currency": "EUR"});
     assert_problem(
-        app,
+        app.clone(),
         post_req("/loans", uid, &fid, &zero_principal.to_string())?,
         StatusCode::UNPROCESSABLE_ENTITY,
         "NON_POSITIVE_AMOUNT",
     )
     .await?;
+
+    let mut capitalized = create_loan_body(kind_id, "EUR");
+    capitalized["current_balance"] = json!({"amount": "12500.00", "currency": "EUR"});
+    let (status, _, created) = send_json(
+        app,
+        post_req("/loans", uid, &fid, &capitalized.to_string())?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["current_balance"]["amount"], "12500.00");
     Ok(())
 }
 
@@ -898,6 +1033,7 @@ fn sample_loan(
             .unwrap_or_else(|_| unreachable!()),
         monthly_payment: PositiveMoney::new(dec!(250.00), eur).unwrap_or_else(|_| unreachable!()),
         next_payment_date: d,
+        payment_due_day: 15,
         opened_at: d,
         expected_payoff_date: None,
         status,

@@ -2,10 +2,17 @@
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use domain::{
-    debt::{LenderName, Loan, LoanKind, LoanKindName, LoanName, LoanStatus, LoanWithKind},
-    shared_kernel::{FamilyId, LoanId, LoanKindId, NonNegativeMoney, PositiveMoney},
+    debt::{
+        LenderName, Loan, LoanKind, LoanKindName, LoanName, LoanPayment, LoanStatus, LoanWithKind,
+    },
+    errors::DomainError,
+    shared_kernel::{
+        AccountId, FamilyId, LoanId, LoanKindId, LoanPaymentId, MemberId, NonNegativeMoney,
+        PositiveMoney, TransactionId,
+    },
 };
 
 const MANUAL_BALANCE_SOURCE: &str = "manual";
@@ -22,6 +29,15 @@ pub struct ListLoanKindsQuery {
 pub struct ListLoansQuery {
     #[serde(default)]
     pub include_deleted: bool,
+}
+
+/// Query parameters for `GET /loans/{id}/payments`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ListLoanPaymentsQuery {
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub limit: Option<String>,
 }
 
 /// Wire representation of a currency-tagged decimal amount in write requests.
@@ -80,6 +96,18 @@ pub struct UpdateLoanRequest {
     pub status: LoanStatus,
 }
 
+/// Request body for `POST /loans/{id}/payments`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordLoanPaymentRequest {
+    pub amount: MoneyInput,
+    pub principal_portion: MoneyInput,
+    pub interest_portion: MoneyInput,
+    pub paid_at: NaiveDate,
+    pub source_account_id: AccountId,
+    pub idempotency_key: Uuid,
+}
+
 /// Wire response representing a system or family-defined [`LoanKind`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LoanKindResponse {
@@ -125,6 +153,44 @@ pub struct ListLoansResponse {
     pub items: Vec<LoanResponse>,
 }
 
+/// Suggested split for the next scheduled payment on an active [`Loan`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuggestedNextPaymentResponse {
+    pub amount: PositiveMoney,
+    pub principal_portion: NonNegativeMoney,
+    pub interest_portion: NonNegativeMoney,
+}
+
+/// Detail response for `GET /loans/{id}` (`200 OK`), pairing [`LoanResponse`] with
+/// `suggested_next_payment`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LoanDetailResponse {
+    #[serde(flatten)]
+    pub loan: LoanResponse,
+    pub suggested_next_payment: Option<SuggestedNextPaymentResponse>,
+}
+
+/// Wire response representing a recorded [`LoanPayment`] child entity.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LoanPaymentResponse {
+    pub id: LoanPaymentId,
+    pub loan_id: LoanId,
+    pub paid_at: NaiveDate,
+    pub amount: PositiveMoney,
+    pub principal_portion: NonNegativeMoney,
+    pub interest_portion: NonNegativeMoney,
+    pub remaining_balance: NonNegativeMoney,
+    pub source_account_id: AccountId,
+    pub recorded_by: MemberId,
+    pub ledger_status: &'static str,
+    pub linked_transaction_id: Option<TransactionId>,
+    pub reversed_at: Option<DateTime<Utc>>,
+    pub reversed_by: Option<MemberId>,
+    pub reversal_transaction_id: Option<TransactionId>,
+    pub idempotency_key: Uuid,
+    pub created_at: DateTime<Utc>,
+}
+
 impl LoanResponse {
     /// Builds a [`LoanResponse`] from a [`Loan`] and its joined [`LoanKindName`].
     #[must_use]
@@ -155,6 +221,62 @@ impl LoanResponse {
     pub fn from_with_kind(pair: &LoanWithKind) -> Self {
         Self::new(&pair.loan, pair.loan_kind_name.clone())
     }
+}
+
+impl LoanDetailResponse {
+    /// Builds a [`LoanDetailResponse`] with `suggested_next_payment` computed from `pair.loan`.
+    pub fn from_with_kind(pair: &LoanWithKind) -> Result<Self, DomainError> {
+        let suggested_next_payment = build_suggested_next_payment(&pair.loan)?;
+        Ok(Self {
+            loan: LoanResponse::from_with_kind(pair),
+            suggested_next_payment,
+        })
+    }
+}
+
+impl From<&LoanPayment> for LoanPaymentResponse {
+    fn from(payment: &LoanPayment) -> Self {
+        Self {
+            id: payment.id(),
+            loan_id: payment.loan_id(),
+            paid_at: payment.paid_at(),
+            amount: payment.amount().clone(),
+            principal_portion: payment.principal_portion().clone(),
+            interest_portion: payment.interest_portion().clone(),
+            remaining_balance: payment.remaining_balance().clone(),
+            source_account_id: payment.source_account_id(),
+            recorded_by: payment.recorded_by(),
+            ledger_status: payment.ledger_status(),
+            linked_transaction_id: payment.linked_transaction_id(),
+            reversed_at: payment.reversed_at(),
+            reversed_by: payment.reversed_by(),
+            reversal_transaction_id: payment.reversal_transaction_id(),
+            idempotency_key: payment.idempotency_key(),
+            created_at: payment.created_at(),
+        }
+    }
+}
+
+fn build_suggested_next_payment(
+    loan: &Loan,
+) -> Result<Option<SuggestedNextPaymentResponse>, DomainError> {
+    if loan.status() == LoanStatus::PaidOff || loan.current_balance().is_zero() {
+        return Ok(None);
+    }
+    let split = loan.suggested_split(loan.monthly_payment())?;
+    let capped_total = split
+        .principal_portion
+        .amount()
+        .checked_add(split.interest_portion.amount())
+        .ok_or(DomainError::ArithmeticOverflow {
+            operation: "suggested next payment total",
+        })?;
+    let amount = PositiveMoney::new(capped_total, loan.currency().clone())?;
+    Ok(Some(SuggestedNextPaymentResponse {
+        amount,
+        principal_portion: split.principal_portion,
+        interest_portion: split.interest_portion,
+    }))
 }
 
 impl From<&LoanKind> for LoanKindResponse {

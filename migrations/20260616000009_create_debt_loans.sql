@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS debt_loans (
   monthly_payment_value NUMERIC(19,4) NOT NULL,
   monthly_payment_curr  CHAR(3)       NOT NULL,
   next_payment_date     DATE          NOT NULL,
+  payment_due_day       SMALLINT      NOT NULL CHECK (payment_due_day BETWEEN 1 AND 31),
   opened_at             DATE          NOT NULL,
   expected_payoff_date  DATE,
   status                VARCHAR(20)   NOT NULL DEFAULT 'active' CHECK (status IN ('active','paid_off','paused')),

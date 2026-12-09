@@ -20,20 +20,25 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use tower::ServiceExt;
 
+use chrono::{DateTime, Utc};
 use debt_planner_service::{AppState, build_router};
 use domain::{
     debt::{
-        Loan, LoanKind, LoanKindName, LoanKindParams, LoanKindRepository, LoanRepository,
-        LoanWithKind,
+        Loan, LoanKind, LoanKindName, LoanKindParams, LoanKindRepository, LoanName, LoanPayment,
+        LoanPaymentIdempotencyPayload, LoanPaymentListFilter, LoanPaymentParams, LoanRepository,
+        LoanWithKind, PendingLedgerizationPayment, RecordLoanPaymentOutcome,
     },
     errors::DomainError,
     events::DomainEvent,
     family::{MemberAccess, MembershipReader},
+    ledger::AccountAccess,
     shared_kernel::{
-        FamilyActor, FamilyId, GuestPermission, LoanId, LoanKindId, MemberId, Role, Updated, UserId,
+        AccountId, FamilyActor, FamilyId, GuestPermission, LoanId, LoanKindId, LoanPaymentId,
+        MemberId, Role, TransactionId, Updated, UserId,
     },
 };
 use infrastructure::events::SpyPublisher;
+use uuid::Uuid;
 
 /// Captured HTTP response metadata and body bytes for Layer 2b assertions.
 pub struct TestResponse {
@@ -62,6 +67,8 @@ pub struct RoleMatrixFixture {
     pub guest_none: TestActor,
     pub guest_view_loans: TestActor,
     pub guest_record_any: TestActor,
+    pub guest_view_loans_record_own: TestActor,
+    pub guest_view_loans_record_any: TestActor,
     pub guest_all: TestActor,
     pub removed_member: TestActor,
     pub outsider_user_id: UserId,
@@ -74,10 +81,12 @@ pub struct InMemoryLoanKindRepo {
     fail_all: Option<String>,
 }
 
-/// In-memory [`LoanRepository`] fake backed by shared `InMemoryLoanKindRepo` for kind joins.
+/// In-memory [`LoanRepository`] fake backed by stored loans, payments, and payer accounts.
 #[derive(Default)]
 pub struct InMemoryLoanRepo {
     loans: Mutex<Vec<(Loan, LoanKindName)>>,
+    payments: Mutex<Vec<LoanPayment>>,
+    accounts: Mutex<Vec<(FamilyId, AccountAccess)>>,
     fail_all: Option<String>,
 }
 
@@ -202,6 +211,20 @@ impl InMemoryLoanRepo {
     pub fn with_loans(loans: Vec<(Loan, LoanKindName)>) -> Self {
         Self {
             loans: Mutex::new(loans),
+            payments: Mutex::new(Vec::new()),
+            accounts: Mutex::new(Vec::new()),
+            fail_all: None,
+        }
+    }
+
+    pub fn with_loans_and_accounts(
+        loans: Vec<(Loan, LoanKindName)>,
+        accounts: Vec<(FamilyId, AccountAccess)>,
+    ) -> Self {
+        Self {
+            loans: Mutex::new(loans),
+            payments: Mutex::new(Vec::new()),
+            accounts: Mutex::new(accounts),
             fail_all: None,
         }
     }
@@ -209,8 +232,23 @@ impl InMemoryLoanRepo {
     pub fn failing(message: impl Into<String>) -> Self {
         Self {
             loans: Mutex::new(Vec::new()),
+            payments: Mutex::new(Vec::new()),
+            accounts: Mutex::new(Vec::new()),
             fail_all: Some(message.into()),
         }
+    }
+
+    pub async fn loans_snapshot(&self) -> Vec<Loan> {
+        self.loans
+            .lock()
+            .await
+            .iter()
+            .map(|(l, _)| l.clone())
+            .collect()
+    }
+
+    pub async fn payments_snapshot(&self) -> Vec<LoanPayment> {
+        self.payments.lock().await.clone()
     }
 
     fn check_fail(&self) -> Result<(), DomainError> {
@@ -291,6 +329,147 @@ impl LoanRepository for InMemoryLoanRepo {
         *existing = cloned;
         Ok(Updated { value, events })
     }
+
+    async fn record_payment<F>(
+        &self,
+        family_id: FamilyId,
+        loan_id: LoanId,
+        source_account_id: AccountId,
+        idempotency_key: Uuid,
+        expected: &LoanPaymentIdempotencyPayload,
+        op: F,
+    ) -> Result<(RecordLoanPaymentOutcome, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(&mut Loan, &AccountAccess) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>
+            + Send
+            + Sync,
+    {
+        self.check_fail()?;
+        {
+            let payments = self.payments.lock().await;
+            if let Some(existing) = payments
+                .iter()
+                .find(|p| p.family_id() == family_id && p.idempotency_key() == idempotency_key)
+            {
+                existing.verify_idempotent_replay(expected)?;
+                return Ok((
+                    RecordLoanPaymentOutcome::Replayed(existing.clone()),
+                    Vec::new(),
+                ));
+            }
+        }
+
+        let mut loans = self.loans.lock().await;
+        let (existing_loan, _) = loans
+            .iter_mut()
+            .find(|(l, _)| l.family_id() == family_id && l.id() == loan_id)
+            .ok_or(DomainError::LoanNotFound { loan_id })?;
+        let payer = self
+            .accounts
+            .lock()
+            .await
+            .iter()
+            .find(|(fid, acct)| *fid == family_id && acct.account_id == source_account_id)
+            .map(|(_, acct)| acct.clone())
+            .ok_or(DomainError::AccountNotFound {
+                account_id: source_account_id,
+            })?;
+
+        let mut cloned = existing_loan.clone();
+        let (payment, events) = op(&mut cloned, &payer)?;
+        *existing_loan = cloned;
+        self.payments.lock().await.push(payment.clone());
+        Ok((RecordLoanPaymentOutcome::Created(payment), events))
+    }
+
+    async fn list_payments_keyset(
+        &self,
+        family_id: FamilyId,
+        loan_id: LoanId,
+        filter: &LoanPaymentListFilter,
+    ) -> Result<Vec<LoanPayment>, DomainError> {
+        self.check_fail()?;
+        let mut items: Vec<LoanPayment> = self
+            .payments
+            .lock()
+            .await
+            .iter()
+            .filter(|p| {
+                p.family_id() == family_id
+                    && p.loan_id() == loan_id
+                    && filter
+                        .cursor
+                        .is_none_or(|(dt, id)| (p.paid_at(), p.id()) < (dt, id))
+            })
+            .cloned()
+            .collect();
+        items.sort_by_key(|p| std::cmp::Reverse((p.paid_at(), p.id())));
+        items.truncate(usize::try_from(filter.fetch_limit.clamp(1, 51)).unwrap_or(51));
+        Ok(items)
+    }
+
+    async fn link_payment_transaction(
+        &self,
+        family_id: FamilyId,
+        payment_id: LoanPaymentId,
+        transaction_id: TransactionId,
+    ) -> Result<(), DomainError> {
+        self.check_fail()?;
+        let mut payments = self.payments.lock().await;
+        if let Some(slot) = payments
+            .iter_mut()
+            .find(|p| p.family_id() == family_id && p.id() == payment_id && !p.is_ledgerized())
+        {
+            *slot = LoanPayment::reconstitute(LoanPaymentParams {
+                id: slot.id(),
+                loan_id: slot.loan_id(),
+                family_id: slot.family_id(),
+                source_account_id: slot.source_account_id(),
+                recorded_by: slot.recorded_by(),
+                paid_at: slot.paid_at(),
+                amount: slot.amount().clone(),
+                principal_portion: slot.principal_portion().clone(),
+                interest_portion: slot.interest_portion().clone(),
+                remaining_balance: slot.remaining_balance().clone(),
+                prev_next_payment_date: slot.prev_next_payment_date(),
+                linked_transaction_id: Some(transaction_id),
+                idempotency_key: slot.idempotency_key(),
+                created_at: slot.created_at(),
+                reversed_at: slot.reversed_at(),
+                reversed_by: slot.reversed_by(),
+                reversal_transaction_id: slot.reversal_transaction_id(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn find_pending_ledgerization(
+        &self,
+        created_before: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<Vec<PendingLedgerizationPayment>, DomainError> {
+        self.check_fail()?;
+        let loans = self.loans.lock().await;
+        let payments = self.payments.lock().await;
+        let mut out: Vec<PendingLedgerizationPayment> = payments
+            .iter()
+            .filter(|p| !p.is_ledgerized() && p.created_at() <= created_before)
+            .filter_map(|p| {
+                let loan_name = loans
+                    .iter()
+                    .find(|(l, _)| l.family_id() == p.family_id() && l.id() == p.loan_id())
+                    .map(|(l, _)| l.name().clone())
+                    .or_else(|| LoanName::try_new("Loan").ok())?;
+                Some(PendingLedgerizationPayment {
+                    payment: p.clone(),
+                    loan_name,
+                })
+            })
+            .collect();
+        out.sort_by_key(|entry| (entry.payment.created_at(), entry.payment.id()));
+        out.truncate(usize::try_from(limit.clamp(1, 500)).unwrap_or(500));
+        Ok(out)
+    }
 }
 
 impl InMemoryMembershipReader {
@@ -302,6 +481,8 @@ impl InMemoryMembershipReader {
             (fx.family_id, fx.guest_none.clone()),
             (fx.family_id, fx.guest_view_loans.clone()),
             (fx.family_id, fx.guest_record_any.clone()),
+            (fx.family_id, fx.guest_view_loans_record_own.clone()),
+            (fx.family_id, fx.guest_view_loans_record_any.clone()),
             (fx.family_id, fx.guest_all.clone()),
         ];
         Self {
@@ -365,6 +546,20 @@ impl RoleMatrixFixture {
             guest_none: actor(Role::Guest, vec![]),
             guest_view_loans: actor(Role::Guest, vec![GuestPermission::ViewLoans]),
             guest_record_any: actor(Role::Guest, vec![GuestPermission::RecordAnyTransaction]),
+            guest_view_loans_record_own: actor(
+                Role::Guest,
+                vec![
+                    GuestPermission::ViewLoans,
+                    GuestPermission::RecordOwnTransactions,
+                ],
+            ),
+            guest_view_loans_record_any: actor(
+                Role::Guest,
+                vec![
+                    GuestPermission::ViewLoans,
+                    GuestPermission::RecordAnyTransaction,
+                ],
+            ),
             guest_all: actor(Role::Guest, GuestPermission::all().to_vec()),
             removed_member: actor(Role::Member, vec![]),
             outsider_user_id: UserId::new_v4(),

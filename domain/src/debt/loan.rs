@@ -5,25 +5,34 @@
 //! - `loan_kind` must be visible to `family_id` (`LoanKindNotFound` if foreign) and active
 //!   (`LoanKindDeleted` if soft-deleted).
 //! - `principal`, `current_balance`, and `monthly_payment` share one ISO currency.
+//! - At registration, `current_balance` must be strictly positive (`PositiveMoney > 0`);
+//!   `current_balance > principal` is allowed (e.g. capitalized interest or penalties).
+//! - `payment_due_day` (`1..=31`) anchors month-end advancement (`31 Jan -> 28 Feb -> 31 Mar`)
+//!   and updates only when `next_payment_date` actually changes via `update_at`.
 //! - `principal`, `currency`, and `opened_at` are immutable after registration; `update_at` emits `0` events.
 //! - Manual status changes via `update_at` allow `Active <-> Paused` transitions only (`PaidOff` is
 //!   entered via payment payoff and left via reversal).
 //! - Soft-deleted loans reject updates, repeated soft-deletes, and new payments (`LoanDeleted`).
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 
 use super::{
     loan_kind::LoanKind,
+    loan_payment::{
+        LoanPayment, LoanPaymentParams, RecordLoanPaymentParams, SuggestedPaymentSplit,
+    },
     value_objects::{AnnualInterestRate, LenderName, LoanName, LoanStatus},
 };
 use crate::{
     errors::DomainError,
     events::DomainEvent,
+    ledger::{AccountAccess, authorize_account_recording},
     shared_kernel::{
         authz::{FamilyActor, FamilyMemberCapability},
         currency_code::CurrencyCode,
-        ids::{FamilyId, LoanId, LoanKindId},
+        ids::{FamilyId, LoanId, LoanKindId, LoanPaymentId},
         money::{NonNegativeMoney, PositiveMoney},
     },
 };
@@ -36,7 +45,7 @@ pub struct RegisterLoanParams {
     pub name: LoanName,
     pub lender: Option<LenderName>,
     pub principal: PositiveMoney,
-    pub current_balance: NonNegativeMoney,
+    pub current_balance: PositiveMoney,
     pub annual_interest_rate: AnnualInterestRate,
     pub monthly_payment: PositiveMoney,
     pub next_payment_date: NaiveDate,
@@ -70,6 +79,7 @@ pub struct LoanParams {
     pub annual_interest_rate: AnnualInterestRate,
     pub monthly_payment: PositiveMoney,
     pub next_payment_date: NaiveDate,
+    pub payment_due_day: u8,
     pub opened_at: NaiveDate,
     pub expected_payoff_date: Option<NaiveDate>,
     pub status: LoanStatus,
@@ -91,6 +101,7 @@ pub struct Loan {
     annual_interest_rate: AnnualInterestRate,
     monthly_payment: PositiveMoney,
     next_payment_date: NaiveDate,
+    payment_due_day: u8,
     opened_at: NaiveDate,
     expected_payoff_date: Option<NaiveDate>,
     status: LoanStatus,
@@ -114,6 +125,7 @@ impl Loan {
             annual_interest_rate: params.annual_interest_rate,
             monthly_payment: params.monthly_payment,
             next_payment_date: params.next_payment_date,
+            payment_due_day: params.payment_due_day,
             opened_at: params.opened_at,
             expected_payoff_date: params.expected_payoff_date,
             status: params.status,
@@ -148,6 +160,7 @@ impl Loan {
         )?;
 
         let id = LoanId::new_v4();
+        let payment_due_day = day_of_month(params.next_payment_date)?;
         let event = DomainEvent::LoanRegistered {
             family_id: params.family_id,
             loan_id: id,
@@ -156,7 +169,7 @@ impl Loan {
             principal: params.principal.clone(),
             occurred_at: now,
         };
-        let loan = build_loan(id, params, loan_kind.id(), now);
+        let loan = build_loan(id, params, loan_kind.id(), payment_due_day, now);
         Ok((loan, vec![event]))
     }
 
@@ -181,6 +194,9 @@ impl Loan {
         validate_loan_kind(self.family_id, loan_kind)?;
         validate_currency(self.principal.currency(), params.monthly_payment.currency())?;
         validate_status_transition(self.status, params.status)?;
+        if params.next_payment_date != self.next_payment_date {
+            self.payment_due_day = day_of_month(params.next_payment_date)?;
+        }
 
         self.name = params.name;
         self.lender = params.lender;
@@ -208,6 +224,103 @@ impl Loan {
         actor.require(FamilyMemberCapability::ManageLoans)?;
         self.deleted_at = Some(now);
         Ok(Vec::new())
+    }
+
+    /// Computes the suggested interest/principal split for `amount` (`LN-46`).
+    ///
+    /// Monthly interest is `round_half_even(current_balance * rate / 12, 2)`.
+    /// Any remainder after paying accrued interest and principal is returned as `excess`.
+    pub fn suggested_split(
+        &self,
+        amount: &PositiveMoney,
+    ) -> Result<SuggestedPaymentSplit, DomainError> {
+        validate_currency(self.currency(), amount.currency())?;
+        let monthly_interest = compute_monthly_interest(
+            self.current_balance.amount(),
+            self.annual_interest_rate.as_fraction(),
+        )?;
+        let interest = monthly_interest.min(amount.amount());
+        let after_interest = amount.amount() - interest;
+        let principal = after_interest.min(self.current_balance.amount());
+        let excess = after_interest - principal;
+        let currency = self.currency().clone();
+        Ok(SuggestedPaymentSplit {
+            principal_portion: NonNegativeMoney::new(principal, currency.clone())?,
+            interest_portion: NonNegativeMoney::new(interest, currency.clone())?,
+            excess: NonNegativeMoney::new(excess, currency)?,
+        })
+    }
+
+    /// Records a payment against this loan using `Utc::now()` as creation timestamp.
+    pub fn record_payment(
+        &mut self,
+        params: RecordLoanPaymentParams,
+        payer_account: &AccountAccess,
+    ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError> {
+        self.record_payment_at(params, payer_account, Utc::now())
+    }
+
+    /// Records a payment against this loan at an explicit timestamp `now` (`LN-13`..`LN-20`).
+    pub fn record_payment_at(
+        &mut self,
+        params: RecordLoanPaymentParams,
+        payer_account: &AccountAccess,
+        now: DateTime<Utc>,
+    ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError> {
+        self.validate_payment_preconditions(&params, payer_account)?;
+        let new_balance = compute_remaining_balance(
+            self.current_balance.amount(),
+            params.principal_portion.amount(),
+            self.currency(),
+        )?;
+        let prev_next_payment_date = self.next_payment_date;
+        let next_payment_date = advance_next_payment_date(
+            self.next_payment_date,
+            self.payment_due_day,
+            params.paid_at,
+        )?;
+
+        self.current_balance = new_balance.clone();
+        self.next_payment_date = next_payment_date;
+        let paid_off = self.current_balance.is_zero();
+        if paid_off {
+            self.status = LoanStatus::PaidOff;
+        }
+
+        let payment = build_recorded_payment(
+            self.id,
+            self.family_id,
+            payer_account.account_id,
+            prev_next_payment_date,
+            new_balance,
+            params,
+            now,
+        );
+        let events = build_payment_events(self, &payment, paid_off, now);
+        Ok((payment, events))
+    }
+
+    fn validate_payment_preconditions(
+        &self,
+        params: &RecordLoanPaymentParams,
+        payer_account: &AccountAccess,
+    ) -> Result<(), DomainError> {
+        params.actor.require(FamilyMemberCapability::ViewLoans)?;
+        authorize_account_recording(params.actor, payer_account)?;
+        self.ensure_active()?;
+        if self.status != LoanStatus::Active {
+            return Err(DomainError::LoanNotActive {
+                loan_id: self.id,
+                status: self.status,
+            });
+        }
+        if payer_account.is_deleted {
+            return Err(DomainError::AccountDeleted {
+                account_id: payer_account.account_id,
+            });
+        }
+        validate_payment_currencies(self.currency(), params, payer_account)?;
+        validate_payment_split(params, self.current_balance.amount())
     }
 
     /// Returns `Err(DomainError::LoanDeleted)` if this loan has been soft-deleted.
@@ -274,6 +387,11 @@ impl Loan {
     }
 
     #[must_use]
+    pub const fn payment_due_day(&self) -> u8 {
+        self.payment_due_day
+    }
+
+    #[must_use]
     pub const fn opened_at(&self) -> NaiveDate {
         self.opened_at
     }
@@ -308,6 +426,7 @@ fn build_loan(
     id: LoanId,
     params: RegisterLoanParams,
     loan_kind_id: LoanKindId,
+    payment_due_day: u8,
     now: DateTime<Utc>,
 ) -> Loan {
     Loan {
@@ -317,16 +436,198 @@ fn build_loan(
         lender: params.lender,
         loan_kind_id,
         principal: params.principal,
-        current_balance: params.current_balance,
+        current_balance: params.current_balance.into_non_negative(),
         annual_interest_rate: params.annual_interest_rate,
         monthly_payment: params.monthly_payment,
         next_payment_date: params.next_payment_date,
+        payment_due_day,
         opened_at: params.opened_at,
         expected_payoff_date: params.expected_payoff_date,
         status: LoanStatus::Active,
         created_at: now,
         deleted_at: None,
     }
+}
+
+fn day_of_month(date: NaiveDate) -> Result<u8, DomainError> {
+    u8::try_from(date.day()).map_err(|_| DomainError::Internal {
+        message: "day of month out of u8 range".to_owned(),
+    })
+}
+
+fn compute_monthly_interest(
+    balance: Decimal,
+    annual_rate: Decimal,
+) -> Result<Decimal, DomainError> {
+    let annual_interest =
+        balance
+            .checked_mul(annual_rate)
+            .ok_or(DomainError::ArithmeticOverflow {
+                operation: "suggested split interest",
+            })?;
+    let monthly =
+        annual_interest
+            .checked_div(Decimal::from(12))
+            .ok_or(DomainError::ArithmeticOverflow {
+                operation: "suggested split interest",
+            })?;
+    Ok(monthly.round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven))
+}
+
+fn validate_payment_currencies(
+    loan_currency: &CurrencyCode,
+    params: &RecordLoanPaymentParams,
+    payer_account: &AccountAccess,
+) -> Result<(), DomainError> {
+    validate_currency(loan_currency, params.amount.currency())?;
+    validate_currency(loan_currency, params.principal_portion.currency())?;
+    validate_currency(loan_currency, params.interest_portion.currency())?;
+    validate_currency(loan_currency, &payer_account.currency)
+}
+
+fn validate_payment_split(
+    params: &RecordLoanPaymentParams,
+    current_balance: Decimal,
+) -> Result<(), DomainError> {
+    let principal = params.principal_portion.amount();
+    let interest = params.interest_portion.amount();
+    let total = params.amount.amount();
+    let sum = principal
+        .checked_add(interest)
+        .ok_or(DomainError::ArithmeticOverflow {
+            operation: "loan payment split addition",
+        })?;
+    if sum != total {
+        return Err(DomainError::InvalidPaymentSplit {
+            principal,
+            interest,
+            total,
+        });
+    }
+    if principal > current_balance {
+        return Err(DomainError::LoanOverpayment {
+            principal,
+            balance: current_balance,
+        });
+    }
+    Ok(())
+}
+
+fn compute_remaining_balance(
+    current_balance: Decimal,
+    principal: Decimal,
+    currency: &CurrencyCode,
+) -> Result<NonNegativeMoney, DomainError> {
+    let remaining =
+        current_balance
+            .checked_sub(principal)
+            .ok_or(DomainError::ArithmeticOverflow {
+                operation: "loan remaining balance subtraction",
+            })?;
+    NonNegativeMoney::new(remaining, currency.clone())
+}
+
+fn advance_next_payment_date(
+    mut next_payment_date: NaiveDate,
+    payment_due_day: u8,
+    paid_at: NaiveDate,
+) -> Result<NaiveDate, DomainError> {
+    while next_payment_date <= paid_at {
+        next_payment_date = add_one_month_anchored(next_payment_date, payment_due_day)?;
+    }
+    Ok(next_payment_date)
+}
+
+fn add_one_month_anchored(date: NaiveDate, payment_due_day: u8) -> Result<NaiveDate, DomainError> {
+    let (year, month) = if date.month() == 12 {
+        (date.year() + 1, 1)
+    } else {
+        (date.year(), date.month() + 1)
+    };
+    let last_day = last_day_of_month(year, month)?;
+    let clamped_day = u32::from(payment_due_day).min(last_day);
+    NaiveDate::from_ymd_opt(year, month, clamped_day).ok_or_else(|| DomainError::Internal {
+        message: "invalid anchored next payment date".to_owned(),
+    })
+}
+
+fn last_day_of_month(year: i32, month: u32) -> Result<u32, DomainError> {
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let first_of_next =
+        NaiveDate::from_ymd_opt(next_year, next_month, 1).ok_or_else(|| DomainError::Internal {
+            message: "month overflow computing last day".to_owned(),
+        })?;
+    let last = first_of_next
+        .pred_opt()
+        .ok_or_else(|| DomainError::Internal {
+            message: "date underflow computing last day".to_owned(),
+        })?;
+    Ok(last.day())
+}
+
+fn build_recorded_payment(
+    loan_id: LoanId,
+    family_id: FamilyId,
+    source_account_id: crate::shared_kernel::ids::AccountId,
+    prev_next_payment_date: NaiveDate,
+    remaining_balance: NonNegativeMoney,
+    params: RecordLoanPaymentParams,
+    now: DateTime<Utc>,
+) -> LoanPayment {
+    LoanPayment::new_recorded(LoanPaymentParams {
+        id: LoanPaymentId::now_v7(),
+        loan_id,
+        family_id,
+        source_account_id,
+        recorded_by: params.actor.member_id(),
+        paid_at: params.paid_at,
+        amount: params.amount,
+        principal_portion: params.principal_portion,
+        interest_portion: params.interest_portion,
+        remaining_balance,
+        prev_next_payment_date,
+        linked_transaction_id: None,
+        idempotency_key: params.idempotency_key,
+        created_at: now,
+        reversed_at: None,
+        reversed_by: None,
+        reversal_transaction_id: None,
+    })
+}
+
+fn build_payment_events(
+    loan: &Loan,
+    payment: &LoanPayment,
+    paid_off: bool,
+    now: DateTime<Utc>,
+) -> Vec<DomainEvent> {
+    let mut events = vec![DomainEvent::LoanPaymentRecorded {
+        family_id: loan.family_id,
+        loan_id: loan.id,
+        loan_name: loan.name.clone(),
+        payment_id: payment.id(),
+        recorded_by: payment.recorded_by(),
+        source_account_id: payment.source_account_id(),
+        destination_account_id: None,
+        paid_at: payment.paid_at(),
+        amount: payment.amount().clone(),
+        principal_portion: payment.principal_portion().clone(),
+        interest_portion: payment.interest_portion().clone(),
+        remaining_balance: payment.remaining_balance().clone(),
+        occurred_at: now,
+    }];
+    if paid_off {
+        events.push(DomainEvent::LoanPaidOff {
+            family_id: loan.family_id,
+            loan_id: loan.id,
+            occurred_at: now,
+        });
+    }
+    events
 }
 
 fn validate_loan_kind(family_id: FamilyId, loan_kind: &LoanKind) -> Result<(), DomainError> {
@@ -398,7 +699,7 @@ mod tests {
         let owner = actor(Role::Owner, &[]);
 
         let mut bad_bal = register_params(fid, owner);
-        bad_bal.current_balance = NonNegativeMoney::new(dec!(100.00), mdl()).unwrap();
+        bad_bal.current_balance = PositiveMoney::new(dec!(100.00), mdl()).unwrap();
         assert_eq!(
             Loan::register_at(bad_bal, &kind, t0()),
             Err(DomainError::CurrencyMismatch {
@@ -482,6 +783,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn register_allows_balance_above_principal_and_anchors_payment_due_day() {
+        let fid = FamilyId::new_v4();
+        let owner = actor(Role::Owner, &[]);
+        let kind = active_kind(None);
+        let mut params = register_params(fid, owner);
+        params.current_balance = PositiveMoney::new(dec!(10500.00), eur()).unwrap();
+        params.next_payment_date = d(2027, 1, 31);
+
+        let (mut loan, _) = Loan::register_at(params, &kind, t0()).unwrap();
+        assert_eq!(loan.current_balance().amount(), dec!(10500.00));
+        assert_eq!(loan.payment_due_day(), 31);
+
+        // Simulate a February clamped date where payment_due_day remains 31; editing other fields
+        // without changing next_payment_date must preserve payment_due_day = 31.
+        let mut feb_loan = Loan::reconstitute(LoanParams {
+            id: loan.id(),
+            family_id: fid,
+            name: loan.name().clone(),
+            lender: loan.lender().cloned(),
+            loan_kind_id: kind.id(),
+            principal: loan.principal().clone(),
+            current_balance: loan.current_balance().clone(),
+            annual_interest_rate: loan.annual_interest_rate(),
+            monthly_payment: loan.monthly_payment().clone(),
+            next_payment_date: d(2027, 2, 28),
+            payment_due_day: 31,
+            opened_at: loan.opened_at(),
+            expected_payoff_date: loan.expected_payoff_date(),
+            status: loan.status(),
+            created_at: loan.created_at(),
+            deleted_at: None,
+        });
+        let mut same_date_upd = update_params(owner, LoanStatus::Active);
+        same_date_upd.next_payment_date = d(2027, 2, 28);
+        feb_loan.update_at(same_date_upd, &kind, t0()).unwrap();
+        assert_eq!(feb_loan.payment_due_day(), 31);
+
+        let mut new_date_upd = update_params(owner, LoanStatus::Active);
+        new_date_upd.next_payment_date = d(2027, 3, 10);
+        loan.update_at(new_date_upd, &kind, t0()).unwrap();
+        assert_eq!(loan.payment_due_day(), 10);
+    }
+
     fn actor(role: Role, perms: &[GuestPermission]) -> FamilyActor {
         FamilyActor::new(MemberId::new_v4(), role, perms)
     }
@@ -521,7 +866,7 @@ mod tests {
             name: LoanName::try_new("Home Mortgage").unwrap(),
             lender: Some(LenderName::try_new("maib").unwrap()),
             principal: PositiveMoney::new(dec!(10000.00), eur()).unwrap(),
-            current_balance: NonNegativeMoney::new(dec!(7500.00), eur()).unwrap(),
+            current_balance: PositiveMoney::new(dec!(7500.00), eur()).unwrap(),
             annual_interest_rate: AnnualInterestRate::from_percent_str("24.99").unwrap(),
             monthly_payment: PositiveMoney::new(dec!(250.00), eur()).unwrap(),
             next_payment_date: d(2026, 12, 15),
@@ -555,6 +900,7 @@ mod tests {
             annual_interest_rate: AnnualInterestRate::from_percent_str("5.00").unwrap(),
             monthly_payment: PositiveMoney::new(dec!(100.00), eur()).unwrap(),
             next_payment_date: d(2026, 12, 15),
+            payment_due_day: 15,
             opened_at: d(2025, 3, 1),
             expected_payoff_date: None,
             status: LoanStatus::PaidOff,

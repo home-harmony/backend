@@ -71,6 +71,11 @@ pub enum RouteAccessPolicy {
     AnyOf(&'static [FamilyMemberCapability]),
     /// Caller must hold every listed capability.
     AllOf(&'static [FamilyMemberCapability]),
+    /// Caller must hold `required` AND at least one capability from `any_of`.
+    RequireAndAnyOf {
+        required: FamilyMemberCapability,
+        any_of: &'static [FamilyMemberCapability],
+    },
 }
 
 /// Scope and authorization requirement for a route in `*_ROUTE_POLICIES`.
@@ -106,6 +111,17 @@ pub const RECORD_TRANSACTIONS_POLICY: RouteAccessPolicy = RouteAccessPolicy::Any
     FamilyMemberCapability::RecordOwnTransactions,
     FamilyMemberCapability::RecordAnyTransaction,
 ]);
+
+/// Route entry policy for recording or reversing a loan payment:
+/// requires `ViewLoans` plus at least one ledger recording right (payer-account ownership
+/// is enforced in the domain via `ledger::authorize_account_recording`).
+pub const RECORD_LOAN_PAYMENT_POLICY: RouteAccessPolicy = RouteAccessPolicy::RequireAndAnyOf {
+    required: FamilyMemberCapability::ViewLoans,
+    any_of: &[
+        FamilyMemberCapability::RecordOwnTransactions,
+        FamilyMemberCapability::RecordAnyTransaction,
+    ],
+};
 
 /// Static policy table governing all Identity & Family routes (`AU-01`..`AU-08`).
 pub const FAMILY_ROUTE_POLICIES: &[RoutePolicy] = &[
@@ -350,7 +366,7 @@ pub const DEBT_ROUTE_POLICIES: &[RoutePolicy] = &[
         method: "POST",
         path: "/loans/{id}/payments",
         scope: RouteScope::FamilyScoped {
-            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
+            policy: RECORD_LOAN_PAYMENT_POLICY,
         },
     },
     RoutePolicy {
@@ -364,7 +380,7 @@ pub const DEBT_ROUTE_POLICIES: &[RoutePolicy] = &[
         method: "POST",
         path: "/loans/{id}/payments/{payment_id}/reverse",
         scope: RouteScope::FamilyScoped {
-            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
+            policy: RECORD_LOAN_PAYMENT_POLICY,
         },
     },
 ];
@@ -446,6 +462,9 @@ impl RouteAccessPolicy {
             Self::Require(cap) => actor.can(cap),
             Self::AnyOf(caps) => actor.can_any(caps),
             Self::AllOf(caps) => actor.can_all(caps),
+            Self::RequireAndAnyOf { required, any_of } => {
+                actor.can(required) && actor.can_any(any_of)
+            }
         }
     }
 }
@@ -1273,6 +1292,27 @@ mod tests {
         let member = FamilyActor::new(member_id, Role::Member, &[]);
         let child = FamilyActor::new(member_id, Role::Child, &GuestPermission::all());
         let guest_view = FamilyActor::new(member_id, Role::Guest, &[GuestPermission::ViewLoans]);
+        let guest_view_rec_any = FamilyActor::new(
+            member_id,
+            Role::Guest,
+            &[
+                GuestPermission::ViewLoans,
+                GuestPermission::RecordAnyTransaction,
+            ],
+        );
+        let guest_view_rec_own = FamilyActor::new(
+            member_id,
+            Role::Guest,
+            &[
+                GuestPermission::ViewLoans,
+                GuestPermission::RecordOwnTransactions,
+            ],
+        );
+        let guest_rec_any_only = FamilyActor::new(
+            member_id,
+            Role::Guest,
+            &[GuestPermission::RecordAnyTransaction],
+        );
         let guest_none = FamilyActor::new(member_id, Role::Guest, &[]);
 
         for row in DEBT_ROUTE_POLICIES {
@@ -1286,9 +1326,21 @@ mod tests {
             assert!(policy.is_satisfied_by(member));
             assert!(!policy.is_satisfied_by(child));
             assert!(!policy.is_satisfied_by(guest_none));
+            assert!(!policy.is_satisfied_by(guest_rec_any_only));
 
             let is_read = row.method == "GET" || row.path == "/loans/repayment-plan/generate";
+            let is_payment_write = row.method == "POST"
+                && (row.path == "/loans/{id}/payments"
+                    || row.path == "/loans/{id}/payments/{payment_id}/reverse");
             assert_eq!(policy.is_satisfied_by(guest_view), is_read);
+            assert_eq!(
+                policy.is_satisfied_by(guest_view_rec_any),
+                is_read || is_payment_write
+            );
+            assert_eq!(
+                policy.is_satisfied_by(guest_view_rec_own),
+                is_read || is_payment_write
+            );
         }
     }
 }

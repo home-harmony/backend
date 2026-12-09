@@ -7,21 +7,29 @@ use uuid::Uuid;
 
 use domain::{
     debt::{
-        AnnualInterestRate, LenderName, Loan, LoanKindName, LoanName, LoanParams, LoanRepository,
-        LoanStatus, LoanWithKind,
+        AnnualInterestRate, LenderName, Loan, LoanKindName, LoanName, LoanParams, LoanPayment,
+        LoanPaymentIdempotencyPayload, LoanPaymentListFilter, LoanRepository, LoanStatus,
+        LoanWithKind, PendingLedgerizationPayment, RecordLoanPaymentOutcome,
     },
     errors::DomainError,
     events::DomainEvent,
+    ledger::AccountAccess,
     shared_kernel::{
-        CurrencyCode, FamilyId, LoanId, LoanKindId, NonNegativeMoney, PositiveMoney, Updated,
+        AccountId, CurrencyCode, FamilyId, LoanId, LoanKindId, LoanPaymentId, NonNegativeMoney,
+        PositiveMoney, TransactionId, Updated,
     },
+};
+
+use super::loan_payment_sql::{
+    RecordPaymentAttempt, attempt_link_payment_transaction, attempt_record_payment,
+    fetch_payments_keyset, fetch_pending_ledgerization,
 };
 
 const FIND_BY_ID_SQL: &str = "\
     SELECT l.id, l.family_id, l.name, l.lender, l.loan_kind_id, lk.name AS loan_kind_name, \
            l.principal_value, l.principal_currency, l.balance_value, l.balance_currency, \
            l.annual_interest_rate, l.monthly_payment_value, l.monthly_payment_curr, \
-           l.next_payment_date, l.opened_at, l.expected_payoff_date, l.status, \
+           l.next_payment_date, l.payment_due_day, l.opened_at, l.expected_payoff_date, l.status, \
            l.created_at, l.deleted_at \
     FROM debt_loans l \
     JOIN debt_loan_kinds lk ON lk.id = l.loan_kind_id \
@@ -31,7 +39,7 @@ const LIST_ALL_SQL: &str = "\
     SELECT l.id, l.family_id, l.name, l.lender, l.loan_kind_id, lk.name AS loan_kind_name, \
            l.principal_value, l.principal_currency, l.balance_value, l.balance_currency, \
            l.annual_interest_rate, l.monthly_payment_value, l.monthly_payment_curr, \
-           l.next_payment_date, l.opened_at, l.expected_payoff_date, l.status, \
+           l.next_payment_date, l.payment_due_day, l.opened_at, l.expected_payoff_date, l.status, \
            l.created_at, l.deleted_at \
     FROM debt_loans l \
     JOIN debt_loan_kinds lk ON lk.id = l.loan_kind_id \
@@ -42,18 +50,18 @@ const LIST_ACTIVE_SQL: &str = "\
     SELECT l.id, l.family_id, l.name, l.lender, l.loan_kind_id, lk.name AS loan_kind_name, \
            l.principal_value, l.principal_currency, l.balance_value, l.balance_currency, \
            l.annual_interest_rate, l.monthly_payment_value, l.monthly_payment_curr, \
-           l.next_payment_date, l.opened_at, l.expected_payoff_date, l.status, \
+           l.next_payment_date, l.payment_due_day, l.opened_at, l.expected_payoff_date, l.status, \
            l.created_at, l.deleted_at \
     FROM debt_loans l \
     JOIN debt_loan_kinds lk ON lk.id = l.loan_kind_id \
     WHERE l.family_id = $1 AND l.deleted_at IS NULL \
     ORDER BY l.created_at ASC, l.id ASC";
 
-const SELECT_FOR_UPDATE_SQL: &str = "\
+pub(super) const SELECT_FOR_UPDATE_SQL: &str = "\
     SELECT id, family_id, name, lender, loan_kind_id, \
            principal_value, principal_currency, balance_value, balance_currency, \
            annual_interest_rate, monthly_payment_value, monthly_payment_curr, \
-           next_payment_date, opened_at, expected_payoff_date, status, \
+           next_payment_date, payment_due_day, opened_at, expected_payoff_date, status, \
            created_at, deleted_at \
     FROM debt_loans \
     WHERE family_id = $1 AND id = $2 \
@@ -82,6 +90,7 @@ struct LoanWithKindRow {
     monthly_payment_value: Decimal,
     monthly_payment_curr: String,
     next_payment_date: NaiveDate,
+    payment_due_day: i16,
     opened_at: NaiveDate,
     expected_payoff_date: Option<NaiveDate>,
     status: String,
@@ -90,7 +99,7 @@ struct LoanWithKindRow {
 }
 
 #[derive(sqlx::FromRow)]
-struct LoanRow {
+pub(super) struct LoanRow {
     id: Uuid,
     family_id: Uuid,
     name: String,
@@ -104,6 +113,7 @@ struct LoanRow {
     monthly_payment_value: Decimal,
     monthly_payment_curr: String,
     next_payment_date: NaiveDate,
+    payment_due_day: i16,
     opened_at: NaiveDate,
     expected_payoff_date: Option<NaiveDate>,
     status: String,
@@ -111,9 +121,10 @@ struct LoanRow {
     deleted_at: Option<DateTime<Utc>>,
 }
 
-enum TxFailure {
+pub(super) enum TxFailure {
     Db(sqlx::Error),
     Domain(DomainError),
+    UniqueViolation(sqlx::Error),
 }
 
 impl DsqlLoanRepository {
@@ -222,6 +233,64 @@ impl LoanRepository for DsqlLoanRepository {
         .await
         .map_err(|err| internal_err("Failed to update Loan aggregate", err))?
     }
+
+    async fn record_payment<F>(
+        &self,
+        family_id: FamilyId,
+        loan_id: LoanId,
+        source_account_id: AccountId,
+        idempotency_key: Uuid,
+        expected: &LoanPaymentIdempotencyPayload,
+        op: F,
+    ) -> Result<(RecordLoanPaymentOutcome, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(&mut Loan, &AccountAccess) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>
+            + Send
+            + Sync,
+    {
+        let attempt = RecordPaymentAttempt {
+            family_id,
+            loan_id,
+            source_account_id,
+            idempotency_key,
+            expected,
+        };
+        retry_on_occ(&self.occ_config, || {
+            attempt_record_payment(&self.pool, &attempt, &op)
+        })
+        .await
+        .map_err(|err| internal_err("Failed to record LoanPayment", err))?
+    }
+
+    async fn list_payments_keyset(
+        &self,
+        family_id: FamilyId,
+        loan_id: LoanId,
+        filter: &LoanPaymentListFilter,
+    ) -> Result<Vec<LoanPayment>, DomainError> {
+        fetch_payments_keyset(&self.pool, family_id, loan_id, filter).await
+    }
+
+    async fn link_payment_transaction(
+        &self,
+        family_id: FamilyId,
+        payment_id: LoanPaymentId,
+        transaction_id: TransactionId,
+    ) -> Result<(), DomainError> {
+        retry_on_occ(&self.occ_config, || {
+            attempt_link_payment_transaction(&self.pool, family_id, payment_id, transaction_id)
+        })
+        .await
+        .map_err(|err| internal_err("Failed to link transaction to LoanPayment", err))
+    }
+
+    async fn find_pending_ledgerization(
+        &self,
+        created_before: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<Vec<PendingLedgerizationPayment>, DomainError> {
+        fetch_pending_ledgerization(&self.pool, created_before, limit).await
+    }
 }
 
 fn reconstitute_loan_with_kind(row: LoanWithKindRow) -> Result<LoanWithKind, DomainError> {
@@ -241,6 +310,7 @@ fn reconstitute_loan_with_kind(row: LoanWithKindRow) -> Result<LoanWithKind, Dom
         monthly_payment_value: row.monthly_payment_value,
         monthly_payment_curr: row.monthly_payment_curr,
         next_payment_date: row.next_payment_date,
+        payment_due_day: row.payment_due_day,
         opened_at: row.opened_at,
         expected_payoff_date: row.expected_payoff_date,
         status: row.status,
@@ -253,7 +323,16 @@ fn reconstitute_loan_with_kind(row: LoanWithKindRow) -> Result<LoanWithKind, Dom
     })
 }
 
-fn reconstitute_loan(row: LoanRow) -> Result<Loan, DomainError> {
+type LoanScalars = (
+    PositiveMoney,
+    NonNegativeMoney,
+    PositiveMoney,
+    AnnualInterestRate,
+    LoanStatus,
+    u8,
+);
+
+fn parse_loan_scalars(row: &LoanRow) -> Result<LoanScalars, DomainError> {
     let principal = parse_positive(row.principal_value, &row.principal_currency, "principal")?;
     let current_balance = parse_non_negative(row.balance_value, &row.balance_currency, "balance")?;
     let monthly_payment = parse_positive(
@@ -265,6 +344,20 @@ fn reconstitute_loan(row: LoanRow) -> Result<Loan, DomainError> {
         .map_err(|err| internal_err("Invalid persisted loan interest rate", err))?;
     let status = LoanStatus::try_from(row.status.as_str())
         .map_err(|err| internal_err("Invalid persisted loan status", err))?;
+    let payment_due_day = parse_due_day(row.payment_due_day)?;
+    Ok((
+        principal,
+        current_balance,
+        monthly_payment,
+        rate,
+        status,
+        payment_due_day,
+    ))
+}
+
+pub(super) fn reconstitute_loan(row: LoanRow) -> Result<Loan, DomainError> {
+    let (principal, current_balance, monthly_payment, rate, status, payment_due_day) =
+        parse_loan_scalars(&row)?;
 
     Ok(Loan::reconstitute(LoanParams {
         id: LoanId::try_from_uuid(row.id)
@@ -285,6 +378,7 @@ fn reconstitute_loan(row: LoanRow) -> Result<Loan, DomainError> {
         annual_interest_rate: rate,
         monthly_payment,
         next_payment_date: row.next_payment_date,
+        payment_due_day,
         opened_at: row.opened_at,
         expected_payoff_date: row.expected_payoff_date,
         status,
@@ -293,7 +387,17 @@ fn reconstitute_loan(row: LoanRow) -> Result<Loan, DomainError> {
     }))
 }
 
-fn parse_positive(
+fn parse_due_day(raw: i16) -> Result<u8, DomainError> {
+    if !(1..=31).contains(&raw) {
+        return Err(internal_err(
+            "Invalid persisted payment_due_day",
+            format!("expected 1..=31, got {raw}"),
+        ));
+    }
+    u8::try_from(raw).map_err(|err| internal_err("Invalid persisted payment_due_day", err))
+}
+
+pub(super) fn parse_positive(
     amount: Decimal,
     raw_currency: &str,
     field: &'static str,
@@ -308,7 +412,7 @@ fn parse_positive(
     })
 }
 
-fn parse_non_negative(
+pub(super) fn parse_non_negative(
     amount: Decimal,
     raw_currency: &str,
     field: &'static str,
@@ -334,12 +438,13 @@ async fn insert_loan_row(conn: &mut PgConnection, loan: &Loan) -> Result<(), TxF
             id, family_id, name, lender, loan_kind_id, linked_account_id, \
             principal_value, principal_currency, balance_value, balance_currency, \
             annual_interest_rate, monthly_payment_value, monthly_payment_curr, \
-            next_payment_date, opened_at, expected_payoff_date, status, created_at, deleted_at \
+            next_payment_date, payment_due_day, opened_at, expected_payoff_date, status, \
+            created_at, deleted_at \
          ) VALUES ( \
             $1, $2, $3, $4, $5, NULL, \
             $6, $7, $8, $9, \
             $10, $11, $12, \
-            $13, $14, $15, $16, $17, $18 \
+            $13, $14, $15, $16, $17, $18, $19 \
          )",
     )
     .bind(loan.id().into_inner())
@@ -355,6 +460,7 @@ async fn insert_loan_row(conn: &mut PgConnection, loan: &Loan) -> Result<(), TxF
     .bind(loan.monthly_payment().amount())
     .bind(loan.monthly_payment().currency().as_str())
     .bind(loan.next_payment_date())
+    .bind(i16::from(loan.payment_due_day()))
     .bind(loan.opened_at())
     .bind(loan.expected_payoff_date())
     .bind(loan.status().as_str())
@@ -401,7 +507,7 @@ where
     Ok(Updated { value, events })
 }
 
-async fn update_loan_row(
+pub(super) async fn update_loan_row(
     conn: &mut PgConnection,
     family_id: FamilyId,
     loan: &Loan,
@@ -410,7 +516,8 @@ async fn update_loan_row(
         "UPDATE debt_loans \
          SET name = $3, lender = $4, loan_kind_id = $5, balance_value = $6, balance_currency = $7, \
              annual_interest_rate = $8, monthly_payment_value = $9, monthly_payment_curr = $10, \
-             next_payment_date = $11, expected_payoff_date = $12, status = $13, deleted_at = $14 \
+             next_payment_date = $11, payment_due_day = $12, expected_payoff_date = $13, \
+             status = $14, deleted_at = $15 \
          WHERE family_id = $1 AND id = $2",
     )
     .bind(family_id.into_inner())
@@ -424,6 +531,7 @@ async fn update_loan_row(
     .bind(loan.monthly_payment().amount())
     .bind(loan.monthly_payment().currency().as_str())
     .bind(loan.next_payment_date())
+    .bind(i16::from(loan.payment_due_day()))
     .bind(loan.expected_payoff_date())
     .bind(loan.status().as_str())
     .bind(loan.deleted_at())
@@ -451,11 +559,11 @@ async fn finish_tx<T>(
             tx.rollback().await?;
             Ok(Err(err))
         }
-        Err(TxFailure::Db(err)) => Err(err),
+        Err(TxFailure::Db(err) | TxFailure::UniqueViolation(err)) => Err(err),
     }
 }
 
-fn internal_err(context: &'static str, err: impl std::fmt::Display) -> DomainError {
+pub(super) fn internal_err(context: &'static str, err: impl std::fmt::Display) -> DomainError {
     DomainError::Internal {
         message: format!("{context}: {err}"),
     }
@@ -482,6 +590,7 @@ mod tests {
             monthly_payment_value: Decimal::new(25_000, 2),
             monthly_payment_curr: "EUR".to_owned(),
             next_payment_date: date,
+            payment_due_day: 15,
             opened_at: date,
             expected_payoff_date: None,
             status: "active".to_owned(),
@@ -531,5 +640,14 @@ mod tests {
             reconstitute_loan(bad_rate),
             Err(DomainError::Internal { .. })
         ));
+
+        for invalid_day in [0_i16, 32_i16] {
+            let mut bad_day = valid_row();
+            bad_day.payment_due_day = invalid_day;
+            assert!(matches!(
+                reconstitute_loan(bad_day),
+                Err(DomainError::Internal { .. })
+            ));
+        }
     }
 }

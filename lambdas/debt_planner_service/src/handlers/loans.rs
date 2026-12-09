@@ -20,12 +20,13 @@ use domain::{
     shared_kernel::{EventPublisher, LoanId, LoanKindId},
 };
 
-use super::{
-    parse_non_negative_money, parse_path_loan_id, parse_positive_money, publish_best_effort,
-};
+use super::{parse_path_loan_id, parse_positive_money, publish_best_effort};
 use crate::{
     app_state::AppState,
-    dto::{CreateLoanRequest, ListLoansQuery, ListLoansResponse, LoanResponse, UpdateLoanRequest},
+    dto::{
+        CreateLoanRequest, ListLoansQuery, ListLoansResponse, LoanDetailResponse, LoanResponse,
+        UpdateLoanRequest,
+    },
 };
 
 /// `GET /loans` — lists family loans (`ViewLoans`).
@@ -158,13 +159,13 @@ async fn get_loan_workflow<L: LoanRepository>(
     repo: &L,
     claims: &AuthClaims,
     loan_id: LoanId,
-) -> Result<LoanResponse, DomainError> {
+) -> Result<LoanDetailResponse, DomainError> {
     let pair = repo
         .find_by_id(claims.family_id, loan_id)
         .await?
         .ok_or(DomainError::LoanNotFound { loan_id })?;
     pair.loan.ensure_active()?;
-    Ok(LoanResponse::from_with_kind(&pair))
+    LoanDetailResponse::from_with_kind(&pair)
 }
 
 async fn create_loan_workflow<K, L, M, P>(
@@ -252,7 +253,7 @@ fn build_register_params(
         name: LoanName::try_new(req.name)?,
         lender: req.lender.map(LenderName::try_new).transpose()?,
         principal: parse_positive_money(&req.principal, "principal")?,
-        current_balance: parse_non_negative_money(&req.current_balance, "current_balance")?,
+        current_balance: parse_positive_money(&req.current_balance, "current_balance")?,
         annual_interest_rate: AnnualInterestRate::from_percent_str(
             &req.annual_interest_rate_percent,
         )?,

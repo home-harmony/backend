@@ -1,0 +1,772 @@
+//! Layer 2a integration & offline SQS/sweep tests for `debt_events` (`LN-21`, `LN-48`).
+//!
+//! Run offline unit tests:
+//! `cargo test -p debt_planner_service --test debt_events_pg`
+//! Run Docker PG16 tests:
+//! `cargo test -p debt_planner_service --test debt_events_pg -- --ignored`
+
+use std::collections::BTreeSet;
+
+use anyhow::{Context, Result};
+use aws_lambda_events::event::sqs::{SqsBatchResponse, SqsEvent, SqsMessage};
+use chrono::{DateTime, Duration, NaiveDate, SubsecRound, Utc};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use testcontainers_modules::{
+    postgres::Postgres,
+    testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner},
+};
+use uuid::Uuid;
+
+use debt_planner_service::events::{
+    DebtEventConsumer, JobKind, Ports, ScheduledJob, WorkerInput, handle, handle_sqs_batch,
+    parse_input, run_reconciliation_sweep,
+};
+use domain::{
+    accounts::{
+        AccountKind, AccountName, AccountSnapshotRepository, PaymentAccount,
+        PaymentAccountRepository, RegisterAccountParams, derive_current_balance,
+    },
+    debt::{
+        AnnualInterestRate, LenderName, Loan, LoanKind, LoanKindRepository, LoanName,
+        LoanPaymentIdempotencyPayload, LoanPaymentListFilter, LoanRepository,
+        PendingLedgerizationPayment, RecordLoanPaymentOutcome, RecordLoanPaymentParams,
+        RegisterLoanParams,
+    },
+    errors::DomainError,
+    events::DomainEvent,
+    family::{Family, FamilyName, FamilyRepository, MemberDisplayName},
+    ledger::AccountAccess,
+    shared_kernel::{
+        AccountId, CurrencyCode, FamilyActor, FamilyId, LoanId, LoanKindId, LoanPaymentId,
+        MemberId, NonNegativeMoney, PositiveMoney, Role, SignedMoney, TransactionId, UserId,
+    },
+};
+use infrastructure::{
+    db::{
+        migrations::run_postgres_migrations,
+        seed::{SYSTEM_LOAN_KINDS, seed_system_loan_kinds},
+    },
+    events::SpyPublisher,
+    repositories::{
+        DsqlAccountSnapshotRepository, DsqlFamilyRepository, DsqlLoanKindRepository,
+        DsqlLoanRepository, DsqlPaymentAccountRepository, DsqlTransactionRepository,
+    },
+};
+
+struct EmptyLoanRepo {
+    fail_link: bool,
+}
+
+impl LoanRepository for EmptyLoanRepo {
+    async fn find_by_id(
+        &self,
+        _family_id: FamilyId,
+        _loan_id: LoanId,
+    ) -> Result<Option<domain::debt::LoanWithKind>, DomainError> {
+        Ok(None)
+    }
+
+    async fn list_for_family(
+        &self,
+        _family_id: FamilyId,
+        _include_deleted: bool,
+    ) -> Result<Vec<domain::debt::LoanWithKind>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    async fn insert_new(&self, _loan: &Loan) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    async fn update<T, F>(
+        &self,
+        _family_id: FamilyId,
+        loan_id: LoanId,
+        _op: F,
+    ) -> Result<domain::shared_kernel::Updated<T>, DomainError>
+    where
+        T: Send,
+        F: Fn(&mut Loan) -> Result<(T, Vec<DomainEvent>), DomainError> + Send + Sync,
+    {
+        Err(DomainError::LoanNotFound { loan_id })
+    }
+
+    async fn record_payment<F>(
+        &self,
+        _family_id: FamilyId,
+        loan_id: LoanId,
+        _source_account_id: AccountId,
+        _idempotency_key: Uuid,
+        _expected: &LoanPaymentIdempotencyPayload,
+        _op: F,
+    ) -> Result<(RecordLoanPaymentOutcome, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(
+                &mut Loan,
+                &AccountAccess,
+            ) -> Result<(domain::debt::LoanPayment, Vec<DomainEvent>), DomainError>
+            + Send
+            + Sync,
+    {
+        Err(DomainError::LoanNotFound { loan_id })
+    }
+
+    async fn list_payments_keyset(
+        &self,
+        _family_id: FamilyId,
+        _loan_id: LoanId,
+        _filter: &LoanPaymentListFilter,
+    ) -> Result<Vec<domain::debt::LoanPayment>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    async fn link_payment_transaction(
+        &self,
+        _family_id: FamilyId,
+        _payment_id: LoanPaymentId,
+        _transaction_id: TransactionId,
+    ) -> Result<(), DomainError> {
+        if self.fail_link {
+            return Err(DomainError::Internal {
+                message: "simulated link failure".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn find_pending_ledgerization(
+        &self,
+        _created_before: DateTime<Utc>,
+        _limit: u32,
+    ) -> Result<Vec<PendingLedgerizationPayment>, DomainError> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn parse_input_routes_scheduled_job_vs_sqs_batch() {
+    let job_input = parse_input(json!({ "job": "reconciliation_sweep" })).unwrap();
+    assert!(matches!(
+        job_input,
+        WorkerInput::Job(ScheduledJob {
+            job: JobKind::ReconciliationSweep
+        })
+    ));
+
+    let sqs_input = parse_input(json!({ "Records": [] })).unwrap();
+    assert!(matches!(sqs_input, WorkerInput::Sqs(_)));
+}
+
+#[tokio::test]
+async fn debt_events_acknowledges_unrelated_events_and_reports_malformed_or_link_failures() {
+    let ok_repo = EmptyLoanRepo { fail_link: false };
+    let consumer = DebtEventConsumer { loans: &ok_repo };
+    let unrelated = DomainEvent::LoanPaidOff {
+        family_id: FamilyId::new_v4(),
+        loan_id: LoanId::new_v4(),
+        occurred_at: Utc::now(),
+    };
+    assert!(consumer.handle_event(&unrelated).await.is_ok());
+
+    let sqs = sqs_event(vec![
+        sqs_record("ok-unrelated", &eventbridge_envelope(&unrelated)),
+        sqs_record("bad-json", "not-json"),
+    ]);
+    let res = handle_sqs_batch(&ok_repo, &sqs).await;
+    let failed: Vec<&str> = res
+        .batch_item_failures
+        .iter()
+        .map(|item| item.item_identifier.as_str())
+        .collect();
+    assert_eq!(failed, vec!["bad-json"]);
+
+    let failing_repo = EmptyLoanRepo { fail_link: true };
+    let ledgerized = DomainEvent::LoanPaymentLedgerized {
+        family_id: FamilyId::new_v4(),
+        payment_id: LoanPaymentId::now_v7(),
+        transaction_id: TransactionId::now_v7(),
+        occurred_at: Utc::now(),
+    };
+    let link_sqs = sqs_event(vec![
+        sqs_record("ok-unrelated", &eventbridge_envelope(&unrelated)),
+        sqs_record("link-fail", &eventbridge_envelope(&ledgerized)),
+    ]);
+    let fail_res = handle_sqs_batch(&failing_repo, &link_sqs).await;
+    let link_failed: Vec<&str> = fail_res
+        .batch_item_failures
+        .iter()
+        .map(|item| item.item_identifier.as_str())
+        .collect();
+    assert_eq!(link_failed, vec!["link-fail"]);
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p debt_planner_service --test debt_events_pg -- --ignored)"]
+async fn ln_48_debt_events_links_transaction_idempotently_and_keeps_first_link() -> Result<()> {
+    let (_container, pool) = start_migrated_postgres().await?;
+    let fam_repo = DsqlFamilyRepository::new(pool.clone());
+    let kind_repo = DsqlLoanKindRepository::new(pool.clone());
+    let acct_repo = DsqlPaymentAccountRepository::new(pool.clone());
+    let loan_repo = DsqlLoanRepository::new(pool.clone());
+    let tx_repo = DsqlTransactionRepository::new(pool.clone());
+
+    let (family_id, owner) = seed_family(&fam_repo, "Link Test Family").await?;
+    let kind = system_mortgage(&kind_repo, family_id).await?;
+    let account = seed_eur_account(&acct_repo, family_id, owner, "Checking", 100_000).await?;
+    let loan = seed_loan(&loan_repo, family_id, owner, &kind, "Mortgage").await?;
+
+    let (payment, events) = record_eur_payment(
+        &loan_repo,
+        family_id,
+        loan.id(),
+        owner,
+        account.id(),
+        NaiveDate::from_ymd_opt(2026, 12, 10).context("valid date")?,
+        25_000,
+        24_000,
+        1_000,
+    )
+    .await?;
+    assert!(payment.linked_transaction_id().is_none());
+    assert_eq!(payment.ledger_status(), "pending");
+
+    let recorded_event = events
+        .into_iter()
+        .find(|e| matches!(e, DomainEvent::LoanPaymentRecorded { .. }))
+        .context("LoanPaymentRecorded emitted")?;
+    let ledger_spy = SpyPublisher::new();
+    let ledger_sqs = sqs_event(vec![sqs_record(
+        "to-ledger",
+        &eventbridge_envelope(&recorded_event),
+    )]);
+    let ledger_res =
+        ledger_service::events::handle_sqs_batch(&tx_repo, &ledger_spy, &ledger_sqs, Utc::now())
+            .await;
+    assert!(ledger_res.batch_item_failures.is_empty());
+
+    let ledgerized_t1 = ledger_spy
+        .events()
+        .await
+        .into_iter()
+        .find(|e| matches!(e, DomainEvent::LoanPaymentLedgerized { .. }))
+        .context("LoanPaymentLedgerized emitted")?;
+    let t1 = match ledgerized_t1 {
+        DomainEvent::LoanPaymentLedgerized { transaction_id, .. } => transaction_id,
+        _ => unreachable!(),
+    };
+    let t2 = TransactionId::now_v7();
+    let ledgerized_t2 = DomainEvent::LoanPaymentLedgerized {
+        family_id,
+        payment_id: payment.id(),
+        transaction_id: t2,
+        occurred_at: Utc::now().trunc_subsecs(6),
+    };
+
+    for (idx, event) in [&ledgerized_t1, &ledgerized_t1, &ledgerized_t2]
+        .into_iter()
+        .enumerate()
+    {
+        let sqs = sqs_event(vec![sqs_record(
+            &format!("debt-msg-{idx}"),
+            &eventbridge_envelope(event),
+        )]);
+        let batch_res = handle_sqs_batch(&loan_repo, &sqs).await;
+        assert!(
+            batch_res.batch_item_failures.is_empty(),
+            "LN-48: delivery {idx} must be acknowledged"
+        );
+    }
+
+    let payments = loan_repo
+        .list_payments_keyset(
+            family_id,
+            loan.id(),
+            &LoanPaymentListFilter {
+                cursor: None,
+                fetch_limit: 10,
+            },
+        )
+        .await?;
+    assert_eq!(payments.len(), 1);
+    assert_eq!(payments[0].linked_transaction_id(), Some(t1));
+    assert_eq!(payments[0].ledger_status(), "ledgerized");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p debt_planner_service --test debt_events_pg -- --ignored)"]
+async fn ln_21_reconciliation_sweep_republishes_eligible_pending_and_counts_stale() -> Result<()> {
+    let (_container, pool) = start_migrated_postgres().await?;
+    let fam_repo = DsqlFamilyRepository::new(pool.clone());
+    let kind_repo = DsqlLoanKindRepository::new(pool.clone());
+    let acct_repo = DsqlPaymentAccountRepository::new(pool.clone());
+    let loan_repo = DsqlLoanRepository::new(pool.clone());
+    let tx_repo = DsqlTransactionRepository::new(pool.clone());
+
+    let (family_id, owner) = seed_family(&fam_repo, "Sweep Test Family").await?;
+    let kind = system_mortgage(&kind_repo, family_id).await?;
+    let account = seed_eur_account(&acct_repo, family_id, owner, "Checking", 500_000).await?;
+    let loan = seed_loan(&loan_repo, family_id, owner, &kind, "Auto Loan").await?;
+    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).context("valid date")?;
+
+    let (p1, _) = record_eur_payment(
+        &loan_repo,
+        family_id,
+        loan.id(),
+        owner,
+        account.id(),
+        paid_at,
+        10_000,
+        9_000,
+        1_000,
+    )
+    .await?;
+    let (p2, _) = record_eur_payment(
+        &loan_repo,
+        family_id,
+        loan.id(),
+        owner,
+        account.id(),
+        paid_at,
+        10_000,
+        9_000,
+        1_000,
+    )
+    .await?;
+    let (p3, p3_events) = record_eur_payment(
+        &loan_repo,
+        family_id,
+        loan.id(),
+        owner,
+        account.id(),
+        paid_at,
+        10_000,
+        9_000,
+        1_000,
+    )
+    .await?;
+    let (p4, _) = record_eur_payment(
+        &loan_repo,
+        family_id,
+        loan.id(),
+        owner,
+        account.id(),
+        paid_at,
+        10_000,
+        9_000,
+        1_000,
+    )
+    .await?;
+    let (p5, _) = record_eur_payment(
+        &loan_repo,
+        family_id,
+        loan.id(),
+        owner,
+        account.id(),
+        paid_at,
+        10_000,
+        9_000,
+        1_000,
+    )
+    .await?;
+
+    // Ledgerize & link P3 so the sweep skips linked rows even when old.
+    let p3_recorded = p3_events
+        .into_iter()
+        .find(|e| matches!(e, DomainEvent::LoanPaymentRecorded { .. }))
+        .context("P3 event")?;
+    let ledger_spy = SpyPublisher::new();
+    let _ = ledger_service::events::handle_sqs_batch(
+        &tx_repo,
+        &ledger_spy,
+        &sqs_event(vec![sqs_record(
+            "p3-rec",
+            &eventbridge_envelope(&p3_recorded),
+        )]),
+        Utc::now(),
+    )
+    .await;
+    let p3_ledgerized = ledger_spy
+        .events()
+        .await
+        .into_iter()
+        .find(|e| matches!(e, DomainEvent::LoanPaymentLedgerized { .. }))
+        .context("P3 ledgerized")?;
+    let _ = handle_sqs_batch(
+        &loan_repo,
+        &sqs_event(vec![sqs_record(
+            "p3-link",
+            &eventbridge_envelope(&p3_ledgerized),
+        )]),
+    )
+    .await;
+
+    let now = Utc::now().trunc_subsecs(6);
+    set_payment_created_at(&pool, p1.id(), now - Duration::minutes(11)).await?;
+    set_payment_created_at(&pool, p2.id(), now - Duration::minutes(5)).await?;
+    set_payment_created_at(&pool, p3.id(), now - Duration::minutes(60)).await?;
+    set_payment_created_at(&pool, p4.id(), now - Duration::minutes(11)).await?;
+    set_payment_reversed(
+        &pool,
+        p4.id(),
+        now - Duration::minutes(2),
+        owner.member_id(),
+    )
+    .await?;
+    set_payment_created_at(&pool, p5.id(), now - Duration::minutes(65)).await?;
+
+    let sweep_spy = SpyPublisher::new();
+    let report = run_reconciliation_sweep(&loan_repo, &sweep_spy, now).await?;
+
+    let actual_ids: BTreeSet<LoanPaymentId> =
+        report.republished_payment_ids.iter().copied().collect();
+    let expected_ids: BTreeSet<LoanPaymentId> = [p1.id(), p4.id(), p5.id()].into_iter().collect();
+    assert_eq!(
+        actual_ids, expected_ids,
+        "LN-21: sweep selects only >=10m unlinked rows (including reversed)"
+    );
+    assert_eq!(report.pending_count, 3);
+    assert_eq!(report.stale_count, 1, "LN-21: only P5 is > 1h stale");
+
+    let republished = sweep_spy.events().await;
+    assert_eq!(republished.len(), 3);
+    let published_ids: BTreeSet<LoanPaymentId> = republished
+        .iter()
+        .filter_map(|e| match e {
+            DomainEvent::LoanPaymentRecorded {
+                payment_id,
+                loan_name,
+                ..
+            } => {
+                assert_eq!(loan_name.as_str(), "Auto Loan");
+                Some(*payment_id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(published_ids, expected_ids);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p debt_planner_service --test debt_events_pg -- --ignored)"]
+async fn end_to_end_loan_payment_ledgerization_and_lost_publish_sweep_updates_account_balance()
+-> Result<()> {
+    let (_container, pool) = start_migrated_postgres().await?;
+    let fam_repo = DsqlFamilyRepository::new(pool.clone());
+    let kind_repo = DsqlLoanKindRepository::new(pool.clone());
+    let acct_repo = DsqlPaymentAccountRepository::new(pool.clone());
+    let snap_repo = DsqlAccountSnapshotRepository::new(pool.clone());
+    let loan_repo = DsqlLoanRepository::new(pool.clone());
+    let tx_repo = DsqlTransactionRepository::new(pool.clone());
+
+    let (family_id, owner) = seed_family(&fam_repo, "E2E Choreography Family").await?;
+    let kind = system_mortgage(&kind_repo, family_id).await?;
+    let account = seed_eur_account(&acct_repo, family_id, owner, "Main Checking", 100_000).await?;
+    let loan = seed_loan(&loan_repo, family_id, owner, &kind, "Home Mortgage").await?;
+
+    // Step 1: Record loan payment in debt context and drop the initial EventBridge publish.
+    let (payment, _dropped_events) = record_eur_payment(
+        &loan_repo,
+        family_id,
+        loan.id(),
+        owner,
+        account.id(),
+        NaiveDate::from_ymd_opt(2026, 12, 10).context("valid date")?,
+        25_000,
+        24_000,
+        1_000,
+    )
+    .await?;
+    assert_eq!(payment.ledger_status(), "pending");
+
+    let initial_inputs = snap_repo
+        .read_balance_inputs(family_id, account.id())
+        .await?;
+    let initial_balance = derive_current_balance(
+        &account,
+        initial_inputs.latest_snapshot.as_ref(),
+        &initial_inputs.movements,
+    )?;
+    assert_eq!(initial_balance.amount(), Decimal::new(100_000, 2));
+
+    // Step 2: Run reconciliation sweep 11 minutes later -> republishes LoanPaymentRecorded.
+    let sweep_now = Utc::now().trunc_subsecs(6) + Duration::minutes(11);
+    let debt_spy = SpyPublisher::new();
+    let debt_ports = Ports {
+        loans: &loan_repo,
+        publisher: &debt_spy,
+    };
+    let sweep_out: Value = handle(
+        &debt_ports,
+        parse_input(json!({ "job": "reconciliation_sweep" }))?,
+        sweep_now,
+    )
+    .await?;
+    assert_eq!(sweep_out["pending_count"], 1);
+    assert_eq!(sweep_out["stale_count"], 0);
+    let recorded_event = debt_spy
+        .events()
+        .await
+        .into_iter()
+        .find(|e| matches!(e, DomainEvent::LoanPaymentRecorded { .. }))
+        .context("sweep republished LoanPaymentRecorded")?;
+
+    // Step 3: ledger_events processes LoanPaymentRecorded -> creates loan_payment row + emits LoanPaymentLedgerized.
+    let ledger_spy = SpyPublisher::new();
+    let ledger_sqs = sqs_event(vec![sqs_record(
+        "sweep-republished",
+        &eventbridge_envelope(&recorded_event),
+    )]);
+    let ledger_res =
+        ledger_service::events::handle_sqs_batch(&tx_repo, &ledger_spy, &ledger_sqs, sweep_now)
+            .await;
+    assert!(ledger_res.batch_item_failures.is_empty());
+
+    let ledgerized_event = ledger_spy
+        .events()
+        .await
+        .into_iter()
+        .find(|e| matches!(e, DomainEvent::LoanPaymentLedgerized { .. }))
+        .context("ledger_events emitted LoanPaymentLedgerized")?;
+    let expected_tx_id = match &ledgerized_event {
+        DomainEvent::LoanPaymentLedgerized { transaction_id, .. } => *transaction_id,
+        _ => unreachable!(),
+    };
+
+    // Step 4: debt_events processes LoanPaymentLedgerized -> links linked_transaction_id.
+    let link_val = handle(
+        &debt_ports,
+        WorkerInput::Sqs(sqs_event(vec![sqs_record(
+            "ledgerized-msg",
+            &eventbridge_envelope(&ledgerized_event),
+        )])),
+        sweep_now,
+    )
+    .await?;
+    let batch_resp: SqsBatchResponse = serde_json::from_value(link_val)?;
+    assert!(batch_resp.batch_item_failures.is_empty());
+
+    let reloaded = loan_repo
+        .list_payments_keyset(
+            family_id,
+            loan.id(),
+            &LoanPaymentListFilter {
+                cursor: None,
+                fetch_limit: 10,
+            },
+        )
+        .await?;
+    assert_eq!(reloaded[0].linked_transaction_id(), Some(expected_tx_id));
+    assert_eq!(reloaded[0].ledger_status(), "ledgerized");
+
+    // Step 5: Derived payment account balance reflects the 250.00 EUR loan payment deduction.
+    let updated_inputs = snap_repo
+        .read_balance_inputs(family_id, account.id())
+        .await?;
+    let updated_balance = derive_current_balance(
+        &account,
+        updated_inputs.latest_snapshot.as_ref(),
+        &updated_inputs.movements,
+    )?;
+    assert_eq!(updated_balance.amount(), Decimal::new(75_000, 2));
+    Ok(())
+}
+
+async fn start_migrated_postgres() -> Result<(ContainerAsync<Postgres>, PgPool)> {
+    let container = Postgres::default().with_tag("16-alpine").start().await?;
+    let host = container.get_host().await?;
+    let port = container.get_host_port_ipv4(5432).await?;
+    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+    let pool = PgPoolOptions::new()
+        .max_connections(6)
+        .connect(&url)
+        .await?;
+    run_postgres_migrations(&pool).await?;
+    seed_system_loan_kinds(&pool).await?;
+    Ok((container, pool))
+}
+
+async fn seed_family(
+    fam_repo: &DsqlFamilyRepository,
+    name: &str,
+) -> Result<(FamilyId, FamilyActor)> {
+    let now = Utc::now().trunc_subsecs(6);
+    let (family, _) = Family::create_at(
+        FamilyName::try_new(name)?,
+        CurrencyCode::try_new("EUR")?,
+        UserId::new_v4(),
+        MemberDisplayName::try_new("Owner")?,
+        now,
+    )?;
+    let owner = FamilyActor::new(family.members()[0].id(), Role::Owner, &[]);
+    let fid = family.id();
+    fam_repo.insert_new(&family).await?;
+    Ok((fid, owner))
+}
+
+async fn system_mortgage(repo: &DsqlLoanKindRepository, fid: FamilyId) -> Result<LoanKind> {
+    let id = LoanKindId::from_uuid_unchecked(SYSTEM_LOAN_KINDS[0].id);
+    repo.find_visible_by_id(fid, id)
+        .await?
+        .context("system kind missing")
+}
+
+async fn seed_eur_account(
+    repo: &DsqlPaymentAccountRepository,
+    family_id: FamilyId,
+    owner: FamilyActor,
+    name: &str,
+    opening_cents: i64,
+) -> Result<PaymentAccount> {
+    let eur = CurrencyCode::try_new("EUR")?;
+    let (account, _) = PaymentAccount::register_at(
+        RegisterAccountParams {
+            family_id,
+            actor: owner,
+            owner_member_id: owner.member_id(),
+            name: AccountName::try_new(name)?,
+            kind: AccountKind::BankAccount,
+            currency: eur.clone(),
+            opening_balance: SignedMoney::new(Decimal::new(opening_cents, 2), eur),
+            credit_limit: None,
+            last_four: None,
+            bank_name: None,
+            color: None,
+            included_in_budget: true,
+        },
+        Utc::now().trunc_subsecs(6),
+    )?;
+    repo.insert_new(&account).await?;
+    Ok(account)
+}
+
+async fn seed_loan(
+    repo: &DsqlLoanRepository,
+    family_id: FamilyId,
+    actor: FamilyActor,
+    kind: &LoanKind,
+    raw_name: &str,
+) -> Result<Loan> {
+    let eur = CurrencyCode::try_new("EUR")?;
+    let date = NaiveDate::from_ymd_opt(2026, 12, 15).context("valid date")?;
+    let params = RegisterLoanParams {
+        family_id,
+        actor,
+        name: LoanName::try_new(raw_name)?,
+        lender: Some(LenderName::try_new("maib")?),
+        principal: PositiveMoney::new(Decimal::new(1_000_000, 2), eur.clone())?,
+        current_balance: PositiveMoney::new(Decimal::new(500_000, 2), eur.clone())?,
+        annual_interest_rate: AnnualInterestRate::from_percent_str("12.00")?,
+        monthly_payment: PositiveMoney::new(Decimal::new(25_000, 2), eur)?,
+        next_payment_date: date,
+        opened_at: date,
+        expected_payoff_date: None,
+    };
+    let (loan, _) = Loan::register_at(params, kind, Utc::now().trunc_subsecs(6))?;
+    repo.insert_new(&loan).await?;
+    Ok(loan)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_eur_payment(
+    repo: &DsqlLoanRepository,
+    family_id: FamilyId,
+    loan_id: LoanId,
+    actor: FamilyActor,
+    source_account_id: AccountId,
+    paid_at: NaiveDate,
+    total_cents: i64,
+    principal_cents: i64,
+    interest_cents: i64,
+) -> Result<(domain::debt::LoanPayment, Vec<DomainEvent>)> {
+    let eur = CurrencyCode::try_new("EUR")?;
+    let amount = PositiveMoney::new(Decimal::new(total_cents, 2), eur.clone())?;
+    let principal_portion = NonNegativeMoney::new(Decimal::new(principal_cents, 2), eur.clone())?;
+    let interest_portion = NonNegativeMoney::new(Decimal::new(interest_cents, 2), eur)?;
+    let idempotency_key = Uuid::new_v4();
+    let expected = LoanPaymentIdempotencyPayload {
+        loan_id,
+        recorded_by: actor.member_id(),
+        source_account_id,
+        paid_at,
+        amount: amount.clone(),
+        principal_portion: principal_portion.clone(),
+        interest_portion: interest_portion.clone(),
+    };
+    let params = RecordLoanPaymentParams {
+        actor,
+        paid_at,
+        amount,
+        principal_portion,
+        interest_portion,
+        idempotency_key,
+    };
+    let (outcome, events) = repo
+        .record_payment(
+            family_id,
+            loan_id,
+            source_account_id,
+            idempotency_key,
+            &expected,
+            move |loan, payer| {
+                loan.record_payment_at(params.clone(), payer, Utc::now().trunc_subsecs(6))
+            },
+        )
+        .await?;
+    let payment = match outcome {
+        RecordLoanPaymentOutcome::Created(p) | RecordLoanPaymentOutcome::Replayed(p) => p,
+    };
+    Ok((payment, events))
+}
+
+async fn set_payment_created_at(
+    pool: &PgPool,
+    payment_id: LoanPaymentId,
+    created_at: DateTime<Utc>,
+) -> Result<()> {
+    sqlx::query("UPDATE debt_loan_payments SET created_at = $2 WHERE id = $1")
+        .bind(payment_id.into_inner())
+        .bind(created_at)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn set_payment_reversed(
+    pool: &PgPool,
+    payment_id: LoanPaymentId,
+    reversed_at: DateTime<Utc>,
+    reversed_by: MemberId,
+) -> Result<()> {
+    sqlx::query("UPDATE debt_loan_payments SET reversed_at = $2, reversed_by = $3 WHERE id = $1")
+        .bind(payment_id.into_inner())
+        .bind(reversed_at)
+        .bind(reversed_by.into_inner())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+fn eventbridge_envelope(event: &DomainEvent) -> String {
+    json!({
+        "detail-type": event.detail_type(),
+        "detail": event,
+    })
+    .to_string()
+}
+
+fn sqs_event(records: Vec<SqsMessage>) -> SqsEvent {
+    let mut event = SqsEvent::default();
+    event.records = records;
+    event
+}
+
+fn sqs_record(message_id: &str, body: &str) -> SqsMessage {
+    let mut msg = SqsMessage::default();
+    msg.message_id = Some(message_id.to_owned());
+    msg.body = Some(body.to_owned());
+    msg
+}

@@ -25,7 +25,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, SubsecRound, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, SubsecRound, TimeDelta, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -43,7 +43,7 @@ use crate::{
     shared_kernel::{
         authz::{FamilyActor, FamilyMemberCapability},
         currency_code::CurrencyCode,
-        ids::{AccountId, CategoryId, FamilyId, MemberId, TransactionId},
+        ids::{AccountId, CategoryId, FamilyId, LoanPaymentId, MemberId, TransactionId},
         money::{PositiveMoney, SignedMoney},
     },
 };
@@ -123,6 +123,19 @@ pub struct RecordTransferParams<'a> {
 
 /// Type alias clarifying intent when calling [`Transaction::record_cash_withdrawal`].
 pub type RecordCashWithdrawalParams<'a> = RecordTransferParams<'a>;
+
+/// Parameters for ledgerizing a committed loan payment as a
+/// [`TransactionKind::LoanPayment`] row (`LD-28`).
+#[derive(Debug, Clone)]
+pub struct RecordLoanPaymentTxParams<'a> {
+    pub family_id: FamilyId,
+    pub payment_id: LoanPaymentId,
+    pub recorded_by: MemberId,
+    pub source_account: &'a AccountAccess,
+    pub paid_at: NaiveDate,
+    pub amount: PositiveMoney,
+    pub description: Option<TransactionDescription>,
+}
 
 /// Parameters for amending an existing active [`Transaction`] via an atomic
 /// `Reversal` + `Corrected` pair (`LD-13`–`LD-15`, `LD-17`).
@@ -355,6 +368,50 @@ impl Transaction {
         now: DateTime<Utc>,
     ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
         record_two_account_movement(params, TransactionKind::CashWithdrawal, true, now)
+    }
+
+    /// Ledgerizes a committed loan payment as a [`TransactionKind::LoanPayment`] row using
+    /// `Utc::now()` as `created_at` (`LD-28`).
+    pub fn record_loan_payment(
+        params: RecordLoanPaymentTxParams<'_>,
+    ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
+        Self::record_loan_payment_at(params, Utc::now())
+    }
+
+    /// Ledgerizes a committed loan payment at an explicit `now` timestamp (`LD-28`).
+    pub fn record_loan_payment_at(
+        params: RecordLoanPaymentTxParams<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
+        ensure_account_active(params.source_account)?;
+        validate_currency(&params.source_account.currency, params.amount.currency())?;
+        let created_at = normalize_timestamp(now);
+        let (transaction, recorded) = build_transaction_with_id(
+            TransactionId::now_v7(),
+            RecordedSpec {
+                family_id: params.family_id,
+                recorded_by: params.recorded_by,
+                kind: TransactionKind::LoanPayment,
+                amount: params.amount,
+                destination_amount: None,
+                source_account_id: Some(params.source_account.account_id),
+                destination_account_id: None,
+                category_id: None,
+                amendment_of_id: None,
+                tags: Vec::new(),
+                description: params.description,
+                occurred_at: loan_payment_occurred_at(params.paid_at),
+                created_at,
+                idempotency_key: params.payment_id.into_inner(),
+            },
+        );
+        let ledgerized = DomainEvent::LoanPaymentLedgerized {
+            family_id: params.family_id,
+            payment_id: params.payment_id,
+            transaction_id: transaction.id,
+            occurred_at: created_at,
+        };
+        Ok((transaction, vec![recorded, ledgerized]))
     }
 
     /// Amends an active, un-amended non-reversal transaction using `Utc::now()` as `created_at`
@@ -621,6 +678,13 @@ impl Transaction {
             && self.description == candidate.description
             && normalize_timestamp(self.occurred_at) == normalize_timestamp(candidate.occurred_at)
     }
+}
+
+/// Maps a payment business date (`NaiveDate`) to the deterministic ledger timestamp
+/// `YYYY-MM-DDT12:00:00Z` used for `TransactionKind::LoanPayment` (`LD-28`).
+#[must_use]
+pub fn loan_payment_occurred_at(paid_at: NaiveDate) -> DateTime<Utc> {
+    (NaiveDateTime::new(paid_at, NaiveTime::MIN) + TimeDelta::hours(12)).and_utc()
 }
 
 /// Deterministically derives an RFC 9562 UUID v8 reversal idempotency key domain-separated

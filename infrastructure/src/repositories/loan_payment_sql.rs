@@ -1,0 +1,610 @@
+//! Aurora DSQL persistence helpers for `LoanPayment` writes and keyset queries.
+
+use chrono::{DateTime, NaiveDate, Utc};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction, types::Decimal};
+use uuid::Uuid;
+
+use domain::{
+    accounts::AccountKind,
+    debt::{
+        Loan, LoanName, LoanPayment, LoanPaymentIdempotencyPayload, LoanPaymentListFilter,
+        LoanPaymentParams, PendingLedgerizationPayment, RecordLoanPaymentOutcome,
+    },
+    errors::DomainError,
+    events::DomainEvent,
+    ledger::AccountAccess,
+    shared_kernel::{
+        AccountId, CurrencyCode, FamilyId, LoanId, LoanPaymentId, MemberId, NonNegativeMoney,
+        PositiveMoney, TransactionId,
+    },
+};
+
+use super::loan_repository::{
+    LoanRow, SELECT_FOR_UPDATE_SQL, TxFailure, internal_err, parse_non_negative, parse_positive,
+    reconstitute_loan, update_loan_row,
+};
+
+const PG_UNIQUE_VIOLATION: &str = "23505";
+const MAX_LIST_FETCH_LIMIT: u32 = 51;
+const MAX_PENDING_SCAN_LIMIT: u32 = 500;
+
+const SELECT_PAYMENT_BY_IDEMPOTENCY_SQL: &str = "\
+    SELECT id, loan_id, family_id, paid_at, amount_value, amount_currency, \
+           principal_portion, interest_portion, remaining_balance, linked_transaction_id, \
+           created_at, idempotency_key, source_account_id, recorded_by, \
+           prev_next_payment_date, reversed_at, reversed_by, reversal_transaction_id \
+    FROM debt_loan_payments \
+    WHERE family_id = $1 AND idempotency_key = $2";
+
+const LOCK_PAYER_ACCOUNT_SQL: &str = "\
+    SELECT id, owner_member_id, kind, currency, deleted_at \
+    FROM payment_accounts \
+    WHERE family_id = $1 AND id = $2 \
+    FOR KEY SHARE";
+
+const INSERT_PAYMENT_SQL: &str = "\
+    INSERT INTO debt_loan_payments ( \
+        id, loan_id, family_id, paid_at, amount_value, amount_currency, \
+        principal_portion, interest_portion, remaining_balance, linked_transaction_id, \
+        created_at, idempotency_key, source_account_id, recorded_by, \
+        prev_next_payment_date, reversed_at, reversed_by, reversal_transaction_id \
+    ) VALUES ( \
+        $1, $2, $3, $4, $5, $6, \
+        $7, $8, $9, $10, \
+        $11, $12, $13, $14, \
+        $15, $16, $17, $18 \
+    )";
+
+const LIST_PAYMENTS_HEAD_SQL: &str = "\
+    SELECT id, loan_id, family_id, paid_at, amount_value, amount_currency, \
+           principal_portion, interest_portion, remaining_balance, linked_transaction_id, \
+           created_at, idempotency_key, source_account_id, recorded_by, \
+           prev_next_payment_date, reversed_at, reversed_by, reversal_transaction_id \
+    FROM debt_loan_payments \
+    WHERE family_id = $1 AND loan_id = $2 \
+    ORDER BY paid_at DESC, id DESC \
+    LIMIT $3";
+
+const LIST_PAYMENTS_AFTER_CURSOR_SQL: &str = "\
+    SELECT id, loan_id, family_id, paid_at, amount_value, amount_currency, \
+           principal_portion, interest_portion, remaining_balance, linked_transaction_id, \
+           created_at, idempotency_key, source_account_id, recorded_by, \
+           prev_next_payment_date, reversed_at, reversed_by, reversal_transaction_id \
+    FROM debt_loan_payments \
+    WHERE family_id = $1 AND loan_id = $2 AND (paid_at, id) < ($3, $4) \
+    ORDER BY paid_at DESC, id DESC \
+    LIMIT $5";
+
+const LINK_PAYMENT_TRANSACTION_SQL: &str = "\
+    UPDATE debt_loan_payments \
+    SET linked_transaction_id = $3 \
+    WHERE family_id = $1 AND id = $2 AND linked_transaction_id IS NULL";
+
+const FIND_PENDING_LEDGERIZATION_SQL: &str = "\
+    SELECT p.id, p.loan_id, p.family_id, p.paid_at, p.amount_value, p.amount_currency, \
+           p.principal_portion, p.interest_portion, p.remaining_balance, p.linked_transaction_id, \
+           p.created_at, p.idempotency_key, p.source_account_id, p.recorded_by, \
+           p.prev_next_payment_date, p.reversed_at, p.reversed_by, p.reversal_transaction_id, \
+           l.name AS loan_name \
+    FROM debt_loan_payments p \
+    JOIN debt_loans l ON l.family_id = p.family_id AND l.id = p.loan_id \
+    WHERE p.linked_transaction_id IS NULL AND p.created_at <= $1 \
+    ORDER BY p.created_at ASC, p.id ASC \
+    LIMIT $2";
+
+pub(super) struct RecordPaymentAttempt<'a> {
+    pub family_id: FamilyId,
+    pub loan_id: LoanId,
+    pub source_account_id: AccountId,
+    pub idempotency_key: Uuid,
+    pub expected: &'a LoanPaymentIdempotencyPayload,
+}
+
+#[derive(sqlx::FromRow)]
+struct LoanPaymentRow {
+    id: Uuid,
+    loan_id: Uuid,
+    family_id: Uuid,
+    paid_at: NaiveDate,
+    amount_value: Decimal,
+    amount_currency: String,
+    principal_portion: Decimal,
+    interest_portion: Decimal,
+    remaining_balance: Decimal,
+    linked_transaction_id: Option<Uuid>,
+    created_at: DateTime<Utc>,
+    idempotency_key: Uuid,
+    source_account_id: Uuid,
+    recorded_by: Uuid,
+    prev_next_payment_date: NaiveDate,
+    reversed_at: Option<DateTime<Utc>>,
+    reversed_by: Option<Uuid>,
+    reversal_transaction_id: Option<Uuid>,
+}
+
+#[derive(sqlx::FromRow)]
+struct PendingLoanPaymentRow {
+    id: Uuid,
+    loan_id: Uuid,
+    family_id: Uuid,
+    paid_at: NaiveDate,
+    amount_value: Decimal,
+    amount_currency: String,
+    principal_portion: Decimal,
+    interest_portion: Decimal,
+    remaining_balance: Decimal,
+    linked_transaction_id: Option<Uuid>,
+    created_at: DateTime<Utc>,
+    idempotency_key: Uuid,
+    source_account_id: Uuid,
+    recorded_by: Uuid,
+    prev_next_payment_date: NaiveDate,
+    reversed_at: Option<DateTime<Utc>>,
+    reversed_by: Option<Uuid>,
+    reversal_transaction_id: Option<Uuid>,
+    loan_name: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct PayerAccountRow {
+    id: Uuid,
+    owner_member_id: Uuid,
+    kind: String,
+    currency: String,
+    deleted_at: Option<DateTime<Utc>>,
+}
+
+pub(super) async fn attempt_record_payment<F>(
+    pool: &PgPool,
+    params: &RecordPaymentAttempt<'_>,
+    op: &F,
+) -> Result<Result<(RecordLoanPaymentOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error>
+where
+    F: Fn(&mut Loan, &AccountAccess) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>,
+{
+    let mut tx = pool.begin().await?;
+    let result = run_record_payment(&mut tx, params, op).await;
+    finish_record_payment_tx(pool, tx, params, result).await
+}
+
+pub(super) async fn fetch_payments_keyset(
+    pool: &PgPool,
+    family_id: FamilyId,
+    loan_id: LoanId,
+    filter: &LoanPaymentListFilter,
+) -> Result<Vec<LoanPayment>, DomainError> {
+    let mut tx = pool
+        .begin_with("BEGIN READ ONLY")
+        .await
+        .map_err(|err| internal_err("Failed to begin read-only loan payments list tx", err))?;
+
+    let fetch_limit = i64::from(filter.fetch_limit.clamp(1, MAX_LIST_FETCH_LIMIT));
+    let rows = match filter.cursor {
+        Some((paid_at, cursor_id)) => {
+            sqlx::query_as::<_, LoanPaymentRow>(LIST_PAYMENTS_AFTER_CURSOR_SQL)
+                .bind(family_id.into_inner())
+                .bind(loan_id.into_inner())
+                .bind(paid_at)
+                .bind(cursor_id.into_inner())
+                .bind(fetch_limit)
+                .fetch_all(&mut *tx)
+                .await
+        }
+        None => {
+            sqlx::query_as::<_, LoanPaymentRow>(LIST_PAYMENTS_HEAD_SQL)
+                .bind(family_id.into_inner())
+                .bind(loan_id.into_inner())
+                .bind(fetch_limit)
+                .fetch_all(&mut *tx)
+                .await
+        }
+    }
+    .map_err(|err| internal_err("Failed to list debt_loan_payments rows", err))?;
+
+    tx.commit()
+        .await
+        .map_err(|err| internal_err("Failed to commit read-only loan payments list tx", err))?;
+
+    rows.into_iter().map(reconstitute_loan_payment).collect()
+}
+
+pub(super) async fn attempt_link_payment_transaction(
+    pool: &PgPool,
+    family_id: FamilyId,
+    payment_id: LoanPaymentId,
+    transaction_id: TransactionId,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(LINK_PAYMENT_TRANSACTION_SQL)
+        .bind(family_id.into_inner())
+        .bind(payment_id.into_inner())
+        .bind(transaction_id.into_inner())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(super) async fn fetch_pending_ledgerization(
+    pool: &PgPool,
+    created_before: DateTime<Utc>,
+    limit: u32,
+) -> Result<Vec<PendingLedgerizationPayment>, DomainError> {
+    let mut tx = pool
+        .begin_with("BEGIN READ ONLY")
+        .await
+        .map_err(|err| internal_err("Failed to begin read-only pending payments tx", err))?;
+
+    let clamped = i64::from(limit.clamp(1, MAX_PENDING_SCAN_LIMIT));
+    let rows = sqlx::query_as::<_, PendingLoanPaymentRow>(FIND_PENDING_LEDGERIZATION_SQL)
+        .bind(created_before)
+        .bind(clamped)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|err| internal_err("Failed to query pending ledgerization payments", err))?;
+
+    tx.commit()
+        .await
+        .map_err(|err| internal_err("Failed to commit read-only pending payments tx", err))?;
+
+    rows.into_iter().map(reconstitute_pending_payment).collect()
+}
+
+async fn run_record_payment<F>(
+    conn: &mut PgConnection,
+    params: &RecordPaymentAttempt<'_>,
+    op: &F,
+) -> Result<(RecordLoanPaymentOutcome, Vec<DomainEvent>), TxFailure>
+where
+    F: Fn(&mut Loan, &AccountAccess) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>,
+{
+    if let Some(row) =
+        fetch_payment_by_idempotency(conn, params.family_id, params.idempotency_key).await?
+    {
+        let existing = reconstitute_loan_payment(row)?;
+        existing.verify_idempotent_replay(params.expected)?;
+        return Ok((RecordLoanPaymentOutcome::Replayed(existing), Vec::new()));
+    }
+
+    let mut loan = lock_loan(conn, params.family_id, params.loan_id).await?;
+    let payer_account =
+        lock_payer_account(conn, params.family_id, params.source_account_id).await?;
+    let (payment, events) = op(&mut loan, &payer_account)?;
+    update_loan_row(conn, params.family_id, &loan).await?;
+    insert_payment_row(conn, &payment).await?;
+    Ok((RecordLoanPaymentOutcome::Created(payment), events))
+}
+
+async fn lock_loan(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    loan_id: LoanId,
+) -> Result<Loan, TxFailure> {
+    let row = sqlx::query_as::<_, LoanRow>(SELECT_FOR_UPDATE_SQL)
+        .bind(family_id.into_inner())
+        .bind(loan_id.into_inner())
+        .fetch_optional(conn)
+        .await?
+        .ok_or(DomainError::LoanNotFound { loan_id })?;
+    Ok(reconstitute_loan(row)?)
+}
+
+async fn lock_payer_account(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    account_id: AccountId,
+) -> Result<AccountAccess, TxFailure> {
+    let row = sqlx::query_as::<_, PayerAccountRow>(LOCK_PAYER_ACCOUNT_SQL)
+        .bind(family_id.into_inner())
+        .bind(account_id.into_inner())
+        .fetch_optional(conn)
+        .await?
+        .ok_or(DomainError::AccountNotFound { account_id })?;
+    Ok(reconstitute_payer_account(row)?)
+}
+
+async fn fetch_payment_by_idempotency(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    idempotency_key: Uuid,
+) -> Result<Option<LoanPaymentRow>, sqlx::Error> {
+    sqlx::query_as::<_, LoanPaymentRow>(SELECT_PAYMENT_BY_IDEMPOTENCY_SQL)
+        .bind(family_id.into_inner())
+        .bind(idempotency_key)
+        .fetch_optional(conn)
+        .await
+}
+
+async fn insert_payment_row(
+    conn: &mut PgConnection,
+    payment: &LoanPayment,
+) -> Result<(), TxFailure> {
+    let result = sqlx::query(INSERT_PAYMENT_SQL)
+        .bind(payment.id().into_inner())
+        .bind(payment.loan_id().into_inner())
+        .bind(payment.family_id().into_inner())
+        .bind(payment.paid_at())
+        .bind(payment.amount().amount())
+        .bind(payment.amount().currency().as_str())
+        .bind(payment.principal_portion().amount())
+        .bind(payment.interest_portion().amount())
+        .bind(payment.remaining_balance().amount())
+        .bind(
+            payment
+                .linked_transaction_id()
+                .map(TransactionId::into_inner),
+        )
+        .bind(payment.created_at())
+        .bind(payment.idempotency_key())
+        .bind(payment.source_account_id().into_inner())
+        .bind(payment.recorded_by().into_inner())
+        .bind(payment.prev_next_payment_date())
+        .bind(payment.reversed_at())
+        .bind(payment.reversed_by().map(MemberId::into_inner))
+        .bind(
+            payment
+                .reversal_transaction_id()
+                .map(TransactionId::into_inner),
+        )
+        .execute(conn)
+        .await;
+
+    match result {
+        Ok(_) => Ok(()),
+        Err(err) if is_unique_violation(&err) => Err(TxFailure::UniqueViolation(err)),
+        Err(err) => Err(TxFailure::Db(err)),
+    }
+}
+
+async fn finish_record_payment_tx(
+    pool: &PgPool,
+    tx: Transaction<'_, Postgres>,
+    params: &RecordPaymentAttempt<'_>,
+    result: Result<(RecordLoanPaymentOutcome, Vec<DomainEvent>), TxFailure>,
+) -> Result<Result<(RecordLoanPaymentOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error> {
+    match result {
+        Ok(value) => commit_record_payment_tx(pool, tx, params, value).await,
+        Err(TxFailure::Domain(err)) => {
+            tx.rollback().await?;
+            Ok(Err(err))
+        }
+        Err(TxFailure::UniqueViolation(orig_err)) => {
+            let _ = tx.rollback().await;
+            resolve_idempotent_race(pool, params, orig_err).await
+        }
+        Err(TxFailure::Db(err)) => Err(err),
+    }
+}
+
+async fn commit_record_payment_tx(
+    pool: &PgPool,
+    tx: Transaction<'_, Postgres>,
+    params: &RecordPaymentAttempt<'_>,
+    value: (RecordLoanPaymentOutcome, Vec<DomainEvent>),
+) -> Result<Result<(RecordLoanPaymentOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error> {
+    match tx.commit().await {
+        Ok(()) => Ok(Ok(value)),
+        Err(err) if is_unique_violation(&err) => resolve_idempotent_race(pool, params, err).await,
+        Err(err) => Err(err),
+    }
+}
+
+async fn resolve_idempotent_race(
+    pool: &PgPool,
+    params: &RecordPaymentAttempt<'_>,
+    original_err: sqlx::Error,
+) -> Result<Result<(RecordLoanPaymentOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN READ ONLY").await?;
+    let row =
+        fetch_payment_by_idempotency(&mut tx, params.family_id, params.idempotency_key).await?;
+    tx.commit().await?;
+
+    let Some(row) = row else {
+        return Err(original_err);
+    };
+    let existing = match reconstitute_loan_payment(row) {
+        Ok(payment) => payment,
+        Err(err) => return Ok(Err(err)),
+    };
+    match existing.verify_idempotent_replay(params.expected) {
+        Ok(()) => Ok(Ok((
+            RecordLoanPaymentOutcome::Replayed(existing),
+            Vec::new(),
+        ))),
+        Err(err) => Ok(Err(err)),
+    }
+}
+
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    matches!(
+        err,
+        sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some(PG_UNIQUE_VIOLATION)
+    )
+}
+
+fn reconstitute_payer_account(row: PayerAccountRow) -> Result<AccountAccess, DomainError> {
+    let kind = AccountKind::try_from(row.kind.as_str())
+        .map_err(|err| internal_err("Invalid persisted account kind", err))?;
+    let currency = CurrencyCode::try_new(row.currency.trim())
+        .map_err(|err| internal_err("Invalid persisted account currency", err))?;
+    Ok(AccountAccess {
+        account_id: AccountId::try_from_uuid(row.id)
+            .map_err(|err| internal_err("Invalid persisted account id", err))?,
+        owner_member_id: MemberId::try_from_uuid(row.owner_member_id)
+            .map_err(|err| internal_err("Invalid persisted account owner_member_id", err))?,
+        kind,
+        currency,
+        is_deleted: row.deleted_at.is_some(),
+    })
+}
+
+type PaymentAmounts = (
+    PositiveMoney,
+    NonNegativeMoney,
+    NonNegativeMoney,
+    NonNegativeMoney,
+);
+
+type ReversalLinks = (
+    Option<TransactionId>,
+    Option<MemberId>,
+    Option<TransactionId>,
+);
+
+fn parse_payment_amounts(row: &LoanPaymentRow) -> Result<PaymentAmounts, DomainError> {
+    let amount = parse_positive(row.amount_value, &row.amount_currency, "amount")?;
+    let principal = parse_non_negative(
+        row.principal_portion,
+        &row.amount_currency,
+        "principal_portion",
+    )?;
+    let interest = parse_non_negative(
+        row.interest_portion,
+        &row.amount_currency,
+        "interest_portion",
+    )?;
+    let balance = parse_non_negative(
+        row.remaining_balance,
+        &row.amount_currency,
+        "remaining_balance",
+    )?;
+    Ok((amount, principal, interest, balance))
+}
+
+fn parse_reversal_links(row: &LoanPaymentRow) -> Result<ReversalLinks, DomainError> {
+    let linked = row
+        .linked_transaction_id
+        .map(TransactionId::try_from_uuid)
+        .transpose()
+        .map_err(|err| internal_err("Invalid persisted linked_transaction_id", err))?;
+    let reversed_by = row
+        .reversed_by
+        .map(MemberId::try_from_uuid)
+        .transpose()
+        .map_err(|err| internal_err("Invalid persisted reversed_by", err))?;
+    let reversal_tx = row
+        .reversal_transaction_id
+        .map(TransactionId::try_from_uuid)
+        .transpose()
+        .map_err(|err| internal_err("Invalid persisted reversal_transaction_id", err))?;
+    Ok((linked, reversed_by, reversal_tx))
+}
+
+fn reconstitute_loan_payment(row: LoanPaymentRow) -> Result<LoanPayment, DomainError> {
+    let (amount, principal_portion, interest_portion, remaining_balance) =
+        parse_payment_amounts(&row)?;
+    let (linked_transaction_id, reversed_by, reversal_transaction_id) = parse_reversal_links(&row)?;
+
+    Ok(LoanPayment::reconstitute(LoanPaymentParams {
+        id: LoanPaymentId::try_from_uuid(row.id)
+            .map_err(|err| internal_err("Invalid persisted loan payment id", err))?,
+        loan_id: LoanId::try_from_uuid(row.loan_id)
+            .map_err(|err| internal_err("Invalid persisted loan payment loan_id", err))?,
+        family_id: FamilyId::try_from_uuid(row.family_id)
+            .map_err(|err| internal_err("Invalid persisted loan payment family_id", err))?,
+        source_account_id: AccountId::try_from_uuid(row.source_account_id)
+            .map_err(|err| internal_err("Invalid persisted source_account_id", err))?,
+        recorded_by: MemberId::try_from_uuid(row.recorded_by)
+            .map_err(|err| internal_err("Invalid persisted recorded_by", err))?,
+        paid_at: row.paid_at,
+        amount,
+        principal_portion,
+        interest_portion,
+        remaining_balance,
+        prev_next_payment_date: row.prev_next_payment_date,
+        linked_transaction_id,
+        idempotency_key: row.idempotency_key,
+        created_at: row.created_at,
+        reversed_at: row.reversed_at,
+        reversed_by,
+        reversal_transaction_id,
+    }))
+}
+
+fn reconstitute_pending_payment(
+    row: PendingLoanPaymentRow,
+) -> Result<PendingLedgerizationPayment, DomainError> {
+    let loan_name = LoanName::try_new(row.loan_name)
+        .map_err(|err| internal_err("Invalid persisted loan_name on pending payment", err))?;
+    let payment = reconstitute_loan_payment(LoanPaymentRow {
+        id: row.id,
+        loan_id: row.loan_id,
+        family_id: row.family_id,
+        paid_at: row.paid_at,
+        amount_value: row.amount_value,
+        amount_currency: row.amount_currency,
+        principal_portion: row.principal_portion,
+        interest_portion: row.interest_portion,
+        remaining_balance: row.remaining_balance,
+        linked_transaction_id: row.linked_transaction_id,
+        created_at: row.created_at,
+        idempotency_key: row.idempotency_key,
+        source_account_id: row.source_account_id,
+        recorded_by: row.recorded_by,
+        prev_next_payment_date: row.prev_next_payment_date,
+        reversed_at: row.reversed_at,
+        reversed_by: row.reversed_by,
+        reversal_transaction_id: row.reversal_transaction_id,
+    })?;
+    Ok(PendingLedgerizationPayment { payment, loan_name })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_payment_row() -> LoanPaymentRow {
+        LoanPaymentRow {
+            id: LoanPaymentId::now_v7().into_inner(),
+            loan_id: LoanId::new_v4().into_inner(),
+            family_id: FamilyId::new_v4().into_inner(),
+            paid_at: NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+            amount_value: Decimal::new(25_000, 2),
+            amount_currency: "EUR ".to_owned(),
+            principal_portion: Decimal::new(24_000, 2),
+            interest_portion: Decimal::new(1_000, 2),
+            remaining_balance: Decimal::new(76_000, 2),
+            linked_transaction_id: None,
+            created_at: Utc::now(),
+            idempotency_key: Uuid::new_v4(),
+            source_account_id: AccountId::new_v4().into_inner(),
+            recorded_by: MemberId::new_v4().into_inner(),
+            prev_next_payment_date: NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+            reversed_at: None,
+            reversed_by: None,
+            reversal_transaction_id: None,
+        }
+    }
+
+    #[test]
+    fn reconstitute_loan_payment_trims_currency_and_maps_fields() {
+        let row = valid_payment_row();
+        let payment = reconstitute_loan_payment(row).expect("valid payment row");
+        assert_eq!(payment.amount().currency().as_str(), "EUR");
+        assert_eq!(payment.ledger_status(), "pending");
+    }
+
+    #[test]
+    fn reconstitute_loan_payment_rejects_v4_id_and_negative_portions() {
+        let mut bad_id = valid_payment_row();
+        bad_id.id = Uuid::new_v4();
+        assert!(matches!(
+            reconstitute_loan_payment(bad_id),
+            Err(DomainError::Internal { .. })
+        ));
+
+        let mut bad_principal = valid_payment_row();
+        bad_principal.principal_portion = Decimal::new(-1, 2);
+        assert!(matches!(
+            reconstitute_loan_payment(bad_principal),
+            Err(DomainError::Internal { .. })
+        ));
+
+        let mut bad_interest = valid_payment_row();
+        bad_interest.interest_portion = Decimal::new(-1, 2);
+        assert!(matches!(
+            reconstitute_loan_payment(bad_interest),
+            Err(DomainError::Internal { .. })
+        ));
+    }
+}

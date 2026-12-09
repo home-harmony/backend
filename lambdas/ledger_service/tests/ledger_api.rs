@@ -4197,3 +4197,47 @@ fn extract_ids(body: &Value) -> Vec<String> {
         .filter_map(|item| item["id"].as_str().map(ToOwned::to_owned))
         .collect()
 }
+
+// ─── LD-30: POST /transactions rejects kind = "loan_payment" ─────────────────
+
+#[tokio::test]
+async fn ld_30_post_transactions_rejects_loan_payment_even_for_owner() {
+    let fx = RoleMatrixFixture::new();
+    let bank = seed_account_access(&fx.owner, AccountKind::BankAccount, "EUR", false).unwrap();
+    let cat_repo = Arc::new(InMemoryCategoryRepo::with_categories(vec![]));
+    let tx_repo = Arc::new(InMemoryTransactionRepo::new(
+        vec![(fx.family_id, bank.clone())],
+        cat_repo.shared_store(),
+    ));
+    let spy = Arc::new(SpyPublisher::new());
+    let app = test_app(
+        cat_repo,
+        Arc::clone(&tx_repo),
+        Arc::new(InMemoryMembershipReader::from_fixture(&fx)),
+        Arc::clone(&spy),
+    );
+
+    let body = json!({
+        "kind": "loan_payment",
+        "amount": { "amount": "250.00", "currency": "EUR" },
+        "source_account_id": bank.account_id,
+        "occurred_at": "2026-12-10T12:00:00Z",
+        "idempotency_key": Uuid::new_v4()
+    });
+    let req = post_req(
+        "/transactions",
+        fx.owner.user_id,
+        &fx.family_header(),
+        &body.to_string(),
+    )
+    .unwrap();
+    assert_problem(
+        app,
+        req,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "INVARIANT_VIOLATION",
+    )
+    .await
+    .unwrap();
+    assert!(spy.events().await.is_empty());
+}

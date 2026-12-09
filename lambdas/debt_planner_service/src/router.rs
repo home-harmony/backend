@@ -9,7 +9,8 @@ use axum::{
 
 use api::{
     auth::{
-        FamilyAuthState, RouteAccessPolicy, family_auth_middleware, lambda_identity_middleware,
+        FamilyAuthState, RECORD_LOAN_PAYMENT_POLICY, RouteAccessPolicy, family_auth_middleware,
+        lambda_identity_middleware,
     },
     response::{no_store_cache_layer, nosniff_layer},
 };
@@ -32,7 +33,8 @@ where
     let router = add_loan_kind_collection_routes(Router::new(), &state);
     let router = add_loan_kind_item_routes(router, &state);
     let router = add_loan_collection_routes(router, &state);
-    add_loan_item_routes(router, &state)
+    let router = add_loan_item_routes(router, &state);
+    add_loan_payment_routes(router, &state)
         .layer(middleware::from_fn(lambda_identity_middleware))
         .layer(nosniff_layer())
         .layer(no_store_cache_layer())
@@ -159,6 +161,35 @@ where
                 state,
                 RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
                 delete(handlers::delete_loan::<K, L, M, P>),
+            ),
+        )
+}
+
+fn add_loan_payment_routes<K, L, M, P>(
+    router: Router<AppState<K, L, M, P>>,
+    state: &AppState<K, L, M, P>,
+) -> Router<AppState<K, L, M, P>>
+where
+    K: Send + Sync + 'static,
+    L: LoanRepository + Send + Sync + 'static,
+    M: MembershipReader + Send + Sync + 'static,
+    P: EventPublisher + Send + Sync + 'static,
+{
+    router
+        .route(
+            "/loans/{id}/payments",
+            with_family_auth(
+                state,
+                RouteAccessPolicy::Require(FamilyMemberCapability::ViewLoans),
+                get(handlers::get_loan_payments::<K, L, M, P>),
+            ),
+        )
+        .route(
+            "/loans/{id}/payments",
+            with_family_auth(
+                state,
+                RECORD_LOAN_PAYMENT_POLICY,
+                post(handlers::post_loan_payment::<K, L, M, P>),
             ),
         )
 }

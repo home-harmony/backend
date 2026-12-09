@@ -1,9 +1,9 @@
 //! Blind spec-backed conformance tests for `backend/specs/domain/ledger-immutability.md`
-//! (`LD-01`..`LD-27`).
+//! (`LD-01`..`LD-28`).
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, SubsecRound, Utc};
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
@@ -13,13 +13,14 @@ use domain::events::DomainEvent;
 use domain::ledger::{
     AccountAccess, AmendTransactionParams, AmendedPair, Category, CategoryIcon, CategoryKind,
     CategoryName, CategoryParams, CreateCategoryParams, RecordCashWithdrawalParams,
-    RecordExpenseParams, RecordIncomeParams, RecordTransferParams, Tag, Transaction,
-    TransactionCapabilities, TransactionDescription, TransactionIdempotencyPayload,
+    RecordExpenseParams, RecordIncomeParams, RecordLoanPaymentTxParams, RecordTransferParams, Tag,
+    Transaction, TransactionCapabilities, TransactionDescription, TransactionIdempotencyPayload,
     TransactionKind, TransactionParams, UpdateCategoryParams, derive_reversal_idempotency_key,
+    loan_payment_occurred_at,
 };
 use domain::shared_kernel::{
     AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, GuestPermission, HexColor,
-    MemberId, PositiveMoney, Role, SignedMoney, TransactionId,
+    LoanPaymentId, MemberId, PositiveMoney, Role, SignedMoney, TransactionId,
 };
 
 #[derive(Debug)]
@@ -3820,6 +3821,127 @@ fn assert_mutations_succeed(
         clone.deleted_at(),
         Some(mutation_now()),
         "{rule}: deleted_at"
+    );
+    Ok(())
+}
+
+// ─── LD-28: LoanPayment ledgerization ────────────────────────────────────────
+
+#[test]
+fn ld_28_record_loan_payment_builds_transaction_and_ordered_events() -> Result<(), DomainError> {
+    let family_id = FamilyId::new_v4();
+    let payment_id = LoanPaymentId::now_v7();
+    let recorded_by = MemberId::new_v4();
+    let source_account = account_with_currency(recorded_by, AccountKind::BankAccount, "EUR")?;
+    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+    let amount = PositiveMoney::new(Decimal::new(25_000, 2), currency("EUR")?)?;
+    let description = Some(TransactionDescription::try_new("Mortgage")?);
+    let now = Utc::now().trunc_subsecs(6);
+
+    let (tx, events) = Transaction::record_loan_payment_at(
+        RecordLoanPaymentTxParams {
+            family_id,
+            payment_id,
+            recorded_by,
+            source_account: &source_account,
+            paid_at,
+            amount: amount.clone(),
+            description: description.clone(),
+        },
+        now,
+    )?;
+
+    assert_eq!(tx.kind(), TransactionKind::LoanPayment);
+    assert_eq!(tx.id().as_uuid().get_version_num(), 7);
+    assert_eq!(tx.family_id(), family_id);
+    assert_eq!(tx.source_account_id(), Some(source_account.account_id));
+    assert_eq!(tx.destination_account_id(), None);
+    assert_eq!(tx.destination_amount(), None);
+    assert_eq!(tx.category_id(), None);
+    assert_eq!(tx.description(), description.as_ref());
+    assert_eq!(tx.amount(), &amount);
+    assert_eq!(tx.idempotency_key(), payment_id.into_inner());
+    assert_eq!(tx.occurred_at(), loan_payment_occurred_at(paid_at));
+    assert_eq!(
+        tx.occurred_at(),
+        "2026-12-10T12:00:00Z"
+            .parse::<DateTime<Utc>>()
+            .expect("valid RFC3339 timestamp")
+    );
+    assert_eq!(tx.recorded_by(), recorded_by);
+    assert_eq!(tx.created_at(), now);
+
+    assert_eq!(events.len(), 2);
+    assert!(matches!(
+        &events[0],
+        DomainEvent::TransactionRecorded {
+            family_id: ev_fid,
+            transaction_id: ev_tx_id,
+            kind: TransactionKind::LoanPayment,
+            source_account_id: Some(ev_src),
+            destination_account_id: None,
+            ..
+        } if *ev_fid == family_id && *ev_tx_id == tx.id() && *ev_src == source_account.account_id
+    ));
+    assert_eq!(
+        events[1],
+        DomainEvent::LoanPaymentLedgerized {
+            family_id,
+            payment_id,
+            transaction_id: tx.id(),
+            occurred_at: now,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn ld_28_record_loan_payment_rejects_deleted_payer_and_currency_mismatch() -> Result<(), DomainError>
+{
+    let family_id = FamilyId::new_v4();
+    let recorded_by = MemberId::new_v4();
+    let deleted_account = account_access(recorded_by, AccountKind::BankAccount, true)?;
+    let usd_amount = PositiveMoney::new(Decimal::new(25_000, 2), currency("USD")?)?;
+    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+
+    let deleted_res = Transaction::record_loan_payment_at(
+        RecordLoanPaymentTxParams {
+            family_id,
+            payment_id: LoanPaymentId::now_v7(),
+            recorded_by,
+            source_account: &deleted_account,
+            paid_at,
+            amount: usd_amount.clone(),
+            description: None,
+        },
+        Utc::now(),
+    );
+    assert_eq!(
+        deleted_res,
+        Err(DomainError::AccountDeleted {
+            account_id: deleted_account.account_id,
+        })
+    );
+
+    let eur_account = account_with_currency(recorded_by, AccountKind::BankAccount, "EUR")?;
+    let mismatch_res = Transaction::record_loan_payment_at(
+        RecordLoanPaymentTxParams {
+            family_id,
+            payment_id: LoanPaymentId::now_v7(),
+            recorded_by,
+            source_account: &eur_account,
+            paid_at,
+            amount: usd_amount,
+            description: None,
+        },
+        Utc::now(),
+    );
+    assert_eq!(
+        mismatch_res,
+        Err(DomainError::CurrencyMismatch {
+            expected: currency("EUR")?,
+            actual: currency("USD")?,
+        })
     );
     Ok(())
 }

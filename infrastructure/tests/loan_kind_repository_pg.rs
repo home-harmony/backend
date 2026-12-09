@@ -230,8 +230,8 @@ async fn insert_raw_loan_referencing_kind(
             id, family_id, name, lender, loan_kind_id, linked_account_id, \
             principal_value, principal_currency, balance_value, balance_currency, \
             annual_interest_rate, monthly_payment_value, monthly_payment_curr, \
-            next_payment_date, opened_at, status \
-         ) VALUES ($1, $2, $3, $4, $5, NULL, $6, 'EUR', $6, 'EUR', $7, $8, 'EUR', $9, $9, 'active')",
+            next_payment_date, payment_due_day, opened_at, status \
+         ) VALUES ($1, $2, $3, $4, $5, NULL, $6, 'EUR', $6, 'EUR', $7, $8, 'EUR', $9, 15, $9, 'active')",
     )
     .bind(loan_id.into_inner())
     .bind(family_id.into_inner())

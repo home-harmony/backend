@@ -2,12 +2,21 @@
 
 use std::future::Future;
 
-use super::{loan::Loan, loan_kind::LoanKind, value_objects::LoanKindName};
+use chrono::{DateTime, NaiveDate, Utc};
+use uuid::Uuid;
+
+use super::{
+    loan::Loan,
+    loan_kind::LoanKind,
+    loan_payment::{LoanPayment, LoanPaymentIdempotencyPayload},
+    value_objects::{LoanKindName, LoanName},
+};
 use crate::errors::DomainError;
 use crate::events::DomainEvent;
+use crate::ledger::AccountAccess;
 use crate::shared_kernel::{
     currency_code::CurrencyCode,
-    ids::{FamilyId, LoanId, LoanKindId},
+    ids::{AccountId, FamilyId, LoanId, LoanKindId, LoanPaymentId, TransactionId},
     money::NonNegativeMoney,
     ports::Updated,
 };
@@ -17,6 +26,29 @@ use crate::shared_kernel::{
 pub struct LoanWithKind {
     pub loan: Loan,
     pub loan_kind_name: LoanKindName,
+}
+
+/// Outcome of an idempotent [`LoanRepository::record_payment`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordLoanPaymentOutcome {
+    /// A brand-new loan payment was persisted (`201 Created`).
+    Created(LoanPayment),
+    /// An existing payment matched `(family_id, idempotency_key)` and normalized payload (`200 OK`).
+    Replayed(LoanPayment),
+}
+
+/// Keyset pagination filter for [`LoanRepository::list_payments_keyset`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoanPaymentListFilter {
+    pub cursor: Option<(NaiveDate, LoanPaymentId)>,
+    pub fetch_limit: u32,
+}
+
+/// Unlinked [`LoanPayment`] paired with its parent [`LoanName`] for reconciliation sweeps (`LN-21`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingLedgerizationPayment {
+    pub payment: LoanPayment,
+    pub loan_name: LoanName,
 }
 
 /// Persistence port for the [`Loan`] aggregate root (`debt_loans`).
@@ -50,6 +82,49 @@ pub trait LoanRepository: Send + Sync {
     where
         T: Send,
         F: Fn(&mut Loan) -> Result<(T, Vec<DomainEvent>), DomainError> + Send + Sync;
+
+    /// Atomically verifies idempotency, locks the [`Loan`] (`FOR UPDATE`) and payer account
+    /// (`FOR KEY SHARE`), invokes `op(&mut loan, &payer_account)`, updates the loan row, and
+    /// inserts the child [`LoanPayment`] inside an OCC-retried transaction.
+    fn record_payment<F>(
+        &self,
+        family_id: FamilyId,
+        loan_id: LoanId,
+        source_account_id: AccountId,
+        idempotency_key: Uuid,
+        expected: &LoanPaymentIdempotencyPayload,
+        op: F,
+    ) -> impl Future<Output = Result<(RecordLoanPaymentOutcome, Vec<DomainEvent>), DomainError>> + Send
+    where
+        F: Fn(&mut Loan, &AccountAccess) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>
+            + Send
+            + Sync;
+
+    /// Read-only keyset listing of payments for `loan_id` in `family_id`, ordered by
+    /// `(paid_at DESC, id DESC)`.
+    fn list_payments_keyset(
+        &self,
+        family_id: FamilyId,
+        loan_id: LoanId,
+        filter: &LoanPaymentListFilter,
+    ) -> impl Future<Output = Result<Vec<LoanPayment>, DomainError>> + Send;
+
+    /// Idempotently links a ledgerized [`TransactionId`] to `payment_id` when
+    /// `linked_transaction_id IS NULL` (`LN-48`).
+    fn link_payment_transaction(
+        &self,
+        family_id: FamilyId,
+        payment_id: LoanPaymentId,
+        transaction_id: TransactionId,
+    ) -> impl Future<Output = Result<(), DomainError>> + Send;
+
+    /// Read-only scan of payments still awaiting ledgerization (`linked_transaction_id IS NULL`)
+    /// created at or before `created_before`, ordered oldest-first and capped at `limit` (`LN-21`).
+    fn find_pending_ledgerization(
+        &self,
+        created_before: DateTime<Utc>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<PendingLedgerizationPayment>, DomainError>> + Send;
 }
 
 /// Persistence port for the [`LoanKind`] entity (global system + family custom loan kinds).
@@ -110,6 +185,29 @@ pub trait LinkedObligationsReader: Send + Sync {
 /// Sprint 4 stub [`LinkedObligationsReader`] returning `0` until Recurring Payments ships in Sprint 5.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ZeroLinkedObligationsReader;
+
+impl PendingLedgerizationPayment {
+    /// Builds the `LoanPaymentRecorded` domain event needed by `ledger_events` to repair a missing
+    /// or dropped ledgerization publish (`LN-21`).
+    #[must_use]
+    pub fn to_recorded_event(&self) -> DomainEvent {
+        DomainEvent::LoanPaymentRecorded {
+            family_id: self.payment.family_id(),
+            loan_id: self.payment.loan_id(),
+            loan_name: self.loan_name.clone(),
+            payment_id: self.payment.id(),
+            recorded_by: self.payment.recorded_by(),
+            source_account_id: self.payment.source_account_id(),
+            destination_account_id: None,
+            paid_at: self.payment.paid_at(),
+            amount: self.payment.amount().clone(),
+            principal_portion: self.payment.principal_portion().clone(),
+            interest_portion: self.payment.interest_portion().clone(),
+            remaining_balance: self.payment.remaining_balance().clone(),
+            occurred_at: self.payment.created_at(),
+        }
+    }
+}
 
 impl LinkedObligationsReader for ZeroLinkedObligationsReader {
     async fn sum_monthly_obligations(
