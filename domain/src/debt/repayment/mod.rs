@@ -7,6 +7,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeSet;
 use std::fmt;
 
+use chrono::NaiveDate;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 
@@ -112,10 +113,23 @@ pub struct PlanSummary {
     pub payoff_month: Option<YearMonth>,
 }
 
+/// One official rate a plan converted with (`LN-45`): `1 quote_currency = rate plan_currency`,
+/// the `FX-04` lookup for the generation date (UTC).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanExchangeRate {
+    pub quote_currency: CurrencyCode,
+    pub rate: Decimal,
+    pub rate_date: NaiveDate,
+}
+
 /// Complete output of [`RepaymentPlanCalculator::simulate`]. Serializable so a stored plan
 /// keeps its whole result (`LN-52`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanResult {
+    /// Rates used to convert foreign-currency loans; filled by the caller after simulation,
+    /// empty for a single-currency portfolio and for plans stored before Sprint 5 B3.
+    #[serde(default)]
+    pub exchange_rates: Vec<PlanExchangeRate>,
     pub strategy: Strategy,
     pub plan_currency: CurrencyCode,
     pub summary: PlanSummary,
@@ -589,6 +603,7 @@ fn assemble_plan_result(
         }
     })?;
     Ok(PlanResult {
+        exchange_rates: Vec::new(),
         strategy: input.strategy,
         plan_currency: input.plan_currency.clone(),
         summary: strategy_run.summary,
@@ -612,6 +627,7 @@ fn build_empty_result(
         payoff_month: None,
     };
     Ok(PlanResult {
+        exchange_rates: Vec::new(),
         strategy: input.strategy,
         plan_currency: input.plan_currency.clone(),
         summary: summary.clone(),

@@ -10,7 +10,7 @@ use infrastructure::{
     db::pool::create_service_pool,
     events::EventBridgePublisher,
     repositories::{
-        DsqlCategoryRepository, DsqlExchangeRateReader, DsqlFamilyRepository,
+        DsqlCategoryRepository, DsqlExchangeRateRepository, DsqlFamilyRepository,
         DsqlTransactionRepository,
     },
 };
@@ -29,7 +29,7 @@ async fn main() -> Result<(), lambda_http::Error> {
     let category_repo = Arc::new(DsqlCategoryRepository::new(pool.clone()));
     let tx_repo = Arc::new(DsqlTransactionRepository::new(pool.clone()));
     let membership_reader = Arc::new(DsqlFamilyRepository::new(pool.clone()));
-    let rate_reader = Arc::new(DsqlExchangeRateReader::new(pool));
+    let rate_reader = Arc::new(DsqlExchangeRateRepository::new(pool));
     let publisher = Arc::new(EventBridgePublisher::from_env(EVENT_SOURCE).await?);
     let app = ServiceBuilder::new()
         .map_request(strip_apigw_stage_prefix)

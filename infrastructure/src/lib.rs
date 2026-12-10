@@ -23,4 +23,5 @@
 
 pub mod db;
 pub mod events;
+pub mod exchange_rates;
 pub mod repositories;

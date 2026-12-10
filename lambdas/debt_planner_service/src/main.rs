@@ -12,7 +12,8 @@ use infrastructure::{
     db::pool::create_service_pool,
     events::EventBridgePublisher,
     repositories::{
-        DsqlExchangeRateReader, DsqlFamilyRepository, DsqlLoanKindRepository, DsqlLoanRepository,
+        DsqlExchangeRateRepository, DsqlFamilyRepository, DsqlLoanKindRepository,
+        DsqlLoanRepository,
     },
 };
 
@@ -29,7 +30,7 @@ async fn main() -> Result<(), lambda_http::Error> {
     let loan_kind_repo = Arc::new(DsqlLoanKindRepository::new(pool.clone()));
     let loan_repo = Arc::new(DsqlLoanRepository::new(pool.clone()));
     let membership_reader = Arc::new(DsqlFamilyRepository::new(pool.clone()));
-    let rate_reader = Arc::new(DsqlExchangeRateReader::new(pool));
+    let rate_reader = Arc::new(DsqlExchangeRateRepository::new(pool));
     let obligations_reader = Arc::new(ZeroLinkedObligationsReader);
     let publisher = Arc::new(EventBridgePublisher::from_env(EVENT_SOURCE).await?);
     let app = ServiceBuilder::new()

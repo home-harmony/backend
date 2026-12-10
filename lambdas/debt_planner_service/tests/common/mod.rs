@@ -37,7 +37,7 @@ use domain::{
     errors::DomainError,
     events::DomainEvent,
     family::{MemberAccess, MembershipReader},
-    ledger::{AccountAccess, ExchangeRateReader, FamilyCurrencyReader},
+    ledger::{AccountAccess, DatedRate, ExchangeRateReader, FamilyCurrencyReader},
     shared_kernel::{
         AccountId, CurrencyCode, FamilyActor, FamilyId, GuestPermission, LoanId, LoanKindId,
         LoanPaymentId, MemberId, Role, SignedMoney, TransactionId, Updated, UserId,
@@ -111,7 +111,8 @@ pub struct InMemoryMembershipReader {
 /// In-memory [`ExchangeRateReader`] fake for Layer 2b plan FX tests.
 #[derive(Default)]
 pub struct FakeExchangeRateReader {
-    rates: Mutex<BTreeMap<(String, String), Decimal>>,
+    rates: Mutex<BTreeMap<(String, String), (Decimal, NaiveDate)>>,
+    queried_dates: Mutex<Vec<NaiveDate>>,
 }
 
 impl InMemoryLoanKindRepo {
@@ -816,31 +817,52 @@ impl InMemoryMembershipReader {
     }
 }
 
+/// Official date given to rates added without one (before any test's "today").
+pub fn default_rate_date() -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 12, 1).unwrap_or(NaiveDate::MIN)
+}
+
 impl FakeExchangeRateReader {
     pub fn with_rates(entries: Vec<(&str, &str, Decimal)>) -> Self {
         let mut map = BTreeMap::new();
         for (base, quote, rate) in entries {
-            map.insert((base.to_owned(), quote.to_owned()), rate);
+            map.insert(
+                (base.to_owned(), quote.to_owned()),
+                (rate, default_rate_date()),
+            );
         }
         Self {
             rates: Mutex::new(map),
+            queried_dates: Mutex::new(Vec::new()),
         }
     }
 
     pub async fn set_rate(&self, base: &str, quote: &str, rate: Decimal) {
+        self.set_dated_rate(base, quote, rate, default_rate_date())
+            .await;
+    }
+
+    pub async fn set_dated_rate(&self, base: &str, quote: &str, rate: Decimal, date: NaiveDate) {
         self.rates
             .lock()
             .await
-            .insert((base.to_owned(), quote.to_owned()), rate);
+            .insert((base.to_owned(), quote.to_owned()), (rate, date));
+    }
+
+    /// `on_date` of every lookup, in call order.
+    pub async fn queried_dates(&self) -> Vec<NaiveDate> {
+        self.queried_dates.lock().await.clone()
     }
 }
 
 impl ExchangeRateReader for FakeExchangeRateReader {
-    async fn find_latest_rate(
+    async fn find_rate(
         &self,
         base_currency: &CurrencyCode,
         quote_currency: &CurrencyCode,
-    ) -> Result<Option<Decimal>, DomainError> {
+        on_date: NaiveDate,
+    ) -> Result<Option<DatedRate>, DomainError> {
+        self.queried_dates.lock().await.push(on_date);
         Ok(self
             .rates
             .lock()
@@ -849,7 +871,8 @@ impl ExchangeRateReader for FakeExchangeRateReader {
                 base_currency.as_str().to_owned(),
                 quote_currency.as_str().to_owned(),
             ))
-            .copied())
+            .filter(|(_, rate_date)| *rate_date <= on_date)
+            .map(|&(rate, rate_date)| DatedRate { rate, rate_date }))
     }
 }
 

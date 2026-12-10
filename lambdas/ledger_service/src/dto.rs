@@ -1,6 +1,7 @@
 //! Wire DTOs for Ledger Categories and Transactions HTTP endpoints.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -10,10 +11,34 @@ use domain::{
         TransactionDescription, TransactionKind,
     },
     shared_kernel::{
-        AccountId, CategoryId, FamilyId, HexColor, MemberId, PositiveMoney, SignedMoney,
-        TransactionId,
+        AccountId, CategoryId, CurrencyCode, FamilyId, HexColor, MemberId, PositiveMoney,
+        SignedMoney, TransactionId,
     },
 };
+
+/// Query parameters for `GET /exchange-rates` (`FX-07`); `date` defaults to today (UTC).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExchangeRateQuery {
+    pub base_currency: CurrencyCode,
+    pub quote_currency: CurrencyCode,
+    #[serde(default)]
+    pub date: Option<NaiveDate>,
+}
+
+/// Response body for `GET /exchange-rates`: `1 quote_currency = rate base_currency` (`FX-07`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ExchangeRateResponse {
+    pub base_currency: CurrencyCode,
+    pub quote_currency: CurrencyCode,
+    /// Always 8 decimal places (`NUMERIC(18,8)`).
+    pub rate: Decimal,
+    pub rate_date: NaiveDate,
+    /// `"bnm"` or `"ecb"`.
+    pub provider: &'static str,
+    /// `true` for an inverse or cross rate computed from stored rates.
+    pub is_derived: bool,
+}
 
 /// Query parameters for `GET /categories`.
 #[derive(Debug, Clone, Deserialize)]

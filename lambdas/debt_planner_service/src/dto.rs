@@ -1,6 +1,7 @@
 //! Wire DTOs for Debt Planner HTTP endpoints (`/loan-kinds`, `/loans`).
 
 use chrono::{DateTime, NaiveDate, Utc};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -315,7 +316,15 @@ pub struct ExcludedLoanResponse {
     pub status: PlanLoanStatus,
 }
 
-/// Response body for `POST /loans/repayment-plan/generate` (`200 OK`, compute-only).
+/// One rate a plan converted with (`LN-45`): `1 quote_currency = rate plan_currency`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PlanExchangeRateResponse {
+    pub quote_currency: CurrencyCode,
+    pub rate: Decimal,
+    pub rate_date: NaiveDate,
+}
+
+/// Plan body shared by generate and stored-plan responses.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct RepaymentPlanResponse {
     pub strategy: Strategy,
@@ -327,6 +336,8 @@ pub struct RepaymentPlanResponse {
     pub loan_summaries: Vec<LoanPayoffSummaryResponse>,
     pub projections: Vec<MonthlyProjectionResponse>,
     pub excluded_loans: Vec<ExcludedLoanResponse>,
+    /// Rates used for foreign-currency loans, by quote currency (empty if none).
+    pub exchange_rates: Vec<PlanExchangeRateResponse>,
 }
 
 impl LoanResponse {
@@ -483,6 +494,15 @@ impl From<PlanResult> for RepaymentPlanResponse {
             loan_summaries: r.loan_summaries.into_iter().map(Into::into).collect(),
             projections: r.projections.into_iter().map(Into::into).collect(),
             excluded_loans: r.excluded_loans.into_iter().map(Into::into).collect(),
+            exchange_rates: r
+                .exchange_rates
+                .into_iter()
+                .map(|fx| PlanExchangeRateResponse {
+                    quote_currency: fx.quote_currency,
+                    rate: fx.rate,
+                    rate_date: fx.rate_date,
+                })
+                .collect(),
         }
     }
 }

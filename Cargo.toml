@@ -10,6 +10,7 @@ members = [
     "lambdas/debt_planner_service",
     "lambdas/cognito_pre_signup",
     "lambdas/snapshot_worker",
+    "lambdas/exchange_rate_fetcher",
 ]
 resolver = "2"
 
@@ -64,6 +65,7 @@ aws_lambda_events = { version = "1.2.0", default-features = false, features = ["
 aws-config = { version = "1.13.4", features = ["behavior-version-latest"] }
 aws-sdk-eventbridge = "1.131.0"
 aws-sdk-cognitoidentityprovider = { version = "1.153.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
 tower = "0.5.3"
 tower-http = { version = "0.7.1", features = ["set-header"] }
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }

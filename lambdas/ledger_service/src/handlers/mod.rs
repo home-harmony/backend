@@ -1,6 +1,7 @@
 //! HTTP handlers and shared workflow helpers for `ledger_service`.
 
 mod categories;
+mod exchange_rates;
 mod fx;
 mod transactions;
 
@@ -20,6 +21,7 @@ use domain::{
 };
 
 pub use categories::{delete_category, get_categories, post_categories, put_category};
+pub use exchange_rates::get_exchange_rate;
 pub use transactions::{
     delete_transaction, get_transactions, post_amend_transaction, post_transactions,
     put_transaction_not_allowed,

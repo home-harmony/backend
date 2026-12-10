@@ -15,8 +15,8 @@ use uuid::Uuid;
 
 use common::{
     FakeExchangeRateReader, InMemoryLoanKindRepo, InMemoryLoanRepo, InMemoryMembershipReader,
-    RoleMatrixFixture, TestActor, assert_problem, post_req, seed_system_kind, send_json,
-    test_app_with_loans, test_app_with_rates,
+    RoleMatrixFixture, TestActor, assert_problem, default_rate_date, post_req, seed_system_kind,
+    send_json, test_app_with_loans, test_app_with_rates,
 };
 use domain::{
     accounts::AccountKind,
@@ -269,8 +269,27 @@ async fn ln_45_post_generate_repayment_plan_converts_fx_and_reports_missing_pair
     assert_eq!(problem["code"], "EXCHANGE_RATE_UNAVAILABLE");
     assert_eq!(problem["missing_pairs"], json!(["USD/MDL"]));
 
+    // A USD rate dated after today is not "today's rate" (FX-04 lookup on or before today).
+    let today = chrono::Utc::now().date_naive();
+    let tomorrow = today + chrono::Duration::days(1);
+    rate_reader
+        .set_dated_rate("MDL", "USD", dec!(99.00), tomorrow)
+        .await;
+    let future_req = post_req(
+        "/loans/repayment-plan/generate",
+        fx.owner.user_id,
+        &fx.family_header(),
+        &body.to_string(),
+    )?;
+    let (status, _, problem) = send_json(app.clone(), future_req).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(problem["missing_pairs"], json!(["USD/MDL"]));
+
     // Add USD -> MDL rate and re-run -> 200 OK with all balances/minimums converted to MDL.
-    rate_reader.set_rate("MDL", "USD", dec!(18.00)).await;
+    let usd_date = today - chrono::Duration::days(2);
+    rate_reader
+        .set_dated_rate("MDL", "USD", dec!(18.00), usd_date)
+        .await;
     let ok_req = post_req(
         "/loans/repayment-plan/generate",
         fx.owner.user_id,
@@ -311,6 +330,21 @@ async fn ln_45_post_generate_repayment_plan_converts_fx_and_reports_missing_pair
     assert_eq!(
         plan["excluded_loans"],
         json!([{ "loan_id": paused_gbp.id(), "status": "paused" }])
+    );
+    // LN-45 revision (B3): every lookup is for today (UTC), and the plan names each rate's date.
+    assert!(
+        rate_reader
+            .queried_dates()
+            .await
+            .iter()
+            .all(|d| *d == today)
+    );
+    assert_eq!(
+        plan["exchange_rates"],
+        json!([
+            { "quote_currency": "EUR", "rate": "20.00", "rate_date": default_rate_date() },
+            { "quote_currency": "USD", "rate": "18.00", "rate_date": usd_date },
+        ])
     );
     Ok(())
 }

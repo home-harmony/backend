@@ -28,8 +28,8 @@ pub use ports::{
 };
 pub use repayment::{
     ExcludedLoan, LoanMonthEntry, LoanPayoffSummary, MAX_HORIZON_MONTHS, MonthlyProjection,
-    PlanLoanInput, PlanLoanStatus, PlanResult, PlanSummary, RepaymentPlanCalculator,
-    RepaymentPlanInput, Strategy, compute_monthly_interest,
+    PlanExchangeRate, PlanLoanInput, PlanLoanStatus, PlanResult, PlanSummary,
+    RepaymentPlanCalculator, RepaymentPlanInput, Strategy, compute_monthly_interest,
 };
 pub use repayment_plan::{
     PortfolioHash, PortfolioHashInput, PortfolioLoan, RepaymentPlan, RepaymentPlanParams,

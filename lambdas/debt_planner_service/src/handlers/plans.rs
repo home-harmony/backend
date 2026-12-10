@@ -9,7 +9,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use rust_decimal::{Decimal, RoundingStrategy};
 
 use api::{
@@ -20,12 +20,12 @@ use api::{
 use domain::{
     debt::{
         LinkedAccountBalanceReader, LinkedObligationsReader, Loan, LoanRepository, LoanStatus,
-        PlanLoanInput, PortfolioHash, PortfolioHashInput, PortfolioLoan, RepaymentPlan,
-        RepaymentPlanCalculator, RepaymentPlanInput, RepaymentPlanRepository, Strategy,
-        apply_linked_balances, plan_loan_input_from_loan, portfolio_hash,
+        PlanExchangeRate, PlanLoanInput, PortfolioHash, PortfolioHashInput, PortfolioLoan,
+        RepaymentPlan, RepaymentPlanCalculator, RepaymentPlanInput, RepaymentPlanRepository,
+        Strategy, apply_linked_balances, plan_loan_input_from_loan, portfolio_hash,
     },
     errors::DomainError,
-    ledger::{ExchangeRateReader, FamilyCurrencyReader},
+    ledger::{DatedRate, ExchangeRateReader, FamilyCurrencyReader},
     shared_kernel::{CurrencyCode, FamilyId, NonNegativeMoney, YearMonth},
 };
 
@@ -83,7 +83,19 @@ where
     // ADR-0014 revision change 8: plans read a linked loan's derived balance.
     let mut loan_refs: Vec<&mut Loan> = loans.iter_mut().map(|pair| &mut pair.loan).collect();
     apply_linked_balances(&*state.loan_repo, claims.family_id, &mut loan_refs).await?;
-    let rates = load_required_rates(&*state.rate_reader, &home_currency, &loans).await?;
+    let now = Utc::now();
+    // `LN-45`: today's (UTC) rate from the FX-04 lookup; the response names each rate's date.
+    let dated_rates = load_required_rates(
+        &*state.rate_reader,
+        &home_currency,
+        &loans,
+        now.date_naive(),
+    )
+    .await?;
+    let rates: BTreeMap<CurrencyCode, Decimal> = dated_rates
+        .iter()
+        .map(|(quote, found)| (quote.clone(), found.rate))
+        .collect();
     let plan_loans = build_plan_loans(
         &*state.obligations_reader,
         claims.family_id,
@@ -102,14 +114,21 @@ where
         &loans,
     )
     .await?;
-    let now = Utc::now();
-    let result = RepaymentPlanCalculator::simulate(&RepaymentPlanInput {
+    let mut result = RepaymentPlanCalculator::simulate(&RepaymentPlanInput {
         strategy: req.strategy,
         plan_currency: home_currency,
         start_month: YearMonth::from_utc(now)?,
         extra_budget: extra_budget.clone(),
         loans: plan_loans,
     })?;
+    result.exchange_rates = dated_rates
+        .into_iter()
+        .map(|(quote_currency, found)| PlanExchangeRate {
+            quote_currency,
+            rate: found.rate,
+            rate_date: found.rate_date,
+        })
+        .collect();
     // `LN-52`: every generation is stored; reads return the newest per strategy.
     let plan = RepaymentPlan::generate_at(claims.family_id, extra_budget, hash, result, now)?;
     state.loan_repo.insert_plan(&plan).await?;
@@ -231,11 +250,13 @@ fn ensure_currency_match(
     Ok(())
 }
 
+/// Looks up every foreign loan currency with the `FX-04` rule for `today` (`LN-45`).
 async fn load_required_rates<E: ExchangeRateReader>(
     reader: &E,
     home_currency: &CurrencyCode,
     loans: &[domain::debt::LoanWithKind],
-) -> Result<BTreeMap<CurrencyCode, Decimal>, DomainError> {
+    today: NaiveDate,
+) -> Result<BTreeMap<CurrencyCode, DatedRate>, DomainError> {
     let foreign_currencies: BTreeSet<CurrencyCode> = loans
         .iter()
         .filter(|pair| !pair.loan.is_deleted() && pair.loan.status() == LoanStatus::Active)
@@ -247,9 +268,9 @@ async fn load_required_rates<E: ExchangeRateReader>(
     let mut rates = BTreeMap::new();
     let mut missing_pairs = Vec::new();
     for quote in foreign_currencies {
-        match reader.find_latest_rate(home_currency, &quote).await? {
-            Some(rate) if rate > Decimal::ZERO => {
-                rates.insert(quote, rate);
+        match reader.find_rate(home_currency, &quote, today).await? {
+            Some(found) if found.rate > Decimal::ZERO => {
+                rates.insert(quote, found);
             }
             _ => {
                 missing_pairs.push(format!("{quote}/{home_currency}"));

@@ -1,5 +1,5 @@
 //! Layer 2a PostgreSQL 16 integration tests for [`DsqlCategoryRepository`],
-//! [`DsqlTransactionRepository`], [`DsqlAccountAccessReader`], [`DsqlExchangeRateReader`],
+//! [`DsqlTransactionRepository`], [`DsqlAccountAccessReader`], [`DsqlExchangeRateRepository`],
 //! and [`DsqlFamilyRepository`] currency lookup.
 //!
 //! Run with Docker active:
@@ -24,9 +24,9 @@ use domain::{
     ledger::{
         AccountAccessReader, AmendOutcome, AmendTransactionParams, AmendedPair, Category,
         CategoryIcon, CategoryKind, CategoryName, CategoryParams, CategoryRepository,
-        CreateCategoryParams, ExchangeRateReader, FamilyCurrencyReader, ListedTransaction,
-        RecordCashWithdrawalParams, RecordExpenseParams, RecordIncomeParams, RecordOutcome,
-        RecordTransferParams, Tag, Transaction, TransactionDescription,
+        CreateCategoryParams, DatedRate, ExchangeRateReader, FamilyCurrencyReader,
+        ListedTransaction, RecordCashWithdrawalParams, RecordExpenseParams, RecordIncomeParams,
+        RecordOutcome, RecordTransferParams, Tag, Transaction, TransactionDescription,
         TransactionIdempotencyPayload, TransactionKind, TransactionListFilter,
         TransactionRepository, UpdateCategoryParams,
     },
@@ -42,7 +42,7 @@ use infrastructure::{
         seed::{SYSTEM_CATEGORIES, seed_system_categories},
     },
     repositories::{
-        DsqlAccountAccessReader, DsqlCategoryRepository, DsqlExchangeRateReader,
+        DsqlAccountAccessReader, DsqlCategoryRepository, DsqlExchangeRateRepository,
         DsqlFamilyRepository, DsqlPaymentAccountRepository, DsqlTransactionRepository,
     },
 };
@@ -54,7 +54,7 @@ struct LedgerRepos {
     categories: DsqlCategoryRepository,
     transactions: DsqlTransactionRepository,
     account_access: DsqlAccountAccessReader,
-    exchange_rates: DsqlExchangeRateReader,
+    exchange_rates: DsqlExchangeRateRepository,
 }
 
 struct FamilyFixture {
@@ -1064,12 +1064,34 @@ async fn exchange_rate_reader_and_family_currency_reader_return_latest_and_activ
     let mdl = CurrencyCode::try_new("MDL")?;
     let eur = CurrencyCode::try_new("EUR")?;
     let gbp = CurrencyCode::try_new("GBP")?;
+    let today = t0.date_naive();
+    let yesterday = today - Duration::days(1);
     assert_eq!(
-        repos.exchange_rates.find_latest_rate(&mdl, &eur).await?,
-        Some(Decimal::new(1920, 2))
+        repos.exchange_rates.find_rate(&mdl, &eur, today).await?,
+        Some(DatedRate {
+            rate: Decimal::new(1920, 2),
+            rate_date: today
+        })
     );
     assert_eq!(
-        repos.exchange_rates.find_latest_rate(&gbp, &eur).await?,
+        repos
+            .exchange_rates
+            .find_rate(&mdl, &eur, yesterday)
+            .await?,
+        Some(DatedRate {
+            rate: Decimal::new(1910, 2),
+            rate_date: yesterday
+        })
+    );
+    assert_eq!(
+        repos
+            .exchange_rates
+            .find_rate(&mdl, &eur, yesterday - Duration::days(1))
+            .await?,
+        None
+    );
+    assert_eq!(
+        repos.exchange_rates.find_rate(&gbp, &eur, today).await?,
         None
     );
 
@@ -1595,7 +1617,7 @@ async fn start_repos() -> Result<(ContainerAsync<Postgres>, LedgerRepos)> {
         categories: DsqlCategoryRepository::new(pool.clone()),
         transactions: DsqlTransactionRepository::new(pool.clone()),
         account_access: DsqlAccountAccessReader::new(pool.clone()),
-        exchange_rates: DsqlExchangeRateReader::new(pool.clone()),
+        exchange_rates: DsqlExchangeRateRepository::new(pool.clone()),
         pool,
     };
     Ok((container, repos))

@@ -288,6 +288,13 @@ pub const LEDGER_ROUTE_POLICIES: &[RoutePolicy] = &[
             policy: RECORD_TRANSACTIONS_POLICY,
         },
     },
+    RoutePolicy {
+        method: "GET",
+        path: "/exchange-rates",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ViewFamilyWorkspace),
+        },
+    },
 ];
 
 /// Static policy table governing all Debt Planner routes (`debt_planner_service`, `S4-P0-6`).

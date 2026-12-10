@@ -286,6 +286,7 @@ fn foreign_plan(strategy: Strategy) -> RepaymentPlan {
         payoff_month: None,
     };
     let result = PlanResult {
+        exchange_rates: Vec::new(),
         strategy,
         plan_currency: eur(),
         summary: summary.clone(),

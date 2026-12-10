@@ -302,6 +302,9 @@ pub enum DomainError {
     #[error("Exchange rate unavailable for currency pairs: {missing_pairs:?}")]
     ExchangeRateUnavailable { missing_pairs: Vec<String> },
 
+    #[error("Invalid exchange rate: {reason}")]
+    InvalidExchangeRate { reason: String },
+
     // ── Authorization ────────────────────────────────────────────────────────────
     #[error("Role '{role}' is not permitted to perform this action")]
     InsufficientRole { role: Role },

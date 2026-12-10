@@ -276,6 +276,13 @@ Resources:
             ApiId: !Ref FamilyLedgerApi
             Path: /transactions/{id}
             Method: DELETE
+        # FX-07: official rate lookup, open to every family member (ADR-0016 amendment)
+        GetExchangeRate:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /exchange-rates
+            Method: GET
 
   # ─── Debt Planner & Repayment Optimizer Microservice Lambda ─────────────────
   FamilyLedgerDebtPlannerServiceFunction:
@@ -782,6 +789,146 @@ Resources:
       # Each failed payment is counted once (the run that marks it); no data is not an incident.
       TreatMissingData: notBreaching
 
+  # ─── Exchange-rate fetcher (ADR-0016 amendment 2026-12-10, FX-06) ───────────
+  # Daily: stores BNM (MDL) and ECB/Frankfurter (EUR) official rates, insert-only per
+  # (provider, base, quote, rate_date). A failed run only leaves rates a day older; the lookup
+  # falls back to the latest earlier date. No back-fill.
+  ExchangeRateFetchDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "familyledger-exchange-rate-fetch-dlq-${Environment}"
+      MessageRetentionPeriod: 1209600 # 14 days
+      SqsManagedSseEnabled: true
+
+  # Receives (a) schedules the Scheduler could not deliver and (b) async invocations that still
+  # failed after Lambda's retries (the function returns Err when any provider fails).
+  ExchangeRateFetchDlqPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref ExchangeRateFetchDeadLetterQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowSchedulerDeadLetters
+            Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt ExchangeRateFetchDeadLetterQueue.Arn
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  # Shared service role (IAM-mapped to DSQL_USER): add the right to dead-letter failed invocations.
+  ExchangeRateFetcherDlqSendPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub "familyledger-exchange-rate-fetcher-dlq-${Environment}"
+      Roles:
+        - !Sub "familyledger-service-role-${Environment}"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowFetcherOnFailureDestination
+            Effect: Allow
+            Action: sqs:SendMessage
+            Resource: !GetAtt ExchangeRateFetchDeadLetterQueue.Arn
+
+  FamilyLedgerExchangeRateFetcherFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: ExchangeRateFetcherDlqSendPolicy
+    Properties:
+      FunctionName: !Sub "familyledger-exchange-rate-fetcher-${Environment}"
+      Description: "Daily official exchange rates: BNM CSV (MDL) and ECB via Frankfurter (EUR)"
+      CodeUri: ../../target/lambda/exchange_rate_fetcher/
+      Handler: bootstrap
+      Timeout: 60
+      Role:
+        Fn::ImportValue: !Sub "${DataStackName}-ServiceRoleArn"
+      Environment:
+        Variables:
+          DSQL_ENDPOINT: !Sub "${DsqlClusterIdentifier}.dsql.${AWS::Region}.on.aws"
+          DSQL_USER: !Ref DsqlUser
+          ENVIRONMENT: !Ref Environment
+          # Optional overrides (defaults: https://www.bnm.md, https://api.frankfurter.app)
+          EXCHANGE_RATE_BNM_BASE_URL: ""
+          EXCHANGE_RATE_FRANKFURTER_BASE_URL: ""
+      EventInvokeConfig:
+        MaximumRetryAttempts: 2
+        DestinationConfig:
+          OnFailure:
+            Type: SQS
+            Destination: !GetAtt ExchangeRateFetchDeadLetterQueue.Arn
+      Events:
+        DailyFetch:
+          Type: ScheduleV2
+          Properties:
+            Name: !Sub "familyledger-exchange-rate-fetch-${Environment}"
+            Description: "Fetches today's official rates after BNM and ECB have published (ECB ~16:00 CET)"
+            ScheduleExpression: "cron(30 16 * * ? *)"
+            ScheduleExpressionTimezone: UTC
+            Input: '{"job":"daily_fetch"}'
+            RetryPolicy:
+              MaximumRetryAttempts: 2
+            DeadLetterConfig:
+              Arn: !GetAtt ExchangeRateFetchDeadLetterQueue.Arn
+
+  ExchangeRateFetchDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "familyledger-exchange-rate-fetch-dlq-${Environment}"
+      AlarmDescription: "A daily exchange-rate fetch failed after retries; rates are not current (runbook §4.9)"
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt ExchangeRateFetchDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  # One alarm per Provider dimension value (the EMF metric carries Environment + Provider).
+  ExchangeRateFailedBnmFetchesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "familyledger-exchange-rate-failed-fetches-bnm-${Environment}"
+      AlarmDescription: "The BNM provider failed to fetch or store rates; see the fetcher logs"
+      Namespace: FamilyLedger/ExchangeRates
+      MetricName: FailedRateFetches
+      Dimensions:
+        - Name: Environment
+          Value: !Ref Environment
+        - Name: Provider
+          Value: bnm
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  ExchangeRateFailedEcbFetchesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "familyledger-exchange-rate-failed-fetches-ecb-${Environment}"
+      AlarmDescription: "The ECB/Frankfurter provider failed to fetch or store rates; see the fetcher logs"
+      Namespace: FamilyLedger/ExchangeRates
+      MetricName: FailedRateFetches
+      Dimensions:
+        - Name: Environment
+          Value: !Ref Environment
+        - Name: Provider
+          Value: ecb
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
 Outputs:
   ApiGatewayUrl:
     Value: !Sub "https://${FamilyLedgerApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}"
@@ -827,3 +974,9 @@ Outputs:
     Value: !Ref DebtEventsQueue
   DebtEventsDeadLetterQueueUrl:
     Value: !Ref DebtEventsDeadLetterQueue
+  ExchangeRateFetcherFunctionName:
+    Value: !Ref FamilyLedgerExchangeRateFetcherFunction
+  ExchangeRateFetcherFunctionArn:
+    Value: !GetAtt FamilyLedgerExchangeRateFetcherFunction.Arn
+  ExchangeRateFetchDeadLetterQueueUrl:
+    Value: !Ref ExchangeRateFetchDeadLetterQueue

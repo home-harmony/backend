@@ -216,6 +216,7 @@ fn domain_error_status_and_code(err: &DomainError) -> (StatusCode, &'static str)
         E::InvalidPaymentDueDay { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_PAYMENT_DUE_DAY"),
         E::InvalidPaymentDate { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_PAYMENT_DATE"),
         E::ExchangeRateUnavailable { .. } => (S::UNPROCESSABLE_ENTITY, "EXCHANGE_RATE_UNAVAILABLE"),
+        E::InvalidExchangeRate { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_EXCHANGE_RATE"),
         E::InvariantViolation { .. } => (S::UNPROCESSABLE_ENTITY, "INVARIANT_VIOLATION"),
     }
 }

@@ -5,7 +5,7 @@
 
 use std::future::Future;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
@@ -62,14 +62,25 @@ pub trait AccountAccessReader: Send + Sync {
     ) -> impl Future<Output = Result<Option<AccountAccess>, DomainError>> + Send;
 }
 
-/// Read-only port fetching the latest daily exchange rate (`1 quote = rate base`).
+/// An official rate `1 quote = rate base` with the date it is valid for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DatedRate {
+    pub rate: Decimal,
+    /// Official date of the rate (may be before the requested date; `FX-04`).
+    pub rate_date: NaiveDate,
+}
+
+/// Read-only port for official exchange rates (`1 quote = rate base`), looked up by date with
+/// the `FX-04` rule (direct, inverse, cross via MDL).
 pub trait ExchangeRateReader: Send + Sync {
-    /// Returns the latest rate converting `quote_currency` to `base_currency`, if available.
-    fn find_latest_rate(
+    /// Returns the rate converting `quote_currency` to `base_currency` valid on `on_date` (the
+    /// latest official date on or before it), if any.
+    fn find_rate(
         &self,
         base_currency: &CurrencyCode,
         quote_currency: &CurrencyCode,
-    ) -> impl Future<Output = Result<Option<Decimal>, DomainError>> + Send;
+        on_date: NaiveDate,
+    ) -> impl Future<Output = Result<Option<DatedRate>, DomainError>> + Send;
 }
 
 /// Read-only port resolving a family workspace's `HomeDisplayCurrency`.

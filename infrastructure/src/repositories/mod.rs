@@ -2,7 +2,7 @@
 
 pub mod account_snapshot_repository;
 pub mod category_repository;
-pub mod exchange_rate_reader;
+pub mod exchange_rate_repository;
 pub mod family_repository;
 mod family_writes;
 mod linked_card_balance;
@@ -16,7 +16,7 @@ pub mod transaction_repository;
 
 pub use account_snapshot_repository::DsqlAccountSnapshotRepository;
 pub use category_repository::DsqlCategoryRepository;
-pub use exchange_rate_reader::DsqlExchangeRateReader;
+pub use exchange_rate_repository::DsqlExchangeRateRepository;
 pub use family_repository::DsqlFamilyRepository;
 pub use loan_kind_repository::DsqlLoanKindRepository;
 pub use loan_repository::DsqlLoanRepository;

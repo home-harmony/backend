@@ -10,9 +10,9 @@ pub mod value_objects;
 
 pub use category::{Category, CategoryParams, CreateCategoryParams, UpdateCategoryParams};
 pub use ports::{
-    AccountAccess, AccountAccessReader, AmendOutcome, CategoryRepository, ExchangeRateReader,
-    FamilyCurrencyReader, ListedTransaction, MutationTargetState, RecordOutcome,
-    RecordTransactionContext, ReverseLoanPaymentOutcome, TransactionListFilter,
+    AccountAccess, AccountAccessReader, AmendOutcome, CategoryRepository, DatedRate,
+    ExchangeRateReader, FamilyCurrencyReader, ListedTransaction, MutationTargetState,
+    RecordOutcome, RecordTransactionContext, ReverseLoanPaymentOutcome, TransactionListFilter,
     TransactionRepository,
 };
 pub use transaction::{

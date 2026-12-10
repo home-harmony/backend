@@ -25,7 +25,13 @@ tokio = { workspace = true }
 
 # ── Serialization ─────────────────────────────────────────────────────────────
 serde = { workspace = true }
-serde_json = { workspace = true }
+# `raw_value`: provider JSON numbers are parsed into `Decimal` from their text, never `f64` (FX-03).
+serde_json = { workspace = true, features = ["raw_value"] }
+
+# ── Exchange-rate provider HTTP client (ADR-0016) ─────────────────────────────
+reqwest = { workspace = true }
+rust_decimal = { workspace = true }
+thiserror = { workspace = true }
 
 # ── Domain types ──────────────────────────────────────────────────────────────
 uuid = { workspace = true }
@@ -44,6 +50,7 @@ tracing = { workspace = true }
 # DB integration tests run against a real PostgreSQL via testcontainers.
 # RULE (testing-strategy.md): Do NOT mock database behavior in integration layers.
 testcontainers-modules = { workspace = true }
+rust_decimal_macros = { workspace = true }
 
 [lints]
 workspace = true
