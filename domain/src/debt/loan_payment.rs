@@ -38,7 +38,7 @@ pub enum PaymentPurpose {
 #[derive(Debug, Clone)]
 pub struct RecordLoanPaymentParams {
     pub actor: FamilyActor,
-    pub paid_at: NaiveDate,
+    pub paid_date: NaiveDate,
     pub amount: PositiveMoney,
     pub principal_portion: NonNegativeMoney,
     pub interest_portion: NonNegativeMoney,
@@ -54,7 +54,7 @@ pub struct LoanPaymentParams {
     pub family_id: FamilyId,
     pub source_account_id: AccountId,
     pub recorded_by: MemberId,
-    pub paid_at: NaiveDate,
+    pub paid_date: NaiveDate,
     pub amount: PositiveMoney,
     pub principal_portion: NonNegativeMoney,
     pub interest_portion: NonNegativeMoney,
@@ -81,7 +81,7 @@ pub struct LoanPaymentIdempotencyPayload {
     pub loan_id: LoanId,
     pub recorded_by: MemberId,
     pub source_account_id: AccountId,
-    pub paid_at: NaiveDate,
+    pub paid_date: NaiveDate,
     pub amount: PositiveMoney,
     pub principal_portion: NonNegativeMoney,
     pub interest_portion: NonNegativeMoney,
@@ -105,7 +105,7 @@ pub struct LoanPayment {
     family_id: FamilyId,
     source_account_id: AccountId,
     recorded_by: MemberId,
-    paid_at: NaiveDate,
+    paid_date: NaiveDate,
     amount: PositiveMoney,
     principal_portion: NonNegativeMoney,
     interest_portion: NonNegativeMoney,
@@ -148,7 +148,7 @@ impl LoanPayment {
             family_id: params.family_id,
             source_account_id: params.source_account_id,
             recorded_by: params.recorded_by,
-            paid_at: params.paid_at,
+            paid_date: params.paid_date,
             amount: params.amount,
             principal_portion: params.principal_portion,
             interest_portion: params.interest_portion,
@@ -175,7 +175,7 @@ impl LoanPayment {
         let matches = self.loan_id == expected.loan_id
             && self.recorded_by == expected.recorded_by
             && self.source_account_id == expected.source_account_id
-            && self.paid_at == expected.paid_at
+            && self.paid_date == expected.paid_date
             && self.amount == expected.amount
             && self.principal_portion == expected.principal_portion
             && self.interest_portion == expected.interest_portion
@@ -265,8 +265,8 @@ impl LoanPayment {
     }
 
     #[must_use]
-    pub const fn paid_at(&self) -> NaiveDate {
-        self.paid_at
+    pub const fn paid_date(&self) -> NaiveDate {
+        self.paid_date
     }
 
     #[must_use]

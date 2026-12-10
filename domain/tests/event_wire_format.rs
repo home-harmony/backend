@@ -218,7 +218,7 @@ fn debt_events() -> Vec<(&'static str, DomainEvent)> {
     let payment_id = LoanPaymentId::from_uuid_unchecked(v7(14));
     let account_id = AccountId::from_uuid_unchecked(v4(6));
     let loan_name = LoanName::try_new("Mortgage").unwrap_or_else(|_| panic!("loan_name"));
-    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap_or_else(|| panic!("paid_at"));
+    let paid_date = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap_or_else(|| panic!("paid_date"));
     vec![
         (
             "LoanKindCreated",
@@ -251,7 +251,7 @@ fn debt_events() -> Vec<(&'static str, DomainEvent)> {
                 recorded_by: member(),
                 source_account_id: account_id,
                 destination_account_id: None,
-                paid_at,
+                paid_date,
                 amount: money(250),
                 principal_portion: non_neg(200),
                 interest_portion: non_neg(50),
@@ -407,7 +407,7 @@ fn golden_debt(name: &str) -> Option<Value> {
         "LoanPaymentRecorded" => json!({
             "event_type": "loan_payment_recorded", "family_id": F, "loan_id": l,
             "loan_name": "Mortgage", "payment_id": p, "recorded_by": M,
-            "source_account_id": A, "destination_account_id": null, "paid_at": "2026-12-10",
+            "source_account_id": A, "destination_account_id": null, "paid_date": "2026-12-10",
             "amount": amt250,
             "principal_portion": { "amount": "200.00", "currency": "USD" },
             "interest_portion": { "amount": "50.00", "currency": "USD" },

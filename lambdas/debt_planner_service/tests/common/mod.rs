@@ -361,7 +361,7 @@ impl LoanRepository for InMemoryLoanRepo {
             + Sync,
     {
         self.check_fail()?;
-        let latest_paid_at = {
+        let latest_paid_date = {
             let payments = self.payments.lock().await;
             if let Some(existing) = payments
                 .iter()
@@ -377,7 +377,7 @@ impl LoanRepository for InMemoryLoanRepo {
                 .iter()
                 .filter(|p| p.family_id() == family_id && p.loan_id() == loan_id)
                 .filter(|p| !p.is_reversed())
-                .map(LoanPayment::paid_at)
+                .map(LoanPayment::paid_date)
                 .max()
         };
 
@@ -398,7 +398,7 @@ impl LoanRepository for InMemoryLoanRepo {
             })?;
 
         let mut cloned = existing_loan.clone();
-        let (payment, events) = op(&mut cloned, &payer, latest_paid_at)?;
+        let (payment, events) = op(&mut cloned, &payer, latest_paid_date)?;
         *existing_loan = cloned;
         self.payments.lock().await.push(payment.clone());
         Ok((RecordLoanPaymentOutcome::Created(payment), events))
@@ -421,11 +421,11 @@ impl LoanRepository for InMemoryLoanRepo {
                     && p.loan_id() == loan_id
                     && filter
                         .cursor
-                        .is_none_or(|(dt, id)| (p.paid_at(), p.id()) < (dt, id))
+                        .is_none_or(|(dt, id)| (p.paid_date(), p.id()) < (dt, id))
             })
             .cloned()
             .collect();
-        items.sort_by_key(|p| std::cmp::Reverse((p.paid_at(), p.id())));
+        items.sort_by_key(|p| std::cmp::Reverse((p.paid_date(), p.id())));
         items.truncate(usize::try_from(filter.fetch_limit.clamp(1, 51)).unwrap_or(51));
         Ok(items)
     }
@@ -597,7 +597,7 @@ pub fn with_ledger_links(
         family_id: payment.family_id(),
         source_account_id: payment.source_account_id(),
         recorded_by: payment.recorded_by(),
-        paid_at: payment.paid_at(),
+        paid_date: payment.paid_date(),
         amount: payment.amount().clone(),
         principal_portion: payment.principal_portion().clone(),
         interest_portion: payment.interest_portion().clone(),

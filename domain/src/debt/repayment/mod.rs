@@ -101,7 +101,7 @@ pub struct LoanPayoffSummary {
     pub total_interest: NonNegativeMoney,
     pub total_paid: NonNegativeMoney,
     pub remaining_balance: NonNegativeMoney,
-    pub negative_amortization: bool,
+    pub has_negative_amortization: bool,
 }
 
 /// Portfolio summary for either the chosen strategy or the minimum-only baseline (`LN-37`).
@@ -140,7 +140,7 @@ struct SimLoanState {
     total_paid: Decimal,
     payoff_month: Option<YearMonth>,
     payoff_month_index: Option<u32>,
-    negative_amortization: bool,
+    has_negative_amortization: bool,
 }
 
 struct MonthDraft {
@@ -318,7 +318,7 @@ fn build_active_state(
         total_paid: Decimal::ZERO,
         payoff_month: None,
         payoff_month_index: None,
-        negative_amortization: false,
+        has_negative_amortization: false,
     })
 }
 
@@ -525,7 +525,7 @@ fn finalize_loan_month(
         && draft.interest > Decimal::ZERO
         && payment <= draft.interest
     {
-        loan.negative_amortization = true;
+        loan.has_negative_amortization = true;
     }
     loan.balance = ending_balance;
     loan.total_interest = checked_add(loan.total_interest, draft.interest)?;
@@ -561,7 +561,7 @@ fn build_loan_summaries(
                 total_interest: NonNegativeMoney::new(s.total_interest, currency.clone())?,
                 total_paid: NonNegativeMoney::new(s.total_paid, currency.clone())?,
                 remaining_balance: NonNegativeMoney::new(s.balance, currency.clone())?,
-                negative_amortization: s.negative_amortization,
+                has_negative_amortization: s.has_negative_amortization,
             })
         })
         .collect()

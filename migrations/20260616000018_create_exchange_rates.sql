@@ -4,9 +4,12 @@ CREATE TABLE IF NOT EXISTS exchange_rates (
     -- RFC 9562 v7: version nibble = text char 15; variant 10xx = text char 20 in 8..b
     CONSTRAINT exchange_rates_id_uuid_v7
       CHECK (substr(id::text, 15, 1) = '7' AND substr(id::text, 20, 1) IN ('8', '9', 'a', 'b')),
+  provider       VARCHAR(20)   NOT NULL CHECK (provider IN ('bnm','ecb')),
   base_currency  CHAR(3)       NOT NULL,
   quote_currency CHAR(3)       NOT NULL,
-  rate           NUMERIC(18,8) NOT NULL,
-  fetched_at     TIMESTAMPTZ   NOT NULL,
-  UNIQUE (base_currency, quote_currency, fetched_at)
+  rate           NUMERIC(18,8) NOT NULL CHECK (rate > 0),  -- 1 quote_currency = rate base_currency
+  rate_date      DATE          NOT NULL,                   -- official date stated by the provider
+  fetched_at     TIMESTAMPTZ   NOT NULL,                   -- audit only, never used for selection
+  CONSTRAINT exchange_rates_distinct_pair CHECK (base_currency <> quote_currency),
+  UNIQUE (provider, base_currency, quote_currency, rate_date)  -- ADR-0016 amendment 2026-12-10
 );

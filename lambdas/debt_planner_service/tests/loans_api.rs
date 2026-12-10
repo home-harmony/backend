@@ -406,7 +406,7 @@ async fn get_loan_includes_suggested_next_payment_capped_or_null_when_paid_off()
         monthly_payment: PositiveMoney::new(dec!(250.00), eur).unwrap(),
         next_payment_date: d,
         payment_due_day: 15,
-        opened_at: d,
+        opened_date: d,
         expected_payoff_date: None,
         status: LoanStatus::Active,
         created_at: DateTime::UNIX_EPOCH,
@@ -548,7 +548,7 @@ fn create_loan_body(kind_id: LoanKindId, currency: &str) -> Value {
         "annual_interest_rate_percent": "24.99",
         "monthly_payment": { "amount": "250.00", "currency": currency },
         "next_payment_date": "2026-12-15",
-        "opened_at": "2025-03-01",
+        "opened_date": "2025-03-01",
         "expected_payoff_date": "2029-03-01"
     })
 }
@@ -851,7 +851,7 @@ async fn assert_rejected_put_json(
     let uid = fx.owner.user_id;
     let path = format!("/loans/{loan_id}");
     let mut put_immutable = update_loan_body(kind_id, "paused");
-    put_immutable["opened_at"] = json!("2025-01-01");
+    put_immutable["opened_date"] = json!("2025-01-01");
     assert_problem(
         app.clone(),
         put_req(&path, uid, &fid, &put_immutable.to_string())?,
@@ -1126,7 +1126,7 @@ fn sample_loan(
         monthly_payment: PositiveMoney::new(dec!(250.00), eur).unwrap_or_else(|_| unreachable!()),
         next_payment_date: d,
         payment_due_day: 15,
-        opened_at: d,
+        opened_date: d,
         expected_payoff_date: None,
         status,
         created_at: DateTime::UNIX_EPOCH,

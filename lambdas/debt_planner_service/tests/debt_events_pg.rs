@@ -415,7 +415,7 @@ async fn ln_31_offline_sweep_republishes_pending_reversals_and_counts_stale() ->
         family_id: FamilyId::new_v4(),
         source_account_id: AccountId::new_v4(),
         recorded_by: MemberId::new_v4(),
-        paid_at: NaiveDate::from_ymd_opt(2026, 12, 10).context("date")?,
+        paid_date: NaiveDate::from_ymd_opt(2026, 12, 10).context("date")?,
         amount: PositiveMoney::new(Decimal::new(25_000, 2), eur.clone())?,
         principal_portion: NonNegativeMoney::new(Decimal::new(24_000, 2), eur.clone())?,
         interest_portion: NonNegativeMoney::new(Decimal::new(1_000, 2), eur.clone())?,
@@ -438,7 +438,7 @@ async fn ln_31_offline_sweep_republishes_pending_reversals_and_counts_stale() ->
         family_id: rev_11m.family_id(),
         source_account_id: rev_11m.source_account_id(),
         recorded_by: rev_11m.recorded_by(),
-        paid_at: rev_11m.paid_at(),
+        paid_date: rev_11m.paid_date(),
         amount: rev_11m.amount().clone(),
         principal_portion: rev_11m.principal_portion().clone(),
         interest_portion: rev_11m.interest_portion().clone(),
@@ -461,7 +461,7 @@ async fn ln_31_offline_sweep_republishes_pending_reversals_and_counts_stale() ->
         family_id: rev_11m.family_id(),
         source_account_id: rev_11m.source_account_id(),
         recorded_by: rev_11m.recorded_by(),
-        paid_at: rev_11m.paid_at(),
+        paid_date: rev_11m.paid_date(),
         amount: rev_11m.amount().clone(),
         principal_portion: rev_11m.principal_portion().clone(),
         interest_portion: rev_11m.interest_portion().clone(),
@@ -604,7 +604,7 @@ async fn ln_21_reconciliation_sweep_republishes_eligible_pending_and_counts_stal
     let kind = system_mortgage(&kind_repo, family_id).await?;
     let account = seed_eur_account(&acct_repo, family_id, owner, "Checking", 500_000).await?;
     let loan = seed_loan(&loan_repo, family_id, owner, &kind, "Auto Loan").await?;
-    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).context("valid date")?;
+    let paid_date = NaiveDate::from_ymd_opt(2026, 12, 10).context("valid date")?;
 
     let (p1, _) = record_eur_payment(
         &loan_repo,
@@ -612,7 +612,7 @@ async fn ln_21_reconciliation_sweep_republishes_eligible_pending_and_counts_stal
         loan.id(),
         owner,
         account.id(),
-        paid_at,
+        paid_date,
         10_000,
         9_000,
         1_000,
@@ -624,7 +624,7 @@ async fn ln_21_reconciliation_sweep_republishes_eligible_pending_and_counts_stal
         loan.id(),
         owner,
         account.id(),
-        paid_at,
+        paid_date,
         10_000,
         9_000,
         1_000,
@@ -636,7 +636,7 @@ async fn ln_21_reconciliation_sweep_republishes_eligible_pending_and_counts_stal
         loan.id(),
         owner,
         account.id(),
-        paid_at,
+        paid_date,
         10_000,
         9_000,
         1_000,
@@ -648,7 +648,7 @@ async fn ln_21_reconciliation_sweep_republishes_eligible_pending_and_counts_stal
         loan.id(),
         owner,
         account.id(),
-        paid_at,
+        paid_date,
         10_000,
         9_000,
         1_000,
@@ -660,7 +660,7 @@ async fn ln_21_reconciliation_sweep_republishes_eligible_pending_and_counts_stal
         loan.id(),
         owner,
         account.id(),
-        paid_at,
+        paid_date,
         10_000,
         9_000,
         1_000,
@@ -969,7 +969,7 @@ async fn seed_loan(
         next_payment_date: date,
         payment_due_day: None,
         // LN-50: opened before the 2026-12-10 payments recorded by these tests.
-        opened_at: NaiveDate::from_ymd_opt(2026, 11, 1).context("valid date")?,
+        opened_date: NaiveDate::from_ymd_opt(2026, 11, 1).context("valid date")?,
         expected_payoff_date: None,
     };
     let (loan, _) = Loan::register_at(params, kind, Utc::now().trunc_subsecs(6))?;
@@ -984,7 +984,7 @@ async fn record_eur_payment(
     loan_id: LoanId,
     actor: FamilyActor,
     source_account_id: AccountId,
-    paid_at: NaiveDate,
+    paid_date: NaiveDate,
     total_cents: i64,
     principal_cents: i64,
     interest_cents: i64,
@@ -998,7 +998,7 @@ async fn record_eur_payment(
         loan_id,
         recorded_by: actor.member_id(),
         source_account_id,
-        paid_at,
+        paid_date,
         amount: amount.clone(),
         principal_portion: principal_portion.clone(),
         interest_portion: interest_portion.clone(),
@@ -1006,7 +1006,7 @@ async fn record_eur_payment(
     };
     let params = RecordLoanPaymentParams {
         actor,
-        paid_at,
+        paid_date,
         amount,
         principal_portion,
         interest_portion,
@@ -1021,8 +1021,8 @@ async fn record_eur_payment(
             source_account_id,
             idempotency_key,
             &expected,
-            move |loan, payer, latest_paid_at| {
-                loan.record_payment_at(params.clone(), payer, latest_paid_at, now)
+            move |loan, payer, latest_paid_date| {
+                loan.record_payment_at(params.clone(), payer, latest_paid_date, now)
             },
         )
         .await?;
@@ -1157,7 +1157,7 @@ async fn ln_51_sweep_orders_fairly_marks_exhausted_failed_and_link_or_reset_reco
     let kind = system_mortgage(&kind_repo, family_id).await?;
     let account = seed_eur_account(&acct_repo, family_id, owner, "Checking", 500_000).await?;
     let loan = seed_loan(&loan_repo, family_id, owner, &kind, "Fair Loan").await?;
-    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).context("valid date")?;
+    let paid_date = NaiveDate::from_ymd_opt(2026, 12, 10).context("valid date")?;
     let mut ids = Vec::new();
     let mut p2_events = Vec::new();
     for idx in 0..4 {
@@ -1167,7 +1167,7 @@ async fn ln_51_sweep_orders_fairly_marks_exhausted_failed_and_link_or_reset_reco
             loan.id(),
             owner,
             account.id(),
-            paid_at,
+            paid_date,
             10_000,
             9_000,
             1_000,
@@ -1231,14 +1231,14 @@ async fn ln_51_payment_from_deleted_payer_account_ends_failed_and_is_counted() -
     let kind = system_mortgage(&kind_repo, family_id).await?;
     let account = seed_eur_account(&acct_repo, family_id, owner, "Closed", 100_000).await?;
     let loan = seed_loan(&loan_repo, family_id, owner, &kind, "Orphan Loan").await?;
-    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).context("valid date")?;
+    let paid_date = NaiveDate::from_ymd_opt(2026, 12, 10).context("valid date")?;
     let (payment, events) = record_eur_payment(
         &loan_repo,
         family_id,
         loan.id(),
         owner,
         account.id(),
-        paid_at,
+        paid_date,
         10_000,
         9_000,
         1_000,

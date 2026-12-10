@@ -11,11 +11,11 @@
 //!   validated against `next_payment_date` (`LN-49`); when omitted it is derived from
 //!   `next_payment_date.day()` (on update only if the date changed). Each instalment advances one
 //!   month to `min(payment_due_day, last_day_of(month))` (`31 Jan -> 28 Feb -> 31 Mar`, `LN-18`).
-//! - `principal`, `currency`, and `opened_at` are immutable after registration; `update_at` emits `0` events.
+//! - `principal`, `currency`, and `opened_date` are immutable after registration; `update_at` emits `0` events.
 //! - Manual status changes via `update_at` allow `Active <-> Paused` and `PaidOff -> PaidOff`
 //!   (`PaidOff` is entered via payment payoff and left via reversal, `LN-08`).
 //! - The loan kind is validated only when `loan_kind_id` changes (`LN-05`, `IMP-16`).
-//! - `paid_at` must lie in `max(opened_at, latest non-reversed paid_at) ..= today + 1` (`LN-50`).
+//! - `paid_date` must lie in `max(opened_date, latest non-reversed paid_date) ..= today + 1` (`LN-50`).
 //! - Soft-deleted loans reject updates, repeated soft-deletes, and new payments (`LoanDeleted`).
 //! - The aggregate never reads the clock: every lifecycle method takes `now` (`IMP-14`).
 
@@ -57,7 +57,7 @@ pub struct RegisterLoanParams {
     pub next_payment_date: NaiveDate,
     /// Bank contract due day (`1..=31`); `None` derives it from `next_payment_date` (`LN-49`).
     pub payment_due_day: Option<u8>,
-    pub opened_at: NaiveDate,
+    pub opened_date: NaiveDate,
     pub expected_payoff_date: Option<NaiveDate>,
 }
 
@@ -91,7 +91,7 @@ pub struct LoanParams {
     pub monthly_payment: PositiveMoney,
     pub next_payment_date: NaiveDate,
     pub payment_due_day: u8,
-    pub opened_at: NaiveDate,
+    pub opened_date: NaiveDate,
     pub expected_payoff_date: Option<NaiveDate>,
     pub status: LoanStatus,
     pub created_at: DateTime<Utc>,
@@ -113,7 +113,7 @@ pub struct Loan {
     monthly_payment: PositiveMoney,
     next_payment_date: NaiveDate,
     payment_due_day: u8,
-    opened_at: NaiveDate,
+    opened_date: NaiveDate,
     expected_payoff_date: Option<NaiveDate>,
     status: LoanStatus,
     created_at: DateTime<Utc>,
@@ -144,7 +144,7 @@ impl Loan {
             monthly_payment: params.monthly_payment,
             next_payment_date: params.next_payment_date,
             payment_due_day: params.payment_due_day,
-            opened_at: params.opened_at,
+            opened_date: params.opened_date,
             expected_payoff_date: params.expected_payoff_date,
             status: params.status,
             created_at: params.created_at,
@@ -273,16 +273,16 @@ impl Loan {
     /// Records a payment against this loan at an explicit timestamp `now` (`LN-13`..`LN-20`,
     /// `LN-50`).
     ///
-    /// `latest_paid_at` is the `paid_at` of the latest **non-reversed** payment of this loan
+    /// `latest_paid_date` is the `paid_date` of the latest **non-reversed** payment of this loan
     /// (`None` when there is none), loaded by the repository inside the locked transaction.
     pub fn record_payment_at(
         &mut self,
         params: RecordLoanPaymentParams,
         payer_account: &AccountAccess,
-        latest_paid_at: Option<NaiveDate>,
+        latest_paid_date: Option<NaiveDate>,
         now: DateTime<Utc>,
     ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError> {
-        self.validate_payment_preconditions(&params, payer_account, latest_paid_at, now)?;
+        self.validate_payment_preconditions(&params, payer_account, latest_paid_date, now)?;
         let new_balance = compute_remaining_balance(
             self.current_balance.amount(),
             params.principal_portion.amount(),
@@ -316,7 +316,7 @@ impl Loan {
         &self,
         params: &RecordLoanPaymentParams,
         payer_account: &AccountAccess,
-        latest_paid_at: Option<NaiveDate>,
+        latest_paid_date: Option<NaiveDate>,
         now: DateTime<Utc>,
     ) -> Result<(), DomainError> {
         params.actor.require(FamilyMemberCapability::ViewLoans)?;
@@ -333,7 +333,7 @@ impl Loan {
                 account_id: payer_account.account_id,
             });
         }
-        validate_paid_at(params.paid_at, self.opened_at, latest_paid_at, now)?;
+        validate_paid_date(params.paid_date, self.opened_date, latest_paid_date, now)?;
         validate_payment_currencies(self.currency(), params, payer_account)?;
         validate_payment_split(params, self.current_balance.amount())
     }
@@ -471,8 +471,8 @@ impl Loan {
     }
 
     #[must_use]
-    pub const fn opened_at(&self) -> NaiveDate {
-        self.opened_at
+    pub const fn opened_date(&self) -> NaiveDate {
+        self.opened_date
     }
 
     #[must_use]
@@ -520,7 +520,7 @@ fn build_loan(
         monthly_payment: params.monthly_payment,
         next_payment_date: params.next_payment_date,
         payment_due_day,
-        opened_at: params.opened_at,
+        opened_date: params.opened_date,
         expected_payoff_date: params.expected_payoff_date,
         status: LoanStatus::Active,
         created_at: now,
@@ -558,23 +558,23 @@ fn day_of_month(date: NaiveDate) -> Result<u8, DomainError> {
     })
 }
 
-/// `LN-50`: `max(opened_at, latest non-reversed paid_at) <= paid_at <= (now + 1 day).date_naive()`.
-fn validate_paid_at(
-    paid_at: NaiveDate,
-    opened_at: NaiveDate,
-    latest_paid_at: Option<NaiveDate>,
+/// `LN-50`: `max(opened_date, latest non-reversed paid_date) <= paid_date <= (now + 1 day).date_naive()`.
+fn validate_paid_date(
+    paid_date: NaiveDate,
+    opened_date: NaiveDate,
+    latest_paid_date: Option<NaiveDate>,
     now: DateTime<Utc>,
 ) -> Result<(), DomainError> {
-    let earliest = latest_paid_at.map_or(opened_at, |latest| latest.max(opened_at));
+    let earliest = latest_paid_date.map_or(opened_date, |latest| latest.max(opened_date));
     let latest = now
         .checked_add_signed(TimeDelta::days(1))
         .ok_or(DomainError::ArithmeticOverflow {
             operation: "payment date upper bound",
         })?
         .date_naive();
-    if paid_at < earliest || paid_at > latest {
+    if paid_date < earliest || paid_date > latest {
         return Err(DomainError::InvalidPaymentDate {
-            paid_at,
+            paid_date,
             earliest,
             latest,
         });
@@ -667,7 +667,7 @@ fn restore_balance_after_reversal(
 }
 
 /// `LN-18` (`IMP-4` D): an `Installment` covers exactly one scheduled due date and advances one
-/// month on the anchor day; an `Extra` never moves the schedule. `paid_at` plays no role.
+/// month on the anchor day; an `Extra` never moves the schedule. `paid_date` plays no role.
 fn advance_schedule(
     next_payment_date: NaiveDate,
     payment_due_day: u8,
@@ -742,7 +742,7 @@ fn build_recorded_payment(
         family_id: loan.family_id,
         source_account_id,
         recorded_by: params.actor.member_id(),
-        paid_at: params.paid_at,
+        paid_date: params.paid_date,
         amount: params.amount,
         principal_portion: params.principal_portion,
         interest_portion: params.interest_portion,
@@ -775,7 +775,7 @@ fn build_payment_events(
         recorded_by: payment.recorded_by(),
         source_account_id: payment.source_account_id(),
         destination_account_id: None,
-        paid_at: payment.paid_at(),
+        paid_date: payment.paid_date(),
         amount: payment.amount().clone(),
         principal_portion: payment.principal_portion().clone(),
         interest_portion: payment.interest_portion().clone(),
@@ -918,7 +918,7 @@ mod tests {
         assert_eq!(loan.status(), LoanStatus::Paused);
         assert_eq!(loan.principal().amount(), dec!(10000.00));
         assert_eq!(loan.current_balance().amount(), dec!(7500.00));
-        assert_eq!(loan.opened_at(), d(2025, 3, 1));
+        assert_eq!(loan.opened_date(), d(2025, 3, 1));
     }
 
     #[test]
@@ -995,7 +995,7 @@ mod tests {
             monthly_payment: loan.monthly_payment().clone(),
             next_payment_date: d(2027, 2, 28),
             payment_due_day: 31,
-            opened_at: loan.opened_at(),
+            opened_date: loan.opened_date(),
             expected_payoff_date: loan.expected_payoff_date(),
             status: loan.status(),
             created_at: loan.created_at(),
@@ -1060,16 +1060,16 @@ mod tests {
     }
 
     #[test]
-    fn validate_paid_at_reports_earliest_and_latest_bounds() {
+    fn validate_paid_date_reports_earliest_and_latest_bounds() {
         let now = d(2026, 12, 10).and_hms_opt(23, 30, 0).unwrap().and_utc();
         assert_eq!(
-            validate_paid_at(d(2026, 12, 11), d(2025, 3, 1), None, now),
+            validate_paid_date(d(2026, 12, 11), d(2025, 3, 1), None, now),
             Ok(())
         );
         assert_eq!(
-            validate_paid_at(d(2026, 11, 1), d(2025, 3, 1), Some(d(2026, 11, 15)), now),
+            validate_paid_date(d(2026, 11, 1), d(2025, 3, 1), Some(d(2026, 11, 15)), now),
             Err(DomainError::InvalidPaymentDate {
-                paid_at: d(2026, 11, 1),
+                paid_date: d(2026, 11, 1),
                 earliest: d(2026, 11, 15),
                 latest: d(2026, 12, 11),
             })
@@ -1120,7 +1120,7 @@ mod tests {
             monthly_payment: PositiveMoney::new(dec!(250.00), eur()).unwrap(),
             next_payment_date: d(2026, 12, 15),
             payment_due_day: None,
-            opened_at: d(2025, 3, 1),
+            opened_date: d(2025, 3, 1),
             expected_payoff_date: Some(d(2029, 3, 1)),
         }
     }
@@ -1152,7 +1152,7 @@ mod tests {
             monthly_payment: PositiveMoney::new(dec!(100.00), eur()).unwrap(),
             next_payment_date: d(2026, 12, 15),
             payment_due_day: 15,
-            opened_at: d(2025, 3, 1),
+            opened_date: d(2025, 3, 1),
             expected_payoff_date: None,
             status: LoanStatus::PaidOff,
             created_at: t0(),

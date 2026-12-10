@@ -16,6 +16,7 @@ use domain::{
 
 /// Request body for `POST /families`.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateFamilyRequest {
     pub name: String,
     pub home_currency: String,
@@ -24,6 +25,7 @@ pub struct CreateFamilyRequest {
 
 /// Request body for `PUT /families/{id}`.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateFamilyRequest {
     pub name: String,
     pub home_currency: String,
@@ -31,6 +33,7 @@ pub struct UpdateFamilyRequest {
 
 /// Request body for `POST /families/{id}/invites`.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateInviteRequest {
     pub role: Role,
     #[serde(default)]
@@ -43,6 +46,7 @@ pub struct CreateInviteRequest {
 
 /// Request body for `POST /families/{id}/members`.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AcceptInviteRequest {
     pub token: InviteTokenId,
     pub display_name: String,
@@ -50,6 +54,7 @@ pub struct AcceptInviteRequest {
 
 /// Request body for `PATCH /families/{id}/members/{mid}/role`.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChangeMemberRoleRequest {
     pub role: Role,
     #[serde(default)]

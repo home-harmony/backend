@@ -28,7 +28,7 @@ use super::loan_repository::{
 /// Column list shared by every `debt_loan_payments` read mapped onto [`LoanPaymentRow`].
 macro_rules! payment_columns {
     () => {
-        "id, loan_id, family_id, paid_at, amount_value, amount_currency, \
+        "id, loan_id, family_id, paid_date, amount_value, amount_currency, \
          principal_portion, interest_portion, remaining_balance, linked_transaction_id, \
          created_at, idempotency_key, source_account_id, recorded_by, purpose, \
          prev_next_payment_date, prev_payment_due_day, reversed_at, reversed_by, \
@@ -54,7 +54,7 @@ const LOCK_PAYER_ACCOUNT_SQL: &str = "\
 
 const INSERT_PAYMENT_SQL: &str = "\
     INSERT INTO debt_loan_payments ( \
-        id, loan_id, family_id, paid_at, amount_value, amount_currency, \
+        id, loan_id, family_id, paid_date, amount_value, amount_currency, \
         principal_portion, interest_portion, remaining_balance, linked_transaction_id, \
         created_at, idempotency_key, source_account_id, recorded_by, purpose, \
         prev_next_payment_date, prev_payment_due_day, reversed_at, reversed_by, \
@@ -72,7 +72,7 @@ const LIST_PAYMENTS_HEAD_SQL: &str = concat!(
     payment_columns!(),
     " FROM debt_loan_payments \
       WHERE family_id = $1 AND loan_id = $2 \
-      ORDER BY paid_at DESC, id DESC \
+      ORDER BY paid_date DESC, id DESC \
       LIMIT $3"
 );
 
@@ -80,8 +80,8 @@ const LIST_PAYMENTS_AFTER_CURSOR_SQL: &str = concat!(
     "SELECT ",
     payment_columns!(),
     " FROM debt_loan_payments \
-      WHERE family_id = $1 AND loan_id = $2 AND (paid_at, id) < ($3, $4) \
-      ORDER BY paid_at DESC, id DESC \
+      WHERE family_id = $1 AND loan_id = $2 AND (paid_date, id) < ($3, $4) \
+      ORDER BY paid_date DESC, id DESC \
       LIMIT $5"
 );
 
@@ -108,12 +108,12 @@ const SELECT_LATEST_NON_REVERSED_ID_SQL: &str = "\
     ORDER BY created_at DESC, id DESC \
     LIMIT 1";
 
-/// `LN-50`: the newest `paid_at` among non-reversed payments (reversed ones are ignored).
+/// `LN-50`: the newest `paid_date` among non-reversed payments (reversed ones are ignored).
 const SELECT_LATEST_NON_REVERSED_PAID_AT_SQL: &str = "\
-    SELECT paid_at \
+    SELECT paid_date \
     FROM debt_loan_payments \
     WHERE family_id = $1 AND loan_id = $2 AND reversed_at IS NULL \
-    ORDER BY paid_at DESC, id DESC \
+    ORDER BY paid_date DESC, id DESC \
     LIMIT 1";
 
 const MARK_PAYMENT_REVERSED_SQL: &str = "\
@@ -160,7 +160,7 @@ pub(super) struct LoanPaymentRow {
     pub(super) id: Uuid,
     pub(super) loan_id: Uuid,
     pub(super) family_id: Uuid,
-    pub(super) paid_at: NaiveDate,
+    pub(super) paid_date: NaiveDate,
     pub(super) amount_value: Decimal,
     pub(super) amount_currency: String,
     pub(super) principal_portion: Decimal,
@@ -240,11 +240,11 @@ pub(super) async fn fetch_payments_keyset(
 
     let fetch_limit = i64::from(filter.fetch_limit.clamp(1, MAX_LIST_FETCH_LIMIT));
     let rows = match filter.cursor {
-        Some((paid_at, cursor_id)) => {
+        Some((paid_date, cursor_id)) => {
             sqlx::query_as::<_, LoanPaymentRow>(LIST_PAYMENTS_AFTER_CURSOR_SQL)
                 .bind(family_id.into_inner())
                 .bind(loan_id.into_inner())
-                .bind(paid_at)
+                .bind(paid_date)
                 .bind(cursor_id.into_inner())
                 .bind(fetch_limit)
                 .fetch_all(&mut *tx)
@@ -393,7 +393,7 @@ async fn fetch_latest_non_reversed_id(
     .transpose()
 }
 
-async fn fetch_latest_non_reversed_paid_at(
+async fn fetch_latest_non_reversed_paid_date(
     conn: &mut PgConnection,
     family_id: FamilyId,
     loan_id: LoanId,
@@ -449,9 +449,9 @@ where
     let mut loan = lock_loan(conn, params.family_id, params.loan_id).await?;
     let payer_account =
         lock_payer_account(conn, params.family_id, params.source_account_id).await?;
-    let latest_paid_at =
-        fetch_latest_non_reversed_paid_at(conn, params.family_id, params.loan_id).await?;
-    let (payment, events) = op(&mut loan, &payer_account, latest_paid_at)?;
+    let latest_paid_date =
+        fetch_latest_non_reversed_paid_date(conn, params.family_id, params.loan_id).await?;
+    let (payment, events) = op(&mut loan, &payer_account, latest_paid_date)?;
     update_loan_row(conn, params.family_id, &loan).await?;
     insert_payment_row(conn, &payment).await?;
     Ok((RecordLoanPaymentOutcome::Created(payment), events))
@@ -505,7 +505,7 @@ async fn insert_payment_row(
         .bind(payment.id().into_inner())
         .bind(payment.loan_id().into_inner())
         .bind(payment.family_id().into_inner())
-        .bind(payment.paid_at())
+        .bind(payment.paid_date())
         .bind(payment.amount().amount())
         .bind(payment.amount().currency().as_str())
         .bind(payment.principal_portion().amount())
@@ -705,7 +705,7 @@ pub(super) fn reconstitute_loan_payment(row: LoanPaymentRow) -> Result<LoanPayme
             .map_err(|err| internal_err("Invalid persisted source_account_id", err))?,
         recorded_by: MemberId::try_from_uuid(row.recorded_by)
             .map_err(|err| internal_err("Invalid persisted recorded_by", err))?,
-        paid_at: row.paid_at,
+        paid_date: row.paid_date,
         amount,
         principal_portion,
         interest_portion,
@@ -733,7 +733,7 @@ mod tests {
             id: LoanPaymentId::now_v7().into_inner(),
             loan_id: LoanId::new_v4().into_inner(),
             family_id: FamilyId::new_v4().into_inner(),
-            paid_at: NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+            paid_date: NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
             amount_value: Decimal::new(25_000, 2),
             amount_currency: "EUR ".to_owned(),
             principal_portion: Decimal::new(24_000, 2),

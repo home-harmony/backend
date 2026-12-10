@@ -685,7 +685,7 @@ fn sample_loan_payment_recorded(
     occurred_at: DateTime<Utc>,
 ) -> Result<DomainEvent> {
     let eur = CurrencyCode::try_new("EUR")?;
-    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).context("valid date")?;
+    let paid_date = NaiveDate::from_ymd_opt(2026, 12, 10).context("valid date")?;
     Ok(DomainEvent::LoanPaymentRecorded {
         family_id,
         loan_id: LoanId::new_v4(),
@@ -694,7 +694,7 @@ fn sample_loan_payment_recorded(
         recorded_by,
         source_account_id,
         destination_account_id: None,
-        paid_at,
+        paid_date,
         amount: PositiveMoney::new(Decimal::new(25_000, 2), eur.clone())?,
         principal_portion: NonNegativeMoney::new(Decimal::new(24_000, 2), eur.clone())?,
         interest_portion: NonNegativeMoney::new(Decimal::new(1_000, 2), eur.clone())?,

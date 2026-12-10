@@ -433,7 +433,7 @@ mod tests {
                 family_id: FamilyId::new_v4(),
                 source_account_id: AccountId::new_v4(),
                 recorded_by: MemberId::new_v4(),
-                paid_at: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
+                paid_date: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
                 amount: PositiveMoney::new(Decimal::new(10_000, 2), eur.clone()).unwrap(),
                 principal_portion: NonNegativeMoney::new(Decimal::new(9_000, 2), eur.clone())
                     .unwrap(),

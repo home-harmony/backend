@@ -114,7 +114,7 @@ async fn ln_44_post_generate_repayment_plan_computes_recomputes_and_checks_curre
         "amount": { "amount": "200.00", "currency": "EUR" },
         "principal_portion": { "amount": "200.00", "currency": "EUR" },
         "interest_portion": { "amount": "0.00", "currency": "EUR" },
-        "paid_at": "2026-12-05",
+        "paid_date": "2026-12-05",
         "source_account_id": eur_acct.account_id,
         "purpose": "extra",
         "idempotency_key": Uuid::new_v4()
@@ -472,7 +472,7 @@ fn register_loan(
             next_payment_date: date,
             payment_due_day: None,
             // LN-50: opened before the payments recorded through HTTP (real clock).
-            opened_at: NaiveDate::from_ymd_opt(2026, 11, 1)
+            opened_date: NaiveDate::from_ymd_opt(2026, 11, 1)
                 .ok_or_else(|| anyhow::anyhow!("date"))?,
             expected_payoff_date: None,
         },

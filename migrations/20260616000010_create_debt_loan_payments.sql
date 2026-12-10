@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS debt_loan_payments (
       CHECK (substr(id::text, 15, 1) = '7' AND substr(id::text, 20, 1) IN ('8', '9', 'a', 'b')),
   loan_id                 UUID          NOT NULL,
   family_id               UUID          NOT NULL REFERENCES family_families(id),
-  paid_at                 DATE          NOT NULL,
+  paid_date               DATE          NOT NULL,
   amount_value            NUMERIC(19,4) NOT NULL,
   amount_currency         CHAR(3)       NOT NULL,
   principal_portion       NUMERIC(19,4) NOT NULL,
@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS debt_loan_payments (
   created_at              TIMESTAMPTZ   NOT NULL DEFAULT now(),
   idempotency_key         UUID          NOT NULL,
   source_account_id       UUID          NOT NULL,
+  source_amount_value     NUMERIC(19,4),          -- cross-currency payment: amount in the payer's currency (LN-55)
+  source_amount_currency  CHAR(3),
+  destination_account_id  UUID,                   -- linked credit card (ADR-0014 rev. 2026-12-10, LN-26)
   recorded_by             UUID          NOT NULL,
   purpose                 VARCHAR(16)   NOT NULL CHECK (purpose IN ('installment','extra')),
   prev_next_payment_date  DATE          NOT NULL,
@@ -26,10 +29,13 @@ CREATE TABLE IF NOT EXISTS debt_loan_payments (
   ledger_attempts         SMALLINT      NOT NULL DEFAULT 0 CHECK (ledger_attempts >= 0),
   last_republished_at     TIMESTAMPTZ,
   ledger_failed_at        TIMESTAMPTZ,
+  CONSTRAINT debt_loan_payments_source_amount_pair
+    CHECK ((source_amount_value IS NULL) = (source_amount_currency IS NULL)),
   UNIQUE (family_id, idempotency_key),
   FOREIGN KEY (family_id, loan_id) REFERENCES debt_loans(family_id, id),
   FOREIGN KEY (family_id, linked_transaction_id) REFERENCES ledger_transactions(family_id, id),
   FOREIGN KEY (family_id, source_account_id) REFERENCES payment_accounts(family_id, id),
+  FOREIGN KEY (family_id, destination_account_id) REFERENCES payment_accounts(family_id, id),
   FOREIGN KEY (family_id, recorded_by) REFERENCES family_members(family_id, id),
   FOREIGN KEY (family_id, reversed_by) REFERENCES family_members(family_id, id),
   FOREIGN KEY (family_id, reversal_transaction_id) REFERENCES ledger_transactions(family_id, id)

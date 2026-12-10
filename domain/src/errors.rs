@@ -255,9 +255,9 @@ pub enum DomainError {
         next_payment_date: NaiveDate,
     },
 
-    #[error("Invalid payment date {paid_at}: must be between {earliest} and {latest}")]
+    #[error("Invalid payment date {paid_date}: must be between {earliest} and {latest}")]
     InvalidPaymentDate {
-        paid_at: NaiveDate,
+        paid_date: NaiveDate,
         earliest: NaiveDate,
         latest: NaiveDate,
     },

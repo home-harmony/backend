@@ -677,7 +677,7 @@ mod tests {
             ),
             (
                 E::InvalidPaymentDate {
-                    paid_at: d(2026, 12, 12),
+                    paid_date: d(2026, 12, 12),
                     earliest: d(2026, 11, 15),
                     latest: d(2026, 12, 11),
                 },

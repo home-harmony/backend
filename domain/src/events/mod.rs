@@ -154,7 +154,7 @@ pub enum DomainEvent {
         recorded_by: MemberId,
         source_account_id: AccountId,
         destination_account_id: Option<AccountId>,
-        paid_at: NaiveDate,
+        paid_date: NaiveDate,
         amount: PositiveMoney,
         principal_portion: NonNegativeMoney,
         interest_portion: NonNegativeMoney,
@@ -196,7 +196,7 @@ pub enum DomainEvent {
     },
     // ── TODO: Sprint 5 — Recurring, Budget, Planning & FX Contexts ───────────────
     // - RecurringPaymentRegistered { family_id, recurring_id, name, amount, frequency, occurred_at }
-    // - RecurringPaymentRecorded { family_id, recurring_id, record_id, actual_amount, paid_at, occurred_at }
+    // - RecurringPaymentRecorded { family_id, recurring_id, record_id, actual_amount, paid_date, occurred_at }
     // - RecurringPaymentMissed { family_id, recurring_id, amount, due_date, occurred_at }
     // - BudgetDraftCreated { family_id, budget_id, year_month, occurred_at }
     // - BudgetApproved { family_id, budget_id, approved_by, approved_at }
@@ -561,7 +561,7 @@ mod tests {
                     recorded_by: member_id,
                     source_account_id: account_id,
                     destination_account_id: None,
-                    paid_at: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
+                    paid_date: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
                     amount: amount.clone(),
                     principal_portion: part.clone(),
                     interest_portion: interest,

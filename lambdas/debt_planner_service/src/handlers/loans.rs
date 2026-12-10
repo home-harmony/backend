@@ -273,7 +273,7 @@ fn build_register_params(
         monthly_payment: parse_positive_money(&req.monthly_payment, "monthly_payment")?,
         next_payment_date: req.next_payment_date,
         payment_due_day: req.payment_due_day,
-        opened_at: req.opened_at,
+        opened_date: req.opened_date,
         expected_payoff_date: req.expected_payoff_date,
     })
 }

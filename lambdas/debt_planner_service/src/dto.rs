@@ -80,7 +80,7 @@ pub struct CreateLoanRequest {
     /// `LN-49`: optional; defaults to `next_payment_date.day()`.
     #[serde(default)]
     pub payment_due_day: Option<u8>,
-    pub opened_at: NaiveDate,
+    pub opened_date: NaiveDate,
     #[serde(default)]
     pub expected_payoff_date: Option<NaiveDate>,
 }
@@ -111,7 +111,7 @@ pub struct RecordLoanPaymentRequest {
     pub amount: MoneyInput,
     pub principal_portion: MoneyInput,
     pub interest_portion: MoneyInput,
-    pub paid_at: NaiveDate,
+    pub paid_date: NaiveDate,
     pub source_account_id: AccountId,
     /// `LN-18`: required, `"installment"` or `"extra"`.
     pub purpose: PaymentPurpose,
@@ -150,7 +150,7 @@ pub struct LoanResponse {
     pub monthly_payment: PositiveMoney,
     pub next_payment_date: NaiveDate,
     pub payment_due_day: u8,
-    pub opened_at: NaiveDate,
+    pub opened_date: NaiveDate,
     pub expected_payoff_date: Option<NaiveDate>,
     pub status: LoanStatus,
     pub balance_source: String,
@@ -186,7 +186,7 @@ pub struct LoanDetailResponse {
 pub struct LoanPaymentResponse {
     pub id: LoanPaymentId,
     pub loan_id: LoanId,
-    pub paid_at: NaiveDate,
+    pub paid_date: NaiveDate,
     pub amount: PositiveMoney,
     pub principal_portion: NonNegativeMoney,
     pub interest_portion: NonNegativeMoney,
@@ -229,7 +229,7 @@ pub struct LoanPayoffSummaryResponse {
     pub total_interest: NonNegativeMoney,
     pub total_paid: NonNegativeMoney,
     pub remaining_balance: NonNegativeMoney,
-    pub negative_amortization: bool,
+    pub has_negative_amortization: bool,
 }
 
 /// Per-loan breakdown for a single month inside [`MonthlyProjectionResponse`].
@@ -292,7 +292,7 @@ impl LoanResponse {
             monthly_payment: loan.monthly_payment().clone(),
             next_payment_date: loan.next_payment_date(),
             payment_due_day: loan.payment_due_day(),
-            opened_at: loan.opened_at(),
+            opened_date: loan.opened_date(),
             expected_payoff_date: loan.expected_payoff_date(),
             status: loan.status(),
             balance_source: MANUAL_BALANCE_SOURCE.to_owned(),
@@ -324,7 +324,7 @@ impl From<&LoanPayment> for LoanPaymentResponse {
         Self {
             id: payment.id(),
             loan_id: payment.loan_id(),
-            paid_at: payment.paid_at(),
+            paid_date: payment.paid_date(),
             amount: payment.amount().clone(),
             principal_portion: payment.principal_portion().clone(),
             interest_portion: payment.interest_portion().clone(),
@@ -375,7 +375,7 @@ impl From<LoanPayoffSummary> for LoanPayoffSummaryResponse {
             total_interest: s.total_interest,
             total_paid: s.total_paid,
             remaining_balance: s.remaining_balance,
-            negative_amortization: s.negative_amortization,
+            has_negative_amortization: s.has_negative_amortization,
         }
     }
 }

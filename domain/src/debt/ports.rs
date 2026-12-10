@@ -95,8 +95,8 @@ pub trait LoanRepository: Send + Sync {
         F: Fn(&mut Loan) -> Result<(T, Vec<DomainEvent>), DomainError> + Send + Sync;
 
     /// Atomically verifies idempotency, locks the [`Loan`] (`FOR UPDATE`) and payer account
-    /// (`FOR KEY SHARE`), loads the latest **non-reversed** payment's `paid_at` (`LN-50`),
-    /// invokes `op(&mut loan, &payer_account, latest_paid_at)`, updates the loan row, and
+    /// (`FOR KEY SHARE`), loads the latest **non-reversed** payment's `paid_date` (`LN-50`),
+    /// invokes `op(&mut loan, &payer_account, latest_paid_date)`, updates the loan row, and
     /// inserts the child [`LoanPayment`] inside an OCC-retried transaction.
     fn record_payment<F>(
         &self,
@@ -117,7 +117,7 @@ pub trait LoanRepository: Send + Sync {
             + Sync;
 
     /// Read-only keyset listing of payments for `loan_id` in `family_id`, ordered by
-    /// `(paid_at DESC, id DESC)`.
+    /// `(paid_date DESC, id DESC)`.
     fn list_payments_keyset(
         &self,
         family_id: FamilyId,
@@ -263,7 +263,7 @@ impl PendingLedgerizationPayment {
             recorded_by: self.payment.recorded_by(),
             source_account_id: self.payment.source_account_id(),
             destination_account_id: None,
-            paid_at: self.payment.paid_at(),
+            paid_date: self.payment.paid_date(),
             amount: self.payment.amount().clone(),
             principal_portion: self.payment.principal_portion().clone(),
             interest_portion: self.payment.interest_portion().clone(),

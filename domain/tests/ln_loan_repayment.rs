@@ -153,7 +153,7 @@ fn ln_06_register_loan_validates_currency_positive_balance_and_allows_capitalize
     let mut params = sample_loan_params(family_id, owner).unwrap();
     params.current_balance = PositiveMoney::new(dec!(7500.00), eur.clone()).unwrap();
     params.next_payment_date = d(2026, 12, 15);
-    params.opened_at = d(2025, 3, 1);
+    params.opened_date = d(2025, 3, 1);
     let (loan, events) = Loan::register_at(params, &kind, now).unwrap();
     assert_eq!(loan.status(), LoanStatus::Active);
     assert_eq!(loan.id().into_inner().get_version_num(), 4);
@@ -213,7 +213,7 @@ fn ln_07_update_loan_mutates_allowed_fields_and_preserves_immutables() {
     let now = base_time();
 
     let mut params = sample_loan_params(family_id, owner).unwrap();
-    params.opened_at = d(2025, 3, 1);
+    params.opened_date = d(2025, 3, 1);
     let (mut loan, _) = Loan::register_at(params, &k1, now).unwrap();
     let original_balance = loan.current_balance().clone();
 
@@ -233,7 +233,7 @@ fn ln_07_update_loan_mutates_allowed_fields_and_preserves_immutables() {
     assert_eq!(loan.name().as_str(), "Refinanced");
     assert_eq!(loan.loan_kind_id(), k2.id());
     assert_eq!(loan.principal().amount(), dec!(10000.00));
-    assert_eq!(loan.opened_at(), d(2025, 3, 1));
+    assert_eq!(loan.opened_date(), d(2025, 3, 1));
     assert_eq!(loan.current_balance(), &original_balance);
     assert_eq!(loan.payment_due_day(), 20);
 
@@ -602,7 +602,7 @@ fn ln_15_payment_rejects_currency_mismatch_across_portions_and_account() {
 
     let bad_amount = RecordLoanPaymentParams {
         actor: m1,
-        paid_at: d(2026, 12, 10),
+        paid_date: d(2026, 12, 10),
         amount: PositiveMoney::new(dec!(250.00), usd.clone()).unwrap(),
         principal_portion: NonNegativeMoney::new(dec!(240.00), eur.clone()).unwrap(),
         interest_portion: NonNegativeMoney::new(dec!(10.00), eur.clone()).unwrap(),
@@ -619,7 +619,7 @@ fn ln_15_payment_rejects_currency_mismatch_across_portions_and_account() {
 
     let bad_principal = RecordLoanPaymentParams {
         actor: m1,
-        paid_at: d(2026, 12, 10),
+        paid_date: d(2026, 12, 10),
         amount: PositiveMoney::new(dec!(250.00), eur.clone()).unwrap(),
         principal_portion: NonNegativeMoney::new(dec!(240.00), usd.clone()).unwrap(),
         interest_portion: NonNegativeMoney::new(dec!(10.00), eur.clone()).unwrap(),
@@ -636,7 +636,7 @@ fn ln_15_payment_rejects_currency_mismatch_across_portions_and_account() {
 
     let bad_interest = RecordLoanPaymentParams {
         actor: m1,
-        paid_at: d(2026, 12, 10),
+        paid_date: d(2026, 12, 10),
         amount: PositiveMoney::new(dec!(250.00), eur.clone()).unwrap(),
         principal_portion: NonNegativeMoney::new(dec!(240.00), eur.clone()).unwrap(),
         interest_portion: NonNegativeMoney::new(dec!(10.00), usd.clone()).unwrap(),
@@ -683,7 +683,7 @@ fn ln_16_record_payment_reduces_balance_builds_v7_child_and_emits_event() {
 
     let params = RecordLoanPaymentParams {
         actor: m1,
-        paid_at: d(2026, 12, 10),
+        paid_date: d(2026, 12, 10),
         amount: PositiveMoney::new(dec!(250.00), eur.clone()).unwrap(),
         principal_portion: NonNegativeMoney::new(dec!(240.00), eur.clone()).unwrap(),
         interest_portion: NonNegativeMoney::new(dec!(10.00), eur).unwrap(),
@@ -716,7 +716,7 @@ fn ln_16_record_payment_reduces_balance_builds_v7_child_and_emits_event() {
             recorded_by,
             source_account_id,
             destination_account_id: None,
-            paid_at,
+            paid_date,
             amount,
             principal_portion,
             interest_portion,
@@ -728,7 +728,7 @@ fn ln_16_record_payment_reduces_balance_builds_v7_child_and_emits_event() {
             && *payment_id == payment.id()
             && *recorded_by == m1.member_id()
             && *source_account_id == account.account_id
-            && *paid_at == d(2026, 12, 10)
+            && *paid_date == d(2026, 12, 10)
             && amount.amount() == dec!(250.00)
             && principal_portion.amount() == dec!(240.00)
             && interest_portion.amount() == dec!(10.00)
@@ -777,14 +777,14 @@ fn ln_17_final_payment_transitions_to_paidoff_and_emits_events_in_order() {
 }
 
 #[test]
-fn ln_18_installment_covers_one_due_date_extra_never_moves_schedule_paid_at_ignored() {
+fn ln_18_installment_covers_one_due_date_extra_never_moves_schedule_paid_date_ignored() {
     use PaymentPurpose::{Extra, Installment};
     let m1 = actor(Role::Member);
     let account = active_eur_account(m1.member_id());
     let now = base_time();
 
     // (a) early, (b) on time, (c) late with a missed instalment, (d) extra on any date.
-    for (purpose, paid_at, expected_next) in [
+    for (purpose, paid_date, expected_next) in [
         (Installment, d(2026, 12, 10), d(2027, 1, 15)),
         (Installment, d(2026, 12, 15), d(2027, 1, 15)),
         (Installment, d(2027, 1, 20), d(2027, 1, 15)),
@@ -793,7 +793,7 @@ fn ln_18_installment_covers_one_due_date_extra_never_moves_schedule_paid_at_igno
     ] {
         let mut loan = default_b3_loan();
         let (p, _) = loan
-            .record_payment_at(purpose_params(m1, paid_at, purpose), &account, None, now)
+            .record_payment_at(purpose_params(m1, paid_date, purpose), &account, None, now)
             .unwrap();
         assert_eq!(p.purpose(), purpose);
         assert_eq!(p.prev_next_payment_date(), d(2026, 12, 15));
@@ -1120,28 +1120,28 @@ fn ln_20_payment_authorization_runs_before_state_and_supports_guest_helpers() {
 }
 
 #[test]
-fn ln_50_paid_at_must_lie_between_opened_or_latest_non_reversed_payment_and_tomorrow() {
+fn ln_50_paid_date_must_lie_between_opened_or_latest_non_reversed_payment_and_tomorrow() {
     let owner = actor(Role::Owner);
     let kind = system_kind().unwrap();
     let account = active_eur_account(owner.member_id());
     let now = d(2026, 12, 10).and_hms_opt(10, 0, 0).unwrap().and_utc();
     let mut params = sample_loan_params(FamilyId::new_v4(), owner).unwrap();
-    params.opened_at = d(2025, 3, 1);
+    params.opened_date = d(2025, 3, 1);
     let (base_loan, _) = Loan::register_at(params, &kind, now).unwrap();
     // Latest non-reversed payment 2026-11-15; the later reversed one (2026-12-01) is ignored,
     // so the repository passes `Some(2026-11-15)`.
     let latest_non_reversed = Some(d(2026, 11, 15));
-    let pay = |paid_at: NaiveDate, latest: Option<NaiveDate>| {
+    let pay = |paid_date: NaiveDate, latest: Option<NaiveDate>| {
         let mut loan = base_loan.clone();
-        let params = purpose_params(owner, paid_at, PaymentPurpose::Installment);
+        let params = purpose_params(owner, paid_date, PaymentPurpose::Installment);
         let result = loan.record_payment_at(params, &account, latest, now);
-        (result.map(|(payment, _)| payment.paid_at()), loan)
+        (result.map(|(payment, _)| payment.paid_date()), loan)
     };
 
     for ok_date in [d(2026, 11, 15), d(2026, 12, 11)] {
         assert_eq!(pay(ok_date, latest_non_reversed).0, Ok(ok_date));
     }
-    // (f) first payment of a loan with no payments, on `opened_at`.
+    // (f) first payment of a loan with no payments, on `opened_date`.
     assert_eq!(pay(d(2025, 3, 1), None).0, Ok(d(2025, 3, 1)));
 
     for bad_date in [d(2026, 12, 12), d(2025, 2, 28), d(2026, 11, 14)] {
@@ -1149,7 +1149,7 @@ fn ln_50_paid_at_must_lie_between_opened_or_latest_non_reversed_payment_and_tomo
         assert_eq!(
             result,
             Err(DomainError::InvalidPaymentDate {
-                paid_at: bad_date,
+                paid_date: bad_date,
                 earliest: d(2026, 11, 15),
                 latest: d(2026, 12, 11),
             })
@@ -1276,7 +1276,7 @@ fn ln_28_reverse_latest_payment_restores_balance_schedule_and_requires_payment_s
     let mut params = sample_loan_params(FamilyId::new_v4(), owner).unwrap();
     params.current_balance = PositiveMoney::new(dec!(1240.00), eur.clone()).unwrap();
     params.next_payment_date = d(2026, 11, 15);
-    params.opened_at = d(2025, 3, 1);
+    params.opened_date = d(2025, 3, 1);
     let (mut loan, _) = Loan::register_at(params, &kind, t1).unwrap();
 
     let (p1, _) = loan
@@ -1532,7 +1532,7 @@ fn actor(role: Role) -> FamilyActor {
     FamilyActor::new(MemberId::new_v4(), role, perms)
 }
 
-/// `2027-06-01T09:00:00Z` — after every `paid_at` used below, so `LN-50`'s upper bound
+/// `2027-06-01T09:00:00Z` — after every `paid_date` used below, so `LN-50`'s upper bound
 /// (`today + 1`) never interferes with rules that are not about payment dates.
 fn base_time() -> DateTime<Utc> {
     d(2027, 6, 1)
@@ -1594,7 +1594,7 @@ fn loan_with_schedule(next_payment_date: NaiveDate, payment_due_day: u8) -> Loan
         monthly_payment: PositiveMoney::new(dec!(250.00), eur).unwrap_or_else(|_| unreachable!()),
         next_payment_date,
         payment_due_day,
-        opened_at: d(2025, 1, 1),
+        opened_date: d(2025, 1, 1),
         expected_payoff_date: None,
         status: LoanStatus::Active,
         created_at: base_time(),
@@ -1614,7 +1614,7 @@ fn active_eur_account(owner_member_id: MemberId) -> AccountAccess {
 
 fn payment_params(
     actor: FamilyActor,
-    paid_at: NaiveDate,
+    paid_date: NaiveDate,
     amount: rust_decimal::Decimal,
     principal: rust_decimal::Decimal,
     interest: rust_decimal::Decimal,
@@ -1622,7 +1622,7 @@ fn payment_params(
 ) -> RecordLoanPaymentParams {
     RecordLoanPaymentParams {
         actor,
-        paid_at,
+        paid_date,
         amount: PositiveMoney::new(amount, currency.clone()).unwrap_or_else(|_| unreachable!()),
         principal_portion: NonNegativeMoney::new(principal, currency.clone())
             .unwrap_or_else(|_| unreachable!()),
@@ -1636,14 +1636,14 @@ fn payment_params(
 /// `250.00 = 240.00 + 10.00 EUR` payment with an explicit `purpose` (`LN-18`, `LN-50`).
 fn purpose_params(
     actor: FamilyActor,
-    paid_at: NaiveDate,
+    paid_date: NaiveDate,
     purpose: PaymentPurpose,
 ) -> RecordLoanPaymentParams {
     RecordLoanPaymentParams {
         purpose,
         ..payment_params(
             actor,
-            paid_at,
+            paid_date,
             dec!(250.00),
             dec!(240.00),
             dec!(10.00),
@@ -1671,7 +1671,7 @@ fn sample_loan_params(
         monthly_payment: PositiveMoney::new(dec!(300.00), eur)?,
         next_payment_date: date,
         payment_due_day: None,
-        opened_at: date,
+        opened_date: date,
         expected_payoff_date: None,
     })
 }
@@ -1948,7 +1948,7 @@ fn ln_38_horizon_cap_returns_ok_with_unpaid_loans_even_when_nothing_pays_off() {
         let big_sum = &alone.loan_summaries[0];
         assert_eq!(big_sum.loan_id, big_id);
         assert_eq!(big_sum.payoff_month, None);
-        assert!(big_sum.negative_amortization);
+        assert!(big_sum.has_negative_amortization);
         assert!(big_sum.remaining_balance.amount() > Decimal::ZERO);
         let month_600 = alone.projections.last().unwrap();
         assert_eq!(month_600.month_index, 600);
@@ -1984,7 +1984,7 @@ fn ln_38_high_apr_payday_negative_amortization_does_not_overflow_decimal() {
     let payday = active_plan_loan(payday_id, dec!(1000.00), "999.9999", dec!(10.00));
     let alone = run_plan(Strategy::Avalanche, Decimal::ZERO, vec![payday.clone()]);
     assert_eq!(alone.summary.payoff_month, None);
-    assert!(alone.loan_summaries[0].negative_amortization);
+    assert!(alone.loan_summaries[0].has_negative_amortization);
 
     let normal_id = LoanId::new_v4();
     let normal = active_plan_loan(normal_id, dec!(500.00), "10", dec!(250.00));
@@ -2001,7 +2001,7 @@ fn ln_38_high_apr_payday_negative_amortization_does_not_overflow_decimal() {
         .unwrap();
     assert!(normal_sum.payoff_month.is_some());
     assert_eq!(payday_sum.payoff_month, None);
-    assert!(payday_sum.negative_amortization);
+    assert!(payday_sum.has_negative_amortization);
 }
 
 #[test]
@@ -2012,12 +2012,12 @@ fn ln_39_negative_amortization_flag_set_when_payment_at_or_below_interest() {
 
     let no_extra = run_plan(Strategy::Avalanche, Decimal::ZERO, vec![neg_loan.clone()]);
     assert_eq!(no_extra.loan_summaries[0].loan_id, id);
-    assert!(no_extra.loan_summaries[0].negative_amortization);
+    assert!(no_extra.loan_summaries[0].has_negative_amortization);
     assert_eq!(no_extra.loan_summaries[0].payoff_month, None);
 
     // extra 100.00 targets this loan: payment 350.00 > 300.00 interest.
     let with_extra = run_plan(Strategy::Avalanche, dec!(100.00), vec![neg_loan]);
-    assert!(!with_extra.loan_summaries[0].negative_amortization);
+    assert!(!with_extra.loan_summaries[0].has_negative_amortization);
     assert!(with_extra.loan_summaries[0].payoff_month.is_some());
 }
 

@@ -136,6 +136,50 @@ async fn post_accounts_defaults_opening_balance_to_zero_and_included_in_budget_t
     assert!(body["color"].is_null());
 }
 
+/// ADR-0025 rule 7: request DTOs reject unknown fields (`deny_unknown_fields`).
+#[tokio::test]
+async fn post_and_put_accounts_reject_unknown_fields_with_400_invalid_json() {
+    let fx = RoleMatrixFixture::new();
+    let repo = Arc::new(InMemoryAccountRepo::default());
+    let membership = Arc::new(InMemoryMembershipReader::from_fixture(&fx));
+    let spy = Arc::new(SpyPublisher::new());
+    let app = test_app(repo, membership, spy.clone());
+
+    let create = json!({ "name": "Cash", "kind": "cash", "currency": "EUR", "nickname": "x" });
+    let req = post_req(
+        "/accounts",
+        fx.owner.user_id,
+        &fx.family_header(),
+        &create.to_string(),
+    )
+    .unwrap();
+    let (status, _, body) = send_json(app.clone(), req).await.unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "INVALID_JSON");
+    assert!(
+        body["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("unknown field `nickname`"))
+    );
+
+    let update = json!({ "name": "Cash", "included_in_budget": true, "currency": "USD" });
+    let req = put_req(
+        &format!("/accounts/{}", Uuid::new_v4()),
+        fx.owner.user_id,
+        &fx.family_header(),
+        &update.to_string(),
+    )
+    .unwrap();
+    let (status, _, body) = send_json(app, req).await.unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("unknown field `currency`"))
+    );
+    assert!(spy.events().await.is_empty());
+}
+
 #[tokio::test]
 async fn post_accounts_rejects_credit_limit_on_non_credit_card_kinds() {
     let fx = RoleMatrixFixture::new();

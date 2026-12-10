@@ -133,7 +133,7 @@ pub struct RecordLoanPaymentTxParams<'a> {
     pub payment_id: LoanPaymentId,
     pub recorded_by: MemberId,
     pub source_account: &'a AccountAccess,
-    pub paid_at: NaiveDate,
+    pub paid_date: NaiveDate,
     pub amount: PositiveMoney,
     pub description: Option<TransactionDescription>,
 }
@@ -401,7 +401,7 @@ impl Transaction {
                 amendment_of_id: None,
                 tags: Vec::new(),
                 description: params.description,
-                occurred_at: loan_payment_occurred_at(params.paid_at),
+                occurred_at: loan_payment_occurred_at(params.paid_date),
                 created_at,
                 idempotency_key: derive_loan_payment_idempotency_key(
                     params.family_id,
@@ -758,8 +758,8 @@ impl Transaction {
 /// Maps a payment business date (`NaiveDate`) to the deterministic ledger timestamp
 /// `YYYY-MM-DDT12:00:00Z` used for `TransactionKind::LoanPayment` (`LD-28`).
 #[must_use]
-pub fn loan_payment_occurred_at(paid_at: NaiveDate) -> DateTime<Utc> {
-    (NaiveDateTime::new(paid_at, NaiveTime::MIN) + TimeDelta::hours(12)).and_utc()
+pub fn loan_payment_occurred_at(paid_date: NaiveDate) -> DateTime<Utc> {
+    (NaiveDateTime::new(paid_date, NaiveTime::MIN) + TimeDelta::hours(12)).and_utc()
 }
 
 /// Deterministically derives an RFC 9562 UUID v8 reversal idempotency key domain-separated

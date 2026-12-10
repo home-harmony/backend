@@ -7,12 +7,19 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const CONTEXTS: [&str; 5] = ["shared_kernel", "family", "accounts", "ledger", "debt"];
+const CONTEXTS: [&str; 6] = [
+    "shared_kernel",
+    "family",
+    "accounts",
+    "ledger",
+    "debt",
+    "fx",
+];
 
 /// Contexts that `context` may import. Anything else is a boundary violation.
 fn allowed(context: &str) -> &'static [&'static str] {
     match context {
-        "family" | "accounts" => &["shared_kernel"],
+        "family" | "accounts" | "fx" => &["shared_kernel"],
         "ledger" => &["shared_kernel", "accounts"],
         "debt" => &["shared_kernel", "accounts", "ledger"],
         _ => &[],

@@ -173,8 +173,8 @@ where
             source_account_id,
             idempotency_key,
             &expected,
-            move |loan, payer, latest_paid_at| {
-                loan.record_payment_at(params.clone(), payer, latest_paid_at, now)
+            move |loan, payer, latest_paid_date| {
+                loan.record_payment_at(params.clone(), payer, latest_paid_date, now)
             },
         )
         .await?;
@@ -202,7 +202,7 @@ fn build_payment_attempt(
         loan_id,
         recorded_by: claims.member_id,
         source_account_id: req.source_account_id,
-        paid_at: req.paid_at,
+        paid_date: req.paid_date,
         amount: amount.clone(),
         principal_portion: principal_portion.clone(),
         interest_portion: interest_portion.clone(),
@@ -210,7 +210,7 @@ fn build_payment_attempt(
     };
     let params = RecordLoanPaymentParams {
         actor: claims.actor(),
-        paid_at: req.paid_at,
+        paid_date: req.paid_date,
         amount,
         principal_portion,
         interest_portion,
@@ -241,7 +241,7 @@ async fn list_payments_workflow<L: LoanRepository>(
 fn build_payment_page(rows: Vec<LoanPayment>, limit: PageLimit) -> Page<LoanPaymentResponse> {
     let page = Page::from_limited_query_result(rows, limit, |payment| {
         (
-            payment.paid_at().and_time(NaiveTime::MIN).and_utc(),
+            payment.paid_date().and_time(NaiveTime::MIN).and_utc(),
             payment.id().into_inner(),
         )
     });

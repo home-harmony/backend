@@ -4,11 +4,13 @@ use sqlx::{PgPool, types::Decimal};
 
 use domain::{errors::DomainError, ledger::ExchangeRateReader, shared_kernel::CurrencyCode};
 
+// Interim until Sprint 5 B3 (`FX-04`): direct pair only, latest official date, BNM before ECB.
+// Selection never uses `fetched_at` (ADR-0016 amendment 2026-12-10).
 const SELECT_LATEST_RATE_SQL: &str = "\
     SELECT rate \
     FROM exchange_rates \
     WHERE base_currency = $1 AND quote_currency = $2 \
-    ORDER BY fetched_at DESC \
+    ORDER BY rate_date DESC, (provider = 'bnm') DESC \
     LIMIT 1";
 
 /// Aurora DSQL read-only implementation of [`ExchangeRateReader`].

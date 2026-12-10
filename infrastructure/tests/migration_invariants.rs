@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 
 use infrastructure::db::migrations::{dsql_migrator, postgres_migrator, validate_dsql_invariants};
 
-const EXPECTED_MIGRATION_COUNT: usize = 44;
+const EXPECTED_MIGRATION_COUNT: usize = 46;
 
 const EXPECTED_TABLES: [&str; 18] = [
     "family_families",
@@ -31,7 +31,7 @@ const EXPECTED_TABLES: [&str; 18] = [
     "exchange_rates",
 ];
 
-const EXPECTED_INDEXES: [(usize, &str); 26] = [
+const EXPECTED_INDEXES: [(usize, &str); 28] = [
     (18, "idx_members_family"),
     (19, "idx_accounts_family"),
     (20, "idx_balance_snapshots_account"),
@@ -58,6 +58,8 @@ const EXPECTED_INDEXES: [(usize, &str); 26] = [
     (41, "idx_tx_dst_deleted"),
     (42, "idx_loan_payments_pending_ledger"),
     (43, "idx_loan_payments_pending_reversal"),
+    (44, "idx_loans_linked_account"),
+    (45, "idx_repayment_plans_family"),
 ];
 
 const BANNED_SQL_TOKENS: [&str; 7] = [
@@ -83,6 +85,7 @@ fn embedded_dsql_migrator_has_ordered_non_transactional_migrations() -> Result<(
     expected.extend(20261127000006..=20261127000007);
     expected.extend(20261204000001..=20261204000004);
     expected.extend(20261209000001..=20261209000002);
+    expected.extend(20261210000001..=20261210000002);
     assert_eq!(versions, expected);
     Ok(())
 }
@@ -174,6 +177,9 @@ fn table_migrations_match_schema_catalog_and_invite_check() {
     );
     for col in [
         "source_account_id",
+        "source_amount_value",
+        "source_amount_currency",
+        "destination_account_id",
         "recorded_by",
         "prev_next_payment_date",
         "reversed_at",
@@ -227,8 +233,8 @@ fn index_migrations_use_async_and_rewrite_cleanly_for_postgres() {
         migrations[26]
             .sql
             .as_str()
-            .contains("ON debt_loan_payments (family_id, loan_id, paid_at, id)"),
-        "idx_loan_payments must keyset-index (family_id, loan_id, paid_at, id)"
+            .contains("ON debt_loan_payments (family_id, loan_id, paid_date, id)"),
+        "idx_loan_payments must keyset-index (family_id, loan_id, paid_date, id)"
     );
     for (idx, columns) in [
         (

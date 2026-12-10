@@ -108,7 +108,7 @@ async fn atomic_update_persists_mutable_fields_and_preserves_immutable_fields() 
     assert_eq!(reloaded.loan.status(), LoanStatus::Paused);
     assert_eq!(reloaded.loan.payment_due_day(), 20);
     assert_eq!(reloaded.loan.principal(), loan.principal());
-    assert_eq!(reloaded.loan.opened_at(), loan.opened_at());
+    assert_eq!(reloaded.loan.opened_date(), loan.opened_date());
     assert_eq!(reloaded.loan.current_balance(), loan.current_balance());
     Ok(())
 }
@@ -337,7 +337,8 @@ async fn record_payment_persists_payment_updates_loan_and_handles_payoff_and_ide
 
 #[tokio::test]
 #[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
-async fn list_payments_keyset_paginates_by_paid_at_desc_id_desc_without_duplicates() -> Result<()> {
+async fn list_payments_keyset_paginates_by_paid_date_desc_id_desc_without_duplicates() -> Result<()>
+{
     let (_container, pool) = start_migrated_postgres().await?;
     let (fam_repo, kind_repo, loan_repo) = repos(&pool);
     let acct_repo = DsqlPaymentAccountRepository::new(pool.clone());
@@ -346,7 +347,7 @@ async fn list_payments_keyset_paginates_by_paid_at_desc_id_desc_without_duplicat
     let loan = insert_sample_loan(&loan_repo, fid, owner, &sys, "Keyset Loan", 0).await?;
     let acct = seed_eur_account(&acct_repo, fid, owner, "Card").await?;
 
-    // LN-50: paid_at never precedes opened_at (2026-12-15) or the latest non-reversed payment.
+    // LN-50: paid_date never precedes opened_date (2026-12-15) or the latest non-reversed payment.
     let dates = [
         d(2026, 12, 15),
         d(2026, 12, 20),
@@ -355,7 +356,7 @@ async fn list_payments_keyset_paginates_by_paid_at_desc_id_desc_without_duplicat
         d(2027, 1, 12),
     ];
     let mut created_ids = Vec::new();
-    for paid_at in dates {
+    for paid_date in dates {
         let (outcome, _) = try_pg_payment(
             &loan_repo,
             fid,
@@ -365,7 +366,7 @@ async fn list_payments_keyset_paginates_by_paid_at_desc_id_desc_without_duplicat
             dec(11_000, 2),
             dec(10_000, 2),
             dec(1_000, 2),
-            paid_at,
+            paid_date,
             Uuid::new_v4(),
         )
         .await?;
@@ -390,14 +391,14 @@ async fn list_payments_keyset_paginates_by_paid_at_desc_id_desc_without_duplicat
             .await?;
         let page = Page::from_limited_query_result(rows, limit, |p| {
             (
-                p.paid_at()
+                p.paid_date()
                     .and_hms_opt(0, 0, 0)
                     .unwrap_or_default()
                     .and_utc(),
                 p.id().into_inner(),
             )
         });
-        collected.extend(page.items.iter().map(|p| (p.paid_at(), p.id())));
+        collected.extend(page.items.iter().map(|p| (p.paid_date(), p.id())));
         let Some(next) = page.next_cursor else {
             break;
         };
@@ -483,7 +484,7 @@ async fn reverse_payment_pg_enforces_lifo_latest_reopens_paid_off_and_links_reve
     let loan = insert_sample_loan(&loan_repo, fid, owner, &sys, "Auto Loan", 0).await?;
     let acct = seed_eur_account(&acct_repo, fid, owner, "Main").await?;
 
-    // P1 recorded first, P2 recorded second (same paid_at, pays off the remaining balance) ->
+    // P1 recorded first, P2 recorded second (same paid_date, pays off the remaining balance) ->
     // LIFO ordering by (created_at, id) must select P2 as latest non-reversed.
     let (p1_out, _) = try_pg_payment(
         &loan_repo,
@@ -576,7 +577,7 @@ async fn reverse_payment_pg_enforces_lifo_latest_reopens_paid_off_and_links_reve
 
 #[tokio::test]
 #[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
-async fn ln_50_paid_at_lower_bound_uses_latest_non_reversed_payment_in_locked_tx() -> Result<()> {
+async fn ln_50_paid_date_lower_bound_uses_latest_non_reversed_payment_in_locked_tx() -> Result<()> {
     let (_container, pool) = start_migrated_postgres().await?;
     let (fam_repo, kind_repo, loan_repo) = repos(&pool);
     let acct_repo = DsqlPaymentAccountRepository::new(pool.clone());
@@ -584,8 +585,8 @@ async fn ln_50_paid_at_lower_bound_uses_latest_non_reversed_payment_in_locked_tx
     let sys = system_mortgage(&kind_repo, fid).await?;
     let loan = insert_sample_loan(&loan_repo, fid, owner, &sys, "Dated Loan", 0).await?;
     let acct = seed_eur_account(&acct_repo, fid, owner, "Main").await?;
-    let pay = |paid_at: NaiveDate| PgPayment {
-        paid_at,
+    let pay = |paid_date: NaiveDate| PgPayment {
+        paid_date,
         ..PgPayment::standard(fid, loan.id(), owner, acct.id(), Uuid::new_v4())
     };
 
@@ -605,7 +606,7 @@ async fn ln_50_paid_at_lower_bound_uses_latest_non_reversed_payment_in_locked_tx
             l.reverse_latest_payment_at(owner, p, latest, payer, pay_now())
         })
         .await?;
-    // The reversed payment no longer bounds paid_at; the earlier non-reversed one does.
+    // The reversed payment no longer bounds paid_date; the earlier non-reversed one does.
     record_pg_payment(&loan_repo, pay(d(2026, 12, 20))).await?;
     let before_latest = record_pg_payment(&loan_repo, pay(d(2026, 12, 19))).await;
     assert!(matches!(
@@ -666,7 +667,7 @@ async fn ledgerize(pool: &PgPool, payment: &domain::debt::LoanPayment) -> Result
         category_id: None,
         tags: Vec::new(),
         description: None,
-        occurred_at: loan_payment_occurred_at(payment.paid_at()),
+        occurred_at: loan_payment_occurred_at(payment.paid_date()),
     };
     let key = derive_loan_payment_idempotency_key(payment.family_id(), payment.id());
     let source_id = payment.source_account_id();
@@ -691,7 +692,7 @@ async fn ledgerize(pool: &PgPool, payment: &domain::debt::LoanPayment) -> Result
                         payment_id: payment.id(),
                         recorded_by: payment.recorded_by(),
                         source_account,
-                        paid_at: payment.paid_at(),
+                        paid_date: payment.paid_date(),
                         amount: payment.amount().clone(),
                         description: None,
                     },
@@ -704,7 +705,7 @@ async fn ledgerize(pool: &PgPool, payment: &domain::debt::LoanPayment) -> Result
     Ok(tx.id())
 }
 
-/// Fixed clock shift so fixed 2026/2027 `paid_at` values stay within `LN-50`'s upper bound.
+/// Fixed clock shift so fixed 2026/2027 `paid_date` values stay within `LN-50`'s upper bound.
 fn pay_now() -> DateTime<Utc> {
     (Utc::now() + Duration::days(400)).trunc_subsecs(6)
 }
@@ -811,7 +812,7 @@ async fn insert_sample_loan(
         monthly_payment: PositiveMoney::new(Decimal::new(25_000, 2), eur)?,
         next_payment_date: date,
         payment_due_day: None,
-        opened_at: date,
+        opened_date: date,
         expected_payoff_date: None,
     };
     let (loan, _) = Loan::register_at(params, kind, now)?;
@@ -913,14 +914,14 @@ async fn try_pg_payment(
     total_amt: Decimal,
     principal_amt: Decimal,
     interest_amt: Decimal,
-    paid_at: NaiveDate,
+    paid_date: NaiveDate,
     idempotency_key: Uuid,
 ) -> Result<(RecordLoanPaymentOutcome, Vec<domain::events::DomainEvent>), DomainError> {
     let payment = PgPayment {
         total_amt,
         principal_amt,
         interest_amt,
-        paid_at,
+        paid_date,
         ..PgPayment::standard(
             family_id,
             loan_id,
@@ -941,7 +942,7 @@ struct PgPayment {
     total_amt: Decimal,
     principal_amt: Decimal,
     interest_amt: Decimal,
-    paid_at: NaiveDate,
+    paid_date: NaiveDate,
     purpose: PaymentPurpose,
     idempotency_key: Uuid,
 }
@@ -963,7 +964,7 @@ impl PgPayment {
             total_amt: dec(250_000, 2),
             principal_amt: dec(240_000, 2),
             interest_amt: dec(10_000, 2),
-            paid_at: d(2026, 12, 15),
+            paid_date: d(2026, 12, 15),
             purpose: PaymentPurpose::Installment,
             idempotency_key,
         }
@@ -982,7 +983,7 @@ async fn record_pg_payment(
         loan_id: p.loan_id,
         recorded_by: p.actor.member_id(),
         source_account_id: p.source_account_id,
-        paid_at: p.paid_at,
+        paid_date: p.paid_date,
         amount: amount.clone(),
         principal_portion: principal_portion.clone(),
         interest_portion: interest_portion.clone(),
@@ -990,7 +991,7 @@ async fn record_pg_payment(
     };
     let params = RecordLoanPaymentParams {
         actor: p.actor,
-        paid_at: p.paid_at,
+        paid_date: p.paid_date,
         amount,
         principal_portion,
         interest_portion,
@@ -1003,8 +1004,8 @@ async fn record_pg_payment(
         p.source_account_id,
         p.idempotency_key,
         &expected,
-        move |loan, payer, latest_paid_at| {
-            loan.record_payment_at(params.clone(), payer, latest_paid_at, pay_now())
+        move |loan, payer, latest_paid_date| {
+            loan.record_payment_at(params.clone(), payer, latest_paid_date, pay_now())
         },
     )
     .await

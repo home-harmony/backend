@@ -33,7 +33,7 @@ const FIND_BY_ID_SQL: &str = "\
     SELECT l.id, l.family_id, l.name, l.lender, l.loan_kind_id, lk.name AS loan_kind_name, \
            l.principal_value, l.principal_currency, l.balance_value, l.balance_currency, \
            l.annual_interest_rate, l.monthly_payment_value, l.monthly_payment_curr, \
-           l.next_payment_date, l.payment_due_day, l.opened_at, l.expected_payoff_date, l.status, \
+           l.next_payment_date, l.payment_due_day, l.opened_date, l.expected_payoff_date, l.status, \
            l.created_at, l.deleted_at \
     FROM debt_loans l \
     JOIN debt_loan_kinds lk ON lk.id = l.loan_kind_id \
@@ -44,7 +44,7 @@ const LIST_ALL_SQL: &str = "\
     SELECT l.id, l.family_id, l.name, l.lender, l.loan_kind_id, lk.name AS loan_kind_name, \
            l.principal_value, l.principal_currency, l.balance_value, l.balance_currency, \
            l.annual_interest_rate, l.monthly_payment_value, l.monthly_payment_curr, \
-           l.next_payment_date, l.payment_due_day, l.opened_at, l.expected_payoff_date, l.status, \
+           l.next_payment_date, l.payment_due_day, l.opened_date, l.expected_payoff_date, l.status, \
            l.created_at, l.deleted_at \
     FROM debt_loans l \
     JOIN debt_loan_kinds lk ON lk.id = l.loan_kind_id \
@@ -56,7 +56,7 @@ const LIST_ACTIVE_SQL: &str = "\
     SELECT l.id, l.family_id, l.name, l.lender, l.loan_kind_id, lk.name AS loan_kind_name, \
            l.principal_value, l.principal_currency, l.balance_value, l.balance_currency, \
            l.annual_interest_rate, l.monthly_payment_value, l.monthly_payment_curr, \
-           l.next_payment_date, l.payment_due_day, l.opened_at, l.expected_payoff_date, l.status, \
+           l.next_payment_date, l.payment_due_day, l.opened_date, l.expected_payoff_date, l.status, \
            l.created_at, l.deleted_at \
     FROM debt_loans l \
     JOIN debt_loan_kinds lk ON lk.id = l.loan_kind_id \
@@ -68,7 +68,7 @@ pub(super) const SELECT_FOR_UPDATE_SQL: &str = "\
     SELECT id, family_id, name, lender, loan_kind_id, \
            principal_value, principal_currency, balance_value, balance_currency, \
            annual_interest_rate, monthly_payment_value, monthly_payment_curr, \
-           next_payment_date, payment_due_day, opened_at, expected_payoff_date, status, \
+           next_payment_date, payment_due_day, opened_date, expected_payoff_date, status, \
            created_at, deleted_at \
     FROM debt_loans \
     WHERE family_id = $1 AND id = $2 \
@@ -98,7 +98,7 @@ struct LoanWithKindRow {
     monthly_payment_curr: String,
     next_payment_date: NaiveDate,
     payment_due_day: i16,
-    opened_at: NaiveDate,
+    opened_date: NaiveDate,
     expected_payoff_date: Option<NaiveDate>,
     status: String,
     created_at: DateTime<Utc>,
@@ -121,7 +121,7 @@ pub(super) struct LoanRow {
     monthly_payment_curr: String,
     next_payment_date: NaiveDate,
     payment_due_day: i16,
-    opened_at: NaiveDate,
+    opened_date: NaiveDate,
     expected_payoff_date: Option<NaiveDate>,
     status: String,
     created_at: DateTime<Utc>,
@@ -401,7 +401,7 @@ fn reconstitute_loan_with_kind(row: LoanWithKindRow) -> Result<LoanWithKind, Dom
         monthly_payment_curr: row.monthly_payment_curr,
         next_payment_date: row.next_payment_date,
         payment_due_day: row.payment_due_day,
-        opened_at: row.opened_at,
+        opened_date: row.opened_date,
         expected_payoff_date: row.expected_payoff_date,
         status: row.status,
         created_at: row.created_at,
@@ -473,7 +473,7 @@ pub(super) fn reconstitute_loan(row: LoanRow) -> Result<Loan, DomainError> {
         monthly_payment,
         next_payment_date: row.next_payment_date,
         payment_due_day,
-        opened_at: row.opened_at,
+        opened_date: row.opened_date,
         expected_payoff_date: row.expected_payoff_date,
         status,
         created_at: row.created_at,
@@ -533,7 +533,7 @@ async fn insert_loan_row(conn: &mut PgConnection, loan: &Loan) -> Result<(), TxF
             id, family_id, name, lender, loan_kind_id, linked_account_id, \
             principal_value, principal_currency, balance_value, balance_currency, \
             annual_interest_rate, monthly_payment_value, monthly_payment_curr, \
-            next_payment_date, payment_due_day, opened_at, expected_payoff_date, status, \
+            next_payment_date, payment_due_day, opened_date, expected_payoff_date, status, \
             created_at, deleted_at \
          ) VALUES ( \
             $1, $2, $3, $4, $5, NULL, \
@@ -556,7 +556,7 @@ async fn insert_loan_row(conn: &mut PgConnection, loan: &Loan) -> Result<(), TxF
     .bind(loan.monthly_payment().currency().as_str())
     .bind(loan.next_payment_date())
     .bind(i16::from(loan.payment_due_day()))
-    .bind(loan.opened_at())
+    .bind(loan.opened_date())
     .bind(loan.expected_payoff_date())
     .bind(loan.status().as_str())
     .bind(loan.created_at())
@@ -717,7 +717,7 @@ mod tests {
             monthly_payment_curr: "EUR".to_owned(),
             next_payment_date: date,
             payment_due_day: 15,
-            opened_at: date,
+            opened_date: date,
             expected_payoff_date: None,
             status: "active".to_owned(),
             created_at: Utc::now(),

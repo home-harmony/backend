@@ -3833,7 +3833,7 @@ fn ld_28_record_loan_payment_builds_transaction_and_ordered_events() -> Result<(
     let payment_id = LoanPaymentId::now_v7();
     let recorded_by = MemberId::new_v4();
     let source_account = account_with_currency(recorded_by, AccountKind::BankAccount, "EUR")?;
-    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+    let paid_date = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
     let amount = PositiveMoney::new(Decimal::new(25_000, 2), currency("EUR")?)?;
     let description = Some(TransactionDescription::try_new("Mortgage")?);
     let now = Utc::now().trunc_subsecs(6);
@@ -3844,7 +3844,7 @@ fn ld_28_record_loan_payment_builds_transaction_and_ordered_events() -> Result<(
             payment_id,
             recorded_by,
             source_account: &source_account,
-            paid_at,
+            paid_date,
             amount: amount.clone(),
             description: description.clone(),
         },
@@ -3877,7 +3877,7 @@ fn ld_28_record_loan_payment_builds_transaction_and_ordered_events() -> Result<(
         derived,
         derive_loan_payment_idempotency_key(FamilyId::new_v4(), payment_id)
     );
-    assert_eq!(tx.occurred_at(), loan_payment_occurred_at(paid_at));
+    assert_eq!(tx.occurred_at(), loan_payment_occurred_at(paid_date));
     assert_eq!(
         tx.occurred_at(),
         "2026-12-10T12:00:00Z"
@@ -3918,7 +3918,7 @@ fn ld_28_record_loan_payment_rejects_deleted_payer_and_currency_mismatch() -> Re
     let recorded_by = MemberId::new_v4();
     let deleted_account = account_access(recorded_by, AccountKind::BankAccount, true)?;
     let usd_amount = PositiveMoney::new(Decimal::new(25_000, 2), currency("USD")?)?;
-    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+    let paid_date = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
 
     let deleted_res = Transaction::record_loan_payment_at(
         RecordLoanPaymentTxParams {
@@ -3926,7 +3926,7 @@ fn ld_28_record_loan_payment_rejects_deleted_payer_and_currency_mismatch() -> Re
             payment_id: LoanPaymentId::now_v7(),
             recorded_by,
             source_account: &deleted_account,
-            paid_at,
+            paid_date,
             amount: usd_amount.clone(),
             description: None,
         },
@@ -3946,7 +3946,7 @@ fn ld_28_record_loan_payment_rejects_deleted_payer_and_currency_mismatch() -> Re
             payment_id: LoanPaymentId::now_v7(),
             recorded_by,
             source_account: &eur_account,
-            paid_at,
+            paid_date,
             amount: usd_amount,
             description: None,
         },
@@ -3972,7 +3972,7 @@ fn ld_31_reverse_loan_payment_creates_standalone_reversal_and_emits_reversal_led
     let recorded_by = MemberId::new_v4();
     let reversed_by = MemberId::new_v4();
     let source_account = account_with_currency(recorded_by, AccountKind::BankAccount, "EUR")?;
-    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+    let paid_date = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
     let amount = PositiveMoney::new(Decimal::new(25_000, 2), currency("EUR")?)?;
     let t_record = Utc::now().trunc_subsecs(6);
     let t_rev = t_record + Duration::minutes(5);
@@ -3983,7 +3983,7 @@ fn ld_31_reverse_loan_payment_creates_standalone_reversal_and_emits_reversal_led
             payment_id,
             recorded_by,
             source_account: &source_account,
-            paid_at,
+            paid_date,
             amount: amount.clone(),
             description: Some(TransactionDescription::try_new("Mortgage")?),
         },
@@ -4037,7 +4037,7 @@ fn ld_32_reverse_loan_payment_guards_already_amended_non_loan_payment_and_keeps_
     let payment_id = LoanPaymentId::now_v7();
     let member_id = MemberId::new_v4();
     let source_account = account_with_currency(member_id, AccountKind::BankAccount, "EUR")?;
-    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+    let paid_date = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
     let amount = PositiveMoney::new(Decimal::new(25_000, 2), currency("EUR")?)?;
     let now = Utc::now().trunc_subsecs(6);
 
@@ -4047,7 +4047,7 @@ fn ld_32_reverse_loan_payment_guards_already_amended_non_loan_payment_and_keeps_
             payment_id,
             recorded_by: member_id,
             source_account: &source_account,
-            paid_at,
+            paid_date,
             amount,
             description: None,
         },

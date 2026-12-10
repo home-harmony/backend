@@ -183,7 +183,7 @@ async fn ln_47_post_loan_payment_idempotency_replay_returns_200_and_conflicts_re
 }
 
 #[tokio::test]
-async fn ln_50_post_loan_payment_rejects_paid_at_outside_window_with_422() {
+async fn ln_50_post_loan_payment_rejects_paid_date_outside_window_with_422() {
     let fx = RoleMatrixFixture::new();
     let sys = seed_system_kind("mortgage", "Mortgage", 1).unwrap();
     let loan = sample_loan(
@@ -202,19 +202,19 @@ async fn ln_50_post_loan_payment_rejects_paid_at_outside_window_with_422() {
     let app = app_with(&fx, sys, repo, Arc::new(SpyPublisher::new()));
     let fid = fx.family_header();
     let uri = format!("/loans/{}/payments", loan.id());
-    let post = |paid_at: &str| {
+    let post = |paid_date: &str| {
         let body = payment_body(
             acct.account_id,
             "110.00",
             "100.00",
             "10.00",
-            paid_at,
+            paid_date,
             Uuid::new_v4(),
         );
         post_req(&uri, fx.member.user_id, &fid, &body.to_string()).unwrap()
     };
 
-    // Before opened_at (2026-11-01) and after tomorrow -> 422 INVALID_PAYMENT_DATE.
+    // Before opened_date (2026-11-01) and after tomorrow -> 422 INVALID_PAYMENT_DATE.
     for bad in ["2026-10-31", "2099-01-01"] {
         assert_problem(
             app.clone(),
@@ -1229,8 +1229,8 @@ fn sample_loan(
 ) -> Loan {
     let eur = CurrencyCode::try_new("EUR").unwrap_or_else(|_| unreachable!());
     let d = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap_or(NaiveDate::MIN);
-    // LN-50: opened before every `paid_at` used here (the HTTP handlers read the real clock).
-    let opened_at = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap_or(NaiveDate::MIN);
+    // LN-50: opened before every `paid_date` used here (the HTTP handlers read the real clock).
+    let opened_date = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap_or(NaiveDate::MIN);
     Loan::reconstitute(LoanParams {
         id: LoanId::new_v4(),
         family_id,
@@ -1246,7 +1246,7 @@ fn sample_loan(
         monthly_payment: PositiveMoney::new(dec!(250.00), eur).unwrap_or_else(|_| unreachable!()),
         next_payment_date: d,
         payment_due_day: 15,
-        opened_at,
+        opened_date,
         expected_payoff_date: None,
         status,
         created_at: DateTime::UNIX_EPOCH,
@@ -1259,14 +1259,14 @@ fn payment_body(
     amount: &str,
     principal: &str,
     interest: &str,
-    paid_at: &str,
+    paid_date: &str,
     idempotency_key: Uuid,
 ) -> Value {
     json!({
         "amount": { "amount": amount, "currency": "EUR" },
         "principal_portion": { "amount": principal, "currency": "EUR" },
         "interest_portion": { "amount": interest, "currency": "EUR" },
-        "paid_at": paid_at,
+        "paid_date": paid_date,
         "source_account_id": source_account_id.to_string(),
         "purpose": "installment",
         "idempotency_key": idempotency_key.to_string(),

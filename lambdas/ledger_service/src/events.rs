@@ -28,7 +28,7 @@ struct RecordedPaymentEvent<'a> {
     payment_id: LoanPaymentId,
     recorded_by: MemberId,
     source_account_id: AccountId,
-    paid_at: NaiveDate,
+    paid_date: NaiveDate,
     amount: &'a PositiveMoney,
     description: Option<TransactionDescription>,
 }
@@ -47,7 +47,7 @@ where
                 payment_id,
                 recorded_by,
                 source_account_id,
-                paid_at,
+                paid_date,
                 amount,
                 ..
             } => {
@@ -57,7 +57,7 @@ where
                     payment_id: *payment_id,
                     recorded_by: *recorded_by,
                     source_account_id: *source_account_id,
-                    paid_at: *paid_at,
+                    paid_date: *paid_date,
                     amount,
                     description,
                 };
@@ -130,7 +130,7 @@ where
                             payment_id: input.payment_id,
                             recorded_by: input.recorded_by,
                             source_account,
-                            paid_at: input.paid_at,
+                            paid_date: input.paid_date,
                             amount: input.amount.clone(),
                             description: input.description.clone(),
                         },
@@ -276,6 +276,6 @@ fn build_expected_payload(input: &RecordedPaymentEvent<'_>) -> TransactionIdempo
         category_id: None,
         tags: Vec::new(),
         description: input.description.clone(),
-        occurred_at: loan_payment_occurred_at(input.paid_at),
+        occurred_at: loan_payment_occurred_at(input.paid_date),
     }
 }

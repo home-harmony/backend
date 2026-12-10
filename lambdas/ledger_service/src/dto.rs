@@ -39,6 +39,7 @@ pub struct ListTransactionsQuery {
 
 /// Request body for `POST /categories`.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateCategoryRequest {
     pub name: String,
     pub kind: CategoryKind,
@@ -50,6 +51,7 @@ pub struct CreateCategoryRequest {
 
 /// Request body for `PUT /categories/{id}`.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateCategoryRequest {
     pub name: String,
     #[serde(default)]
@@ -79,6 +81,7 @@ pub struct ListCategoriesResponse {
 
 /// Wire representation of a currency-tagged decimal amount in write requests.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MoneyInput {
     pub amount: String,
     pub currency: String,
@@ -86,6 +89,7 @@ pub struct MoneyInput {
 
 /// Request body for `POST /transactions`.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateTransactionRequest {
     pub kind: TransactionKind,
     pub amount: MoneyInput,

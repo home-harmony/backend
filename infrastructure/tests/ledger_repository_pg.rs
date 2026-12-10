@@ -2312,13 +2312,15 @@ async fn insert_exchange_rate(
     fetched_at: DateTime<Utc>,
 ) -> Result<()> {
     sqlx::query(
-        "INSERT INTO exchange_rates (id, base_currency, quote_currency, rate, fetched_at) \
-         VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO exchange_rates \
+         (id, provider, base_currency, quote_currency, rate, rate_date, fetched_at) \
+         VALUES ($1, 'bnm', $2, $3, $4, $5, $6)",
     )
     .bind(ExchangeRateId::now_v7().into_inner())
     .bind(base)
     .bind(quote)
     .bind(rate)
+    .bind(fetched_at.date_naive())
     .bind(fetched_at)
     .execute(pool)
     .await?;
