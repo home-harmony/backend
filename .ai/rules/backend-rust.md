@@ -21,6 +21,7 @@
 
 - **Mandatory `nutype` / Typed IDs**: Every domain identifier (`FamilyId`, `MemberId`, `TransactionId`) and constrained value object (`CurrencyCode`, `FamilyName`, `MemberDisplayName`, `Email`, `Relationship`, `InviteTtl`) must use `nutype` or strongly-typed UUID newtypes (`try_new`). Never pass raw `String`, `Uuid`, or `i64` in domain signatures.
 - **Exact Money**: Monetary values must always use `rust_decimal::Decimal` (`PositiveMoney > 0` and `SignedMoney` today; unified in Sprint 4 B0 into generic `Money<S>` with `SignedMoney = Money<AnySign>`, `NonNegativeMoney = Money<NonNegative>` for `>= 0`, and `PositiveMoney = Money<Positive>` for `> 0`). **`f32` and `f64` are strictly banned.**
+- **Wire DTO Conventions ([ADR-0025](../../../documentation/decisions/0025-api-contract-and-typescript-dto-conventions.md), rules 1–13)**: snake_case field names; money as `{ amount: "<decimal string>", currency }`; `…_at` = RFC 3339 UTC timestamp, `…_date` = `YYYY-MM-DD`; lowercase snake_case enum values (extensible: adding one is non-breaking); responses serialize every key (`Option::None` → `null`, never `skip_serializing_if` on response DTOs; empty lists `[]`); request DTOs use `#[serde(deny_unknown_fields)]`; new booleans start with `is_` / `has_` / `can_`.
 - **Deterministic Collections**: Add `indexmap::{IndexMap, IndexSet}` when insertion-order maps/sets are needed, or use `BTreeMap`/`BTreeSet` when deterministic sorted order is required.
 
 ---
