@@ -9,6 +9,8 @@ use super::{
     loan::{LinkedCard, Loan},
     loan_kind::LoanKind,
     loan_payment::{LoanPayment, LoanPaymentIdempotencyPayload},
+    repayment::Strategy,
+    repayment_plan::RepaymentPlan,
     value_objects::{LoanKindName, LoanName},
 };
 use crate::errors::DomainError;
@@ -276,6 +278,25 @@ pub trait LinkedAccountBalanceReader: Send + Sync {
         family_id: FamilyId,
         account_ids: &[AccountId],
     ) -> impl Future<Output = Result<Vec<(AccountId, SignedMoney)>, DomainError>> + Send;
+}
+
+/// Storage port for generated repayment plans (`LN-52`, `LN-54`). Plans are append-only: every
+/// `POST /loans/repayment-plan/generate` inserts one row, and reads return the newest per
+/// strategy.
+pub trait RepaymentPlanRepository: Send + Sync {
+    /// Inserts `plan` (one row in `debt_repayment_plans`).
+    fn insert_plan(
+        &self,
+        plan: &RepaymentPlan,
+    ) -> impl Future<Output = Result<(), DomainError>> + Send;
+
+    /// Returns the newest plan of `family_id` for `strategy` (by `generated_at`, then `id`), or
+    /// `None` when none was stored.
+    fn find_latest_plan(
+        &self,
+        family_id: FamilyId,
+        strategy: Strategy,
+    ) -> impl Future<Output = Result<Option<RepaymentPlan>, DomainError>> + Send;
 }
 
 /// Replaces the balance of every linked loan in `loans` with its derived value, reading all card

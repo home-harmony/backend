@@ -172,6 +172,14 @@ impl DsqlLoanRepository {
     pub fn with_occ_config(pool: PgPool, occ_config: OCCRetryConfig) -> Self {
         Self { pool, occ_config }
     }
+
+    pub(super) const fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    pub(super) const fn occ_config(&self) -> &OCCRetryConfig {
+        &self.occ_config
+    }
 }
 
 impl From<sqlx::Error> for TxFailure {

@@ -8,6 +8,7 @@ pub mod loan_kind;
 pub mod loan_payment;
 pub mod ports;
 pub mod repayment;
+pub mod repayment_plan;
 pub mod value_objects;
 
 pub use loan::{
@@ -22,12 +23,17 @@ pub use loan_payment::{
 pub use ports::{
     LedgerSweepClaim, LinkedAccountBalanceReader, LinkedObligationsReader, LoanKindRepository,
     LoanPaymentListFilter, LoanRepository, LoanWithKind, PendingLedgerizationPayment,
-    RecordLoanPaymentOutcome, ZeroLinkedObligationsReader, apply_linked_balances,
+    RecordLoanPaymentOutcome, RepaymentPlanRepository, ZeroLinkedObligationsReader,
+    apply_linked_balances,
 };
 pub use repayment::{
     ExcludedLoan, LoanMonthEntry, LoanPayoffSummary, MAX_HORIZON_MONTHS, MonthlyProjection,
     PlanLoanInput, PlanLoanStatus, PlanResult, PlanSummary, RepaymentPlanCalculator,
     RepaymentPlanInput, Strategy, compute_monthly_interest,
+};
+pub use repayment_plan::{
+    PortfolioHash, PortfolioHashInput, PortfolioLoan, RepaymentPlan, RepaymentPlanParams,
+    portfolio_hash,
 };
 pub use value_objects::{AnnualInterestRate, LenderName, LoanKindName, LoanName, LoanStatus};
 

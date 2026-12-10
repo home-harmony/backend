@@ -20,6 +20,7 @@ use api::{
 use domain::{
     debt::{
         LinkedAccountBalanceReader, LinkedObligationsReader, LoanKindRepository, LoanRepository,
+        RepaymentPlanRepository,
     },
     family::MembershipReader,
     ledger::{ExchangeRateReader, FamilyCurrencyReader},
@@ -35,7 +36,12 @@ const DENY_ALL_POLICY: RouteAccessPolicy = RouteAccessPolicy::AnyOf(&[]);
 pub fn build_router<K, L, M, E, O, P>(state: AppState<K, L, M, E, O, P>) -> Router
 where
     K: LoanKindRepository + Send + Sync + 'static,
-    L: LoanRepository + LinkedAccountBalanceReader + Send + Sync + 'static,
+    L: LoanRepository
+        + LinkedAccountBalanceReader
+        + RepaymentPlanRepository
+        + Send
+        + Sync
+        + 'static,
     M: MembershipReader + FamilyCurrencyReader + Send + Sync + 'static,
     E: ExchangeRateReader + Send + Sync + 'static,
     O: LinkedObligationsReader + Send + Sync + 'static,
@@ -109,7 +115,12 @@ fn add_loan_collection_routes<K, L, M, E, O, P>(
 ) -> Router<AppState<K, L, M, E, O, P>>
 where
     K: LoanKindRepository + Send + Sync + 'static,
-    L: LoanRepository + LinkedAccountBalanceReader + Send + Sync + 'static,
+    L: LoanRepository
+        + LinkedAccountBalanceReader
+        + RepaymentPlanRepository
+        + Send
+        + Sync
+        + 'static,
     M: MembershipReader + FamilyCurrencyReader + Send + Sync + 'static,
     E: ExchangeRateReader + Send + Sync + 'static,
     O: LinkedObligationsReader + Send + Sync + 'static,
@@ -127,11 +138,17 @@ where
         ("POST", "/loans"),
         post(handlers::post_loans::<K, L, M, E, O, P>),
     );
-    family_route(
+    let router = family_route(
         router,
         state,
         ("POST", "/loans/repayment-plan/generate"),
         post(handlers::post_generate_repayment_plan::<K, L, M, E, O, P>),
+    );
+    family_route(
+        router,
+        state,
+        ("GET", "/loans/repayment-plan"),
+        get(handlers::get_stored_repayment_plan::<K, L, M, E, O, P>),
     )
 }
 

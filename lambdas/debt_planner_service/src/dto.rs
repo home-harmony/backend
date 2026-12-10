@@ -8,12 +8,12 @@ use domain::{
     debt::{
         ExcludedLoan, LenderName, Loan, LoanKind, LoanKindName, LoanMonthEntry, LoanName,
         LoanPayment, LoanPayoffSummary, LoanStatus, LoanWithKind, MonthlyProjection,
-        PaymentPurpose, PlanLoanStatus, PlanResult, PlanSummary, Strategy,
+        PaymentPurpose, PlanLoanStatus, PlanResult, PlanSummary, RepaymentPlan, Strategy,
     },
     errors::DomainError,
     shared_kernel::{
         AccountId, CurrencyCode, FamilyId, LoanId, LoanKindId, LoanPaymentId, MemberId,
-        NonNegativeMoney, PositiveMoney, SignedMoney, TransactionId, YearMonth,
+        NonNegativeMoney, PlanId, PositiveMoney, SignedMoney, TransactionId, YearMonth,
     },
 };
 
@@ -228,6 +228,42 @@ pub struct LoanPaymentResponse {
 pub struct GenerateRepaymentPlanRequest {
     pub strategy: Strategy,
     pub extra_budget: MoneyInput,
+}
+
+/// Query parameters for `GET /loans/repayment-plan` (`strategy` required, `LN-54`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredPlanQuery {
+    pub strategy: Strategy,
+}
+
+/// Response of `POST /loans/repayment-plan/generate` and `GET /loans/repayment-plan`: the plan
+/// plus its storage metadata (`LN-52`, `LN-54`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct StoredRepaymentPlanResponse {
+    pub plan_id: PlanId,
+    pub generated_at: DateTime<Utc>,
+    pub is_stale: bool,
+    pub extra_budget: NonNegativeMoney,
+    #[serde(flatten)]
+    pub plan: RepaymentPlanResponse,
+}
+
+impl StoredRepaymentPlanResponse {
+    /// Builds the response for `plan`, marked stale or fresh by the caller (`LN-54`).
+    #[must_use]
+    pub fn new(plan: RepaymentPlan, is_stale: bool) -> Self {
+        let plan_id = plan.id();
+        let generated_at = plan.generated_at();
+        let extra_budget = plan.extra_budget().clone();
+        Self {
+            plan_id,
+            generated_at,
+            is_stale,
+            extra_budget,
+            plan: RepaymentPlanResponse::from(plan.into_result()),
+        }
+    }
 }
 
 /// Summary of either the requested strategy or the minimum-only baseline.

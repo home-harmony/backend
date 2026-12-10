@@ -161,6 +161,7 @@ fn domain_error_status_and_code(err: &DomainError) -> (StatusCode, &'static str)
         E::AccountAlreadyLinked { .. } => (S::CONFLICT, "ACCOUNT_ALREADY_LINKED"),
         E::LinkedPaymentNotReversible { .. } => (S::CONFLICT, "LINKED_PAYMENT_NOT_REVERSIBLE"),
         E::LoanNotLinked { .. } => (S::CONFLICT, "LOAN_NOT_LINKED"),
+        E::PlanNotFound { .. } => (S::NOT_FOUND, "PLAN_NOT_FOUND"),
         E::AccountNotCreditCard { .. } => (S::UNPROCESSABLE_ENTITY, "ACCOUNT_NOT_CREDIT_CARD"),
         E::LoanKindNotLinkable { .. } => (S::UNPROCESSABLE_ENTITY, "LOAN_KIND_NOT_LINKABLE"),
         E::LinkedLoanKindLocked { .. } => (S::UNPROCESSABLE_ENTITY, "LINKED_LOAN_KIND_LOCKED"),
@@ -696,6 +697,13 @@ mod tests {
                 E::PayerIsLinkedAccount { account_id },
                 S::UNPROCESSABLE_ENTITY,
                 "PAYER_IS_LINKED_ACCOUNT",
+            ),
+            (
+                E::PlanNotFound {
+                    strategy: domain::debt::Strategy::Snowball,
+                },
+                S::NOT_FOUND,
+                "PLAN_NOT_FOUND",
             ),
         ]
     }

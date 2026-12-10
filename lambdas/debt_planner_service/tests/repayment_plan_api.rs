@@ -100,8 +100,9 @@ async fn ln_44_post_generate_repayment_plan_computes_recomputes_and_checks_curre
     );
     assert!(
         spy.events().await.is_empty(),
-        "LN-44: compute-only emits 0 events"
+        "LN-44: generating a plan emits 0 events"
     );
+    assert_eq!(loan_repo.plan_count().await, 1, "LN-44: one row per call");
 
     let initial_months = initial_json["summary"]["months"].as_u64().unwrap_or(0);
     let initial_first_balance = initial_json["projections"][0]["total_remaining_balance"]["amount"]
@@ -142,6 +143,7 @@ async fn ln_44_post_generate_repayment_plan_computes_recomputes_and_checks_curre
         .to_owned();
     assert_ne!(after_first_balance, initial_first_balance);
     assert!(after_json["summary"]["months"].as_u64().unwrap_or(99) <= initial_months);
+    assert_eq!(loan_repo.plan_count().await, 2, "LN-44: one row per call");
 
     // Mismatched extra_budget currency -> 422 CURRENCY_MISMATCH.
     let usd_body = json!({

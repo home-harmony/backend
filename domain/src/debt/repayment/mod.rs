@@ -71,7 +71,7 @@ pub struct ExcludedLoan {
 }
 
 /// Per-loan breakdown within a single simulated month (`LN-41`, `LN-42`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoanMonthEntry {
     pub loan_id: LoanId,
     pub starting_balance: NonNegativeMoney,
@@ -82,7 +82,7 @@ pub struct LoanMonthEntry {
 }
 
 /// Aggregated portfolio state at the end of a simulated month.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonthlyProjection {
     pub month_index: u32,
     pub year_month: YearMonth,
@@ -93,7 +93,7 @@ pub struct MonthlyProjection {
 }
 
 /// Per-loan lifetime totals produced by a simulation run (`LN-38`, `LN-39`, `LN-42`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoanPayoffSummary {
     pub loan_id: LoanId,
     pub payoff_month: Option<YearMonth>,
@@ -105,15 +105,16 @@ pub struct LoanPayoffSummary {
 }
 
 /// Portfolio summary for either the chosen strategy or the minimum-only baseline (`LN-37`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanSummary {
     pub months: u32,
     pub total_interest: NonNegativeMoney,
     pub payoff_month: Option<YearMonth>,
 }
 
-/// Complete output of [`RepaymentPlanCalculator::simulate`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Complete output of [`RepaymentPlanCalculator::simulate`]. Serializable so a stored plan
+/// keeps its whole result (`LN-52`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanResult {
     pub strategy: Strategy,
     pub plan_currency: CurrencyCode,

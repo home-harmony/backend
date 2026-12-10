@@ -31,7 +31,8 @@ use domain::{
         LedgerSweepClaim, LinkedAccountBalanceReader, LinkedCard, Loan, LoanKind, LoanKindName,
         LoanKindParams, LoanKindRepository, LoanName, LoanPayment, LoanPaymentIdempotencyPayload,
         LoanPaymentListFilter, LoanPaymentParams, LoanRepository, LoanWithKind,
-        PendingLedgerizationPayment, RecordLoanPaymentOutcome, ZeroLinkedObligationsReader,
+        PendingLedgerizationPayment, RecordLoanPaymentOutcome, RepaymentPlan,
+        RepaymentPlanRepository, Strategy, ZeroLinkedObligationsReader,
     },
     errors::DomainError,
     events::DomainEvent,
@@ -94,6 +95,8 @@ pub struct InMemoryLoanRepo {
     accounts: Mutex<Vec<(FamilyId, AccountAccess)>>,
     /// Ledger-derived card balances served by [`LinkedAccountBalanceReader`] (`LN-25`).
     card_balances: Mutex<Vec<(FamilyId, AccountId, SignedMoney)>>,
+    /// Stored plans served by [`RepaymentPlanRepository`] (`LN-52`), in insertion order.
+    plans: Mutex<Vec<RepaymentPlan>>,
     fail_all: Option<String>,
 }
 
@@ -235,8 +238,14 @@ impl InMemoryLoanRepo {
             payments: Mutex::new(Vec::new()),
             accounts: Mutex::new(accounts),
             card_balances: Mutex::new(Vec::new()),
+            plans: Mutex::new(Vec::new()),
             fail_all: None,
         }
+    }
+
+    /// Number of stored plans across all families (`LN-52`).
+    pub async fn plan_count(&self) -> usize {
+        self.plans.lock().await.len()
     }
 
     pub fn failing(message: impl Into<String>) -> Self {
@@ -356,6 +365,30 @@ impl LinkedAccountBalanceReader for InMemoryLoanRepo {
             out.push((account_id, balance));
         }
         Ok(out)
+    }
+}
+
+impl RepaymentPlanRepository for InMemoryLoanRepo {
+    async fn insert_plan(&self, plan: &RepaymentPlan) -> Result<(), DomainError> {
+        self.check_fail()?;
+        self.plans.lock().await.push(plan.clone());
+        Ok(())
+    }
+
+    async fn find_latest_plan(
+        &self,
+        family_id: FamilyId,
+        strategy: Strategy,
+    ) -> Result<Option<RepaymentPlan>, DomainError> {
+        self.check_fail()?;
+        Ok(self
+            .plans
+            .lock()
+            .await
+            .iter()
+            .filter(|plan| plan.family_id() == family_id && plan.strategy() == strategy)
+            .max_by_key(|plan| (plan.generated_at(), plan.id().into_inner()))
+            .cloned())
     }
 }
 

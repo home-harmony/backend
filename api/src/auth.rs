@@ -343,6 +343,13 @@ pub const DEBT_ROUTE_POLICIES: &[RoutePolicy] = &[
     },
     RoutePolicy {
         method: "GET",
+        path: "/loans/repayment-plan",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ViewLoans),
+        },
+    },
+    RoutePolicy {
+        method: "GET",
         path: "/loans/{id}",
         scope: RouteScope::FamilyScoped {
             policy: RouteAccessPolicy::Require(FamilyMemberCapability::ViewLoans),
@@ -1300,7 +1307,7 @@ mod tests {
 
     #[test]
     fn debt_route_policies_cover_all_13_routes_with_expected_role_gates() {
-        assert_eq!(DEBT_ROUTE_POLICIES.len(), 15);
+        assert_eq!(DEBT_ROUTE_POLICIES.len(), 16);
         let member_id = MemberId::new_v4();
         let owner = FamilyActor::new(member_id, Role::Owner, &[]);
         let member = FamilyActor::new(member_id, Role::Member, &[]);

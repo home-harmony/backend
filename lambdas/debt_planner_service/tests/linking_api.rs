@@ -387,6 +387,37 @@ async fn ln_25_reads_and_plans_use_the_derived_card_balance() {
 }
 
 #[tokio::test]
+async fn ln_25_plan_leaves_out_a_linked_loan_whose_card_has_no_debt() {
+    let w = World::new();
+    let linked = w.linked_loan(&w.card).await;
+    let manual = w.manual_loan(w.mortgage.id()).await;
+    w.set_card(&w.card, dec!(0.00)).await;
+
+    let (status, plan) = w
+        .post(
+            "/loans/repayment-plan/generate",
+            &json!({
+                "strategy": "avalanche",
+                "extra_budget": { "amount": "0.00", "currency": "EUR" }
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    let ids: Vec<&str> = plan["loan_summaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["loan_id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        [manual.as_str()],
+        "zero-debt linked loan {linked} left out"
+    );
+    assert!(plan["excluded_loans"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn ln_26_payment_on_a_linked_loan_goes_into_the_card_principal_only() {
     let w = World::new();
     w.set_card(&w.card, dec!(-300.00)).await;

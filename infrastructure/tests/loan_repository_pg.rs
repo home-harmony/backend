@@ -21,8 +21,10 @@ use domain::{
     debt::{
         AnnualInterestRate, LenderName, LinkedAccountBalanceReader, Loan, LoanKind, LoanKindName,
         LoanKindRepository, LoanName, LoanPaymentIdempotencyPayload, LoanPaymentListFilter,
-        LoanRepository, LoanStatus, PaymentPurpose, RecordLoanPaymentOutcome,
-        RecordLoanPaymentParams, RegisterLoanParams, UpdateLoanParams,
+        LoanRepository, LoanStatus, PaymentPurpose, PlanLoanInput, PlanLoanStatus, PortfolioHash,
+        RecordLoanPaymentOutcome, RecordLoanPaymentParams, RegisterLoanParams, RepaymentPlan,
+        RepaymentPlanCalculator, RepaymentPlanInput, RepaymentPlanRepository, Strategy,
+        UpdateLoanParams,
     },
     errors::DomainError,
     family::{Family, FamilyName, FamilyRepository, MemberDisplayName},
@@ -33,7 +35,7 @@ use domain::{
     },
     shared_kernel::{
         AccountId, CurrencyCode, FamilyActor, FamilyId, LoanId, LoanKindId, MemberId,
-        NonNegativeMoney, PositiveMoney, Role, SignedMoney, TransactionId, UserId,
+        NonNegativeMoney, PositiveMoney, Role, SignedMoney, TransactionId, UserId, YearMonth,
     },
 };
 use infrastructure::{
@@ -744,6 +746,96 @@ async fn ln_23_concurrent_links_of_one_card_commit_once_and_deleted_loans_releas
     let after = loan_repo.read_card_balances(fid, &[card_c.id()]).await?;
     assert_eq!(after[0].1.amount(), dec(-20_000, 2));
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn ln_54_stored_plans_round_trip_and_newest_per_strategy_is_returned_per_family() -> Result<()>
+{
+    let (_container, pool) = start_migrated_postgres().await?;
+    let (fam_repo, _kind_repo, loan_repo) = repos(&pool);
+    let (f1, _) = seed_family(&fam_repo, "Plan Family").await?;
+    let (f2, _) = seed_family(&fam_repo, "Other Family").await?;
+
+    assert!(
+        loan_repo
+            .find_latest_plan(f1, Strategy::Avalanche)
+            .await?
+            .is_none()
+    );
+    let t1 = sample_plan(f1, Strategy::Avalanche, "a", pay_now())?;
+    let t2 = sample_plan(
+        f1,
+        Strategy::Avalanche,
+        "b",
+        pay_now() + Duration::seconds(5),
+    )?;
+    let snow = sample_plan(f1, Strategy::Snowball, "c", pay_now())?;
+    let foreign = sample_plan(f2, Strategy::Avalanche, "d", pay_now() + Duration::days(1))?;
+    for plan in [&t2, &t1, &snow, &foreign] {
+        loan_repo.insert_plan(plan).await?;
+    }
+
+    let latest = loan_repo
+        .find_latest_plan(f1, Strategy::Avalanche)
+        .await?
+        .context("avalanche plan stored")?;
+    assert_eq!(latest, t2, "newest plan, full JSONB round trip");
+    let snowball = loan_repo.find_latest_plan(f1, Strategy::Snowball).await?;
+    assert_eq!(snowball, Some(snow));
+    assert_eq!(
+        loan_repo.find_latest_plan(f2, Strategy::Avalanche).await?,
+        Some(foreign)
+    );
+    assert!(
+        loan_repo
+            .find_latest_plan(f2, Strategy::Snowball)
+            .await?
+            .is_none()
+    );
+
+    let (payoff, saved): (Option<NaiveDate>, Option<Decimal>) = sqlx::query_as(
+        "SELECT estimated_payoff_date, interest_saved_value FROM debt_repayment_plans WHERE id = $1",
+    )
+    .bind(t2.id().into_inner())
+    .fetch_one(&pool)
+    .await?;
+    let payoff_month = t2.result().summary.payoff_month.context("plan pays off")?;
+    assert_eq!(payoff, Some(payoff_month.end_of_month_utc().date_naive()));
+    assert_eq!(saved, Some(t2.result().interest_saved.amount()));
+    Ok(())
+}
+
+/// A small real engine result for `family_id`, stored with a hash of repeated `hash_char`.
+fn sample_plan(
+    family_id: FamilyId,
+    strategy: Strategy,
+    hash_char: &str,
+    generated_at: DateTime<Utc>,
+) -> Result<RepaymentPlan> {
+    let eur = CurrencyCode::try_new("EUR")?;
+    let budget = NonNegativeMoney::new(dec(5_000, 2), eur.clone())?;
+    let result = RepaymentPlanCalculator::simulate(&RepaymentPlanInput {
+        strategy,
+        plan_currency: eur.clone(),
+        start_month: YearMonth::from_ym(2027, 1)?,
+        extra_budget: budget.clone(),
+        loans: vec![PlanLoanInput {
+            loan_id: LoanId::new_v4(),
+            balance: NonNegativeMoney::new(dec(120_000, 2), eur.clone())?,
+            annual_rate_fraction: dec(18, 2),
+            minimum: NonNegativeMoney::new(dec(10_000, 2), eur)?,
+            status: PlanLoanStatus::Active,
+        }],
+    })?;
+    let hash = PortfolioHash::try_from_hex(&hash_char.repeat(64))?;
+    Ok(RepaymentPlan::generate_at(
+        family_id,
+        budget,
+        hash,
+        result,
+        generated_at,
+    )?)
 }
 
 async fn system_kind_by_code(

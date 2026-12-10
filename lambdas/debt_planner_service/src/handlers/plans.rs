@@ -1,9 +1,12 @@
-//! Compute-only repayment plan generation handler (`POST /loans/repayment-plan/generate`, `LN-44`, `LN-45`).
+//! Repayment plan handlers: `POST /loans/repayment-plan/generate` computes and stores a plan
+//! (`LN-44`, `LN-45`, `LN-52`); `GET /loans/repayment-plan?strategy=` returns the newest stored
+//! plan with `is_stale` (`LN-53`, `LN-54`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use axum::{
-    extract::State,
+    extract::{Query, State, rejection::QueryRejection},
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
@@ -11,14 +14,15 @@ use rust_decimal::{Decimal, RoundingStrategy};
 
 use api::{
     auth::AuthClaims,
-    errors::{ApiJson, domain_error_response},
+    errors::{ApiError, ApiJson, domain_error_response},
     response::ok,
 };
 use domain::{
     debt::{
         LinkedAccountBalanceReader, LinkedObligationsReader, Loan, LoanRepository, LoanStatus,
-        PlanLoanInput, RepaymentPlanCalculator, RepaymentPlanInput, apply_linked_balances,
-        plan_loan_input_from_loan,
+        PlanLoanInput, PortfolioHash, PortfolioHashInput, PortfolioLoan, RepaymentPlan,
+        RepaymentPlanCalculator, RepaymentPlanInput, RepaymentPlanRepository, Strategy,
+        apply_linked_balances, plan_loan_input_from_loan, portfolio_hash,
     },
     errors::DomainError,
     ledger::{ExchangeRateReader, FamilyCurrencyReader},
@@ -28,10 +32,11 @@ use domain::{
 use super::parse_non_negative_money;
 use crate::{
     app_state::AppState,
-    dto::{GenerateRepaymentPlanRequest, RepaymentPlanResponse},
+    dto::{GenerateRepaymentPlanRequest, StoredPlanQuery, StoredRepaymentPlanResponse},
 };
 
-/// `POST /loans/repayment-plan/generate` — computes one strategy + baseline on demand (`ViewLoans`).
+/// `POST /loans/repayment-plan/generate` — computes one strategy + baseline and stores it
+/// (`ViewLoans`; `LN-52`).
 pub async fn post_generate_repayment_plan<K, L, M, E, O, P>(
     State(state): State<AppState<K, L, M, E, O, P>>,
     claims: AuthClaims,
@@ -39,7 +44,12 @@ pub async fn post_generate_repayment_plan<K, L, M, E, O, P>(
 ) -> Response
 where
     K: Send + Sync + 'static,
-    L: LoanRepository + LinkedAccountBalanceReader + Send + Sync + 'static,
+    L: LoanRepository
+        + LinkedAccountBalanceReader
+        + RepaymentPlanRepository
+        + Send
+        + Sync
+        + 'static,
     M: FamilyCurrencyReader + Send + Sync + 'static,
     E: ExchangeRateReader + Send + Sync + 'static,
     O: LinkedObligationsReader + Send + Sync + 'static,
@@ -55,9 +65,9 @@ async fn generate_plan_workflow<K, L, M, E, O, P>(
     state: &AppState<K, L, M, E, O, P>,
     claims: &AuthClaims,
     req: GenerateRepaymentPlanRequest,
-) -> Result<RepaymentPlanResponse, DomainError>
+) -> Result<StoredRepaymentPlanResponse, DomainError>
 where
-    L: LoanRepository + LinkedAccountBalanceReader,
+    L: LoanRepository + LinkedAccountBalanceReader + RepaymentPlanRepository,
     M: FamilyCurrencyReader,
     E: ExchangeRateReader,
     O: LinkedObligationsReader,
@@ -83,14 +93,119 @@ where
     )
     .await?;
 
+    let hash = current_portfolio_hash(
+        &*state.obligations_reader,
+        claims.family_id,
+        req.strategy,
+        &extra_budget,
+        &home_currency,
+        &loans,
+    )
+    .await?;
+    let now = Utc::now();
     let result = RepaymentPlanCalculator::simulate(&RepaymentPlanInput {
         strategy: req.strategy,
         plan_currency: home_currency,
-        start_month: YearMonth::from_utc(Utc::now())?,
-        extra_budget,
+        start_month: YearMonth::from_utc(now)?,
+        extra_budget: extra_budget.clone(),
         loans: plan_loans,
     })?;
-    Ok(RepaymentPlanResponse::from(result))
+    // `LN-52`: every generation is stored; reads return the newest per strategy.
+    let plan = RepaymentPlan::generate_at(claims.family_id, extra_budget, hash, result, now)?;
+    state.loan_repo.insert_plan(&plan).await?;
+    Ok(StoredRepaymentPlanResponse::new(plan, false))
+}
+
+/// `GET /loans/repayment-plan?strategy=` — the newest stored plan for `strategy` with
+/// `is_stale` (`ViewLoans`; `LN-54`).
+pub async fn get_stored_repayment_plan<K, L, M, E, O, P>(
+    State(state): State<AppState<K, L, M, E, O, P>>,
+    claims: AuthClaims,
+    query: Result<Query<StoredPlanQuery>, QueryRejection>,
+) -> Response
+where
+    K: Send + Sync + 'static,
+    L: LoanRepository + RepaymentPlanRepository + Send + Sync + 'static,
+    M: FamilyCurrencyReader + Send + Sync + 'static,
+    E: Send + Sync + 'static,
+    O: LinkedObligationsReader + Send + Sync + 'static,
+    P: Send + Sync + 'static,
+{
+    let strategy = match query {
+        Ok(Query(q)) => q.strategy,
+        Err(err) => {
+            return ApiError::problem(
+                StatusCode::BAD_REQUEST,
+                "INVALID_QUERY_PARAM",
+                err.body_text(),
+            )
+            .into_response();
+        }
+    };
+    match stored_plan_workflow(&state, &claims, strategy).await {
+        Ok(resp) => ok(resp).into_response(),
+        Err(err) => domain_error_response(err),
+    }
+}
+
+async fn stored_plan_workflow<K, L, M, E, O, P>(
+    state: &AppState<K, L, M, E, O, P>,
+    claims: &AuthClaims,
+    strategy: Strategy,
+) -> Result<StoredRepaymentPlanResponse, DomainError>
+where
+    L: LoanRepository + RepaymentPlanRepository,
+    M: FamilyCurrencyReader,
+    O: LinkedObligationsReader,
+{
+    let plan = state
+        .loan_repo
+        .find_latest_plan(claims.family_id, strategy)
+        .await?
+        .ok_or(DomainError::PlanNotFound { strategy })?;
+    let home_currency = resolve_home_currency(&*state.membership_reader, claims.family_id).await?;
+    let loans = state
+        .loan_repo
+        .list_for_family(claims.family_id, false)
+        .await?;
+    let current = current_portfolio_hash(
+        &*state.obligations_reader,
+        claims.family_id,
+        strategy,
+        plan.extra_budget(),
+        &home_currency,
+        &loans,
+    )
+    .await?;
+    let is_stale = plan.is_stale(&current);
+    Ok(StoredRepaymentPlanResponse::new(plan, is_stale))
+}
+
+/// [`portfolio_hash`] of the family's non-deleted `loans` as they are now (`LN-53`). A linked
+/// loan contributes no balance, and amounts stay in loan currency, so FX rates play no part.
+async fn current_portfolio_hash<O: LinkedObligationsReader>(
+    obligations_reader: &O,
+    family_id: FamilyId,
+    strategy: Strategy,
+    extra_budget: &NonNegativeMoney,
+    plan_currency: &CurrencyCode,
+    loans: &[domain::debt::LoanWithKind],
+) -> Result<PortfolioHash, DomainError> {
+    let mut inputs = Vec::with_capacity(loans.len());
+    for pair in loans.iter().filter(|pair| !pair.loan.is_deleted()) {
+        let loan = &pair.loan;
+        let linked = obligations_reader
+            .sum_monthly_obligations(family_id, loan.id(), loan.currency())
+            .await?;
+        let minimum = linked.add_positive(loan.monthly_payment())?;
+        inputs.push(PortfolioLoan::from_loan(loan, minimum.amount()));
+    }
+    Ok(portfolio_hash(&PortfolioHashInput {
+        strategy,
+        extra_budget,
+        plan_currency,
+        loans: &inputs,
+    }))
 }
 
 async fn resolve_home_currency<M: FamilyCurrencyReader>(
@@ -156,7 +271,7 @@ async fn build_plan_loans<O: LinkedObligationsReader>(
     rates: &BTreeMap<CurrencyCode, Decimal>,
 ) -> Result<Vec<PlanLoanInput>, DomainError> {
     let mut out = Vec::with_capacity(loans.len());
-    for pair in loans {
+    for pair in loans.iter().filter(|pair| !is_debt_free_linked(&pair.loan)) {
         let input = build_single_plan_loan(
             obligations_reader,
             family_id,
@@ -168,6 +283,16 @@ async fn build_plan_loans<O: LinkedObligationsReader>(
         out.push(input);
     }
     Ok(out)
+}
+
+/// An active linked loan whose card carries no debt (derived balance `0`, `LN-25`). It stays
+/// `Active` (a linked loan is never paid off), but there is nothing to simulate, and the engine
+/// requires a positive balance for every active loan, so it is left out of the plan.
+fn is_debt_free_linked(loan: &Loan) -> bool {
+    loan.linked_account_id().is_some()
+        && !loan.is_deleted()
+        && loan.status() == LoanStatus::Active
+        && loan.current_balance().is_zero()
 }
 
 async fn build_single_plan_loan<O: LinkedObligationsReader>(

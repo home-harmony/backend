@@ -294,6 +294,11 @@ pub enum DomainError {
     #[error("Loan {loan_id} is not linked to an account")]
     LoanNotLinked { loan_id: LoanId },
 
+    #[error("No stored repayment plan for strategy {strategy}")]
+    PlanNotFound {
+        strategy: crate::debt::repayment::Strategy,
+    },
+
     #[error("Exchange rate unavailable for currency pairs: {missing_pairs:?}")]
     ExchangeRateUnavailable { missing_pairs: Vec<String> },
 

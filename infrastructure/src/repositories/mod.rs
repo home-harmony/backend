@@ -11,6 +11,7 @@ mod loan_payment_sql;
 mod loan_payment_sweep_sql;
 pub mod loan_repository;
 pub mod payment_account_repository;
+mod repayment_plan_repository;
 pub mod transaction_repository;
 
 pub use account_snapshot_repository::DsqlAccountSnapshotRepository;
