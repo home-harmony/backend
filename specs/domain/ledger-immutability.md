@@ -61,12 +61,22 @@
 | `LD-30` | `Approved` | `adr:0009` | **(2b)** Any caller, including `Role::Owner` | `POST /transactions` with `kind = "loan_payment"` | `422` (`INVARIANT_VIOLATION`); nothing stored. A `loan_payment` row is created only from `LoanPaymentRecorded` (`LD-28`) |
 | `LD-31` | `Approved` | `adr:0009` | Active un-amended `loan_payment` row `T` (family `F`, `source = A`, `amount = 250.00 EUR`, `occurred_at = 2026-12-10T12:00:00Z`, `idempotency_key = derive_loan_payment_idempotency_key(F, P)`); `LoanPaymentReversed` for `P` by `M1` (Sprint 4 B6) | `Transaction::reverse_loan_payment_at(&T, false, payment_id: P, reversed_by: M1, now)` | `Ok`; one `Reversal` row: `source_account_id == None`, `destination_account_id == Some(A)`, `amount == 250.00 EUR`, `amendment_of_id == Some(T.id)`, `idempotency_key == derive_reversal_idempotency_key(F, P)`, `occurred_at == 2026-12-10T12:00:00Z` (original business date), `created_at == now`; **no corrected row**; emits `[LoanPaymentReversalLedgerized { family_id: F, payment_id: P, reversal_transaction_id, amendment_of_id: T.id, source_account_id: None, destination_account_id: Some(A), amount, original_occurred_at, reversed_by: M1, occurred_at: now }]`; `TransactionReversed` is not emitted |
 | `LD-32` | `Approved` | `adr:0009` | (a) `T` already reversed (`is_already_amended == true`); (b) `T` is not `kind == LoanPayment`; (c) **(2a)** `LoanPaymentReversed` for `P` delivered twice | (a)(b) `Transaction::reverse_loan_payment_at(..)`; (c) consumer handles both | (a) `Err(DomainError::TransactionAlreadyAmended { transaction_id })`; (b) `Err(DomainError::InvariantViolation { .. })`; (c) exactly 1 `Reversal` row, `LoanPaymentReversalLedgerized` with the same `reversal_transaction_id` on both deliveries. After reversal, `T.capabilities_for(..)` still returns `can_amend == false && can_delete == false` (`LD-25`) |
+| `LD-33` | `Draft` | `adr:0014` | `LoanPaymentRecorded` for payment `P` (family `F`, payer `A`, loan amount `250.00 EUR`) with (a) `A` in `EUR`, `destination_account_id = None`, `source_amount = None`; (b) `A` in `MDL`, `destination_account_id = None`, `source_amount = Some(4875.00 MDL)`; (c) `A` in `EUR`, `destination_account_id = Some(C)` (linked card `C`, `EUR`), `source_amount = None`; (d) `A` in `MDL`, `destination_account_id = Some(C)`, `source_amount = Some(4875.00 MDL)`; (e) as (c) with `C` soft-deleted | `Transaction::record_loan_payment_at(params from the event, now)` (Sprint 5 B1/B4; ADR-0014 revision 2026-12-10, `S5-P0-8`) | The row's `amount` is always what leaves the payer account, in its currency; `destination_amount` follows the cross-currency rule of `LD-08`/`LD-09`. (a) as `LD-28`: `amount == 250.00 EUR`, `destination_account_id == None`, `destination_amount == None`. (b) `amount == 4875.00 MDL`, `destination_account_id == None`, `destination_amount == Some(250.00 EUR)`; `implied_rate()` works as in `LD-10`. (c) `amount == 250.00 EUR`, `destination_account_id == Some(C)`, `destination_amount == None`; `snapshot_worker` treats the row as an outflow from `A` and an inflow to `C`. (d) `amount == 4875.00 MDL`, `destination_account_id == Some(C)`, `destination_amount == Some(250.00 EUR)`. (e) `Err(DomainError::AccountDeleted { account_id: C })`; the consumer leaves the message to the DLQ/sweep path as for a deleted payer. `kind`, `category_id`, `description`, `idempotency_key` and `occurred_at` as in `LD-28` |
 
 ---
 
 ## Open Questions
 
 *(None)*
+
+---
+
+## Proposed Revisions (approved by the human 2026-12-10; applied in Sprint 5 B0/B4)
+
+`LD-33` (above) was approved as written on 2026-12-10; it keeps `Status: Draft` until the slice that adds its tests sets `Approved`.
+
+- **ADR-0025 D3 rename (`S5-P0-2` A, Sprint 5 B0):** in `LD-28`, `paid_at` → `paid_date` (the `LoanPaymentRecorded` field and the `occurred_at = paid_date 12:00:00Z` rule). No behaviour changes. Applied in place in B0 with the code.
+- **`LD-31` follow-on of `LD-33` (Sprint 5 B4):** the standalone `Reversal` of a cross-currency or linked `loan_payment` row copies the original row's `amount`, `destination_account_id` and `destination_amount`, so the reversal undoes exactly the original movement. B4 adds this sentence to `LD-31` and a test case for it.
 
 ---
 
