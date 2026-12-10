@@ -283,6 +283,27 @@ where
     Ok(Updated { value, events })
 }
 
+/// Loads one [`PaymentAccount`] of `family_id` (soft-deleted included) inside the caller's
+/// transaction, for the linked-card balance read (`LN-25`).
+pub(super) async fn fetch_account_in_tx(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    account_id: AccountId,
+) -> Result<Option<Result<PaymentAccount, DomainError>>, sqlx::Error> {
+    let row = sqlx::query_as::<_, PaymentAccountRow>(
+        "SELECT id, family_id, owner_member_id, name, kind, currency, opening_balance, \
+                credit_limit, last_four, bank_name, color, included_in_budget, \
+                created_at, deleted_at \
+         FROM payment_accounts \
+         WHERE family_id = $1 AND id = $2",
+    )
+    .bind(family_id.into_inner())
+    .bind(account_id.into_inner())
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(reconstitute_account))
+}
+
 async fn fetch_account_row_for_update(
     conn: &mut PgConnection,
     family_id: FamilyId,

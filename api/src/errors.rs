@@ -157,6 +157,17 @@ fn domain_error_status_and_code(err: &DomainError) -> (StatusCode, &'static str)
         E::InvalidStatusTransition { .. } => (S::CONFLICT, "INVALID_STATUS_TRANSITION"),
         E::PaymentNotLatest { .. } => (S::CONFLICT, "PAYMENT_NOT_LATEST"),
         E::PaymentAlreadyReversed { .. } => (S::CONFLICT, "PAYMENT_ALREADY_REVERSED"),
+        E::LoanAlreadyLinked { .. } => (S::CONFLICT, "LOAN_ALREADY_LINKED"),
+        E::AccountAlreadyLinked { .. } => (S::CONFLICT, "ACCOUNT_ALREADY_LINKED"),
+        E::LinkedPaymentNotReversible { .. } => (S::CONFLICT, "LINKED_PAYMENT_NOT_REVERSIBLE"),
+        E::LoanNotLinked { .. } => (S::CONFLICT, "LOAN_NOT_LINKED"),
+        E::AccountNotCreditCard { .. } => (S::UNPROCESSABLE_ENTITY, "ACCOUNT_NOT_CREDIT_CARD"),
+        E::LoanKindNotLinkable { .. } => (S::UNPROCESSABLE_ENTITY, "LOAN_KIND_NOT_LINKABLE"),
+        E::LinkedLoanKindLocked { .. } => (S::UNPROCESSABLE_ENTITY, "LINKED_LOAN_KIND_LOCKED"),
+        E::LinkedLoanBalanceDerived { .. } => {
+            (S::UNPROCESSABLE_ENTITY, "LINKED_LOAN_BALANCE_DERIVED")
+        }
+        E::PayerIsLinkedAccount { .. } => (S::UNPROCESSABLE_ENTITY, "PAYER_IS_LINKED_ACCOUNT"),
         E::Internal { .. } => (S::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"),
         E::CurrencyMismatch { .. } => (S::UNPROCESSABLE_ENTITY, "CURRENCY_MISMATCH"),
         E::NonPositiveAmount { .. } => (S::UNPROCESSABLE_ENTITY, "NON_POSITIVE_AMOUNT"),
@@ -319,6 +330,7 @@ mod tests {
         cases.extend(sprint_3_account_category_error_cases());
         cases.extend(sprint_3_tx_idempotency_error_cases());
         cases.extend(sprint_4_debt_non_validation_cases());
+        cases.extend(sprint_5_linking_cases());
         cases
     }
 
@@ -632,6 +644,58 @@ mod tests {
                 E::PaymentAlreadyReversed { payment_id: pay_id },
                 S::CONFLICT,
                 "PAYMENT_ALREADY_REVERSED",
+            ),
+        ]
+    }
+
+    /// ADR-0014 revision 2026-12-10 (`LN-22..27`, `LN-57`).
+    fn sprint_5_linking_cases() -> Vec<(DomainError, StatusCode, &'static str)> {
+        use DomainError as E;
+        use StatusCode as S;
+        let (account_id, loan_id) = (AccountId::new_v4(), LoanId::new_v4());
+        let payment_id = LoanPaymentId::now_v7();
+        let loan_kind_id = LoanKindId::new_v4();
+        vec![
+            (
+                E::LoanAlreadyLinked { loan_id },
+                S::CONFLICT,
+                "LOAN_ALREADY_LINKED",
+            ),
+            (
+                E::AccountAlreadyLinked { account_id },
+                S::CONFLICT,
+                "ACCOUNT_ALREADY_LINKED",
+            ),
+            (
+                E::LinkedPaymentNotReversible { payment_id },
+                S::CONFLICT,
+                "LINKED_PAYMENT_NOT_REVERSIBLE",
+            ),
+            (E::LoanNotLinked { loan_id }, S::CONFLICT, "LOAN_NOT_LINKED"),
+            (
+                E::AccountNotCreditCard { account_id },
+                S::UNPROCESSABLE_ENTITY,
+                "ACCOUNT_NOT_CREDIT_CARD",
+            ),
+            (
+                E::LoanKindNotLinkable { loan_kind_id },
+                S::UNPROCESSABLE_ENTITY,
+                "LOAN_KIND_NOT_LINKABLE",
+            ),
+            (
+                E::LinkedLoanKindLocked { loan_id },
+                S::UNPROCESSABLE_ENTITY,
+                "LINKED_LOAN_KIND_LOCKED",
+            ),
+            (
+                E::LinkedLoanBalanceDerived { loan_id },
+                S::UNPROCESSABLE_ENTITY,
+                "LINKED_LOAN_BALANCE_DERIVED",
+            ),
+            (
+                E::PayerIsLinkedAccount { account_id },
+                S::UNPROCESSABLE_ENTITY,
+                "PAYER_IS_LINKED_ACCOUNT",
             ),
         ]
     }

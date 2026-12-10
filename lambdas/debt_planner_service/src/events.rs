@@ -295,8 +295,9 @@ mod tests {
     use super::*;
     use domain::{
         debt::{
-            Loan, LoanName, LoanPayment, LoanPaymentIdempotencyPayload, LoanPaymentListFilter,
-            LoanPaymentParams, LoanWithKind, PaymentPurpose, RecordLoanPaymentOutcome,
+            LinkedCard, Loan, LoanName, LoanPayment, LoanPaymentIdempotencyPayload,
+            LoanPaymentListFilter, LoanPaymentParams, LoanWithKind, PaymentPurpose,
+            RecordLoanPaymentOutcome,
         },
         ledger::AccountAccess,
         shared_kernel::{
@@ -326,6 +327,27 @@ mod tests {
         async fn insert_new(&self, _: &Loan) -> Result<(), DomainError> {
             Ok(())
         }
+        async fn register_linked<
+            F: Fn(&AccountAccess) -> Result<(Loan, Vec<DomainEvent>), DomainError> + Send + Sync,
+        >(
+            &self,
+            _: FamilyId,
+            account_id: AccountId,
+            _: F,
+        ) -> Result<(Loan, Vec<DomainEvent>), DomainError> {
+            Err(DomainError::AccountNotFound { account_id })
+        }
+        async fn link_account<
+            F: Fn(&mut Loan, &AccountAccess) -> Result<Vec<DomainEvent>, DomainError> + Send + Sync,
+        >(
+            &self,
+            _: FamilyId,
+            id: LoanId,
+            _: AccountId,
+            _: F,
+        ) -> Result<Updated<Loan>, DomainError> {
+            Err(DomainError::LoanNotFound { loan_id: id })
+        }
         async fn update<
             T: Send,
             F: Fn(&mut Loan) -> Result<(T, Vec<DomainEvent>), DomainError> + Send + Sync,
@@ -341,6 +363,7 @@ mod tests {
             F: Fn(
                     &mut Loan,
                     &AccountAccess,
+                    Option<&LinkedCard>,
                     Option<NaiveDate>,
                 ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>
                 + Send
@@ -432,6 +455,7 @@ mod tests {
                 loan_id: LoanId::new_v4(),
                 family_id: FamilyId::new_v4(),
                 source_account_id: AccountId::new_v4(),
+                destination_account_id: None,
                 recorded_by: MemberId::new_v4(),
                 paid_date: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
                 amount: PositiveMoney::new(Decimal::new(10_000, 2), eur.clone()).unwrap(),

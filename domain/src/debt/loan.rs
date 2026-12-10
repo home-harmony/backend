@@ -18,6 +18,15 @@
 //! - `paid_date` must lie in `max(opened_date, latest non-reversed paid_date) ..= today + 1` (`LN-50`).
 //! - Soft-deleted loans reject updates, repeated soft-deletes, and new payments (`LoanDeleted`).
 //! - The aggregate never reads the clock: every lifecycle method takes `now` (`IMP-14`).
+//!
+//! # Credit-card linking (ADR-0014 revision 2026-12-10, `LN-22..27`, `LN-57`)
+//! - Only a loan of the system `credit_card` kind can be linked, to an active `CreditCard`
+//!   account in the loan's currency; linking and unlinking emit no event.
+//! - A linked loan's balance is derived: `max(0, −card balance)` ([`Loan::apply_linked_card_balance`]).
+//!   The stored balance is not changed while linked; unlink freezes the derived value.
+//! - While linked the kind is locked and `current_balance` is never an input.
+//! - Linked payments have `interest_portion = 0`, go into the card, never pay the loan off, and
+//!   cannot be reversed after unlink.
 
 use chrono::{DateTime, Datelike, NaiveDate, TimeDelta, Utc};
 use rust_decimal::Decimal;
@@ -32,16 +41,48 @@ use super::{
     value_objects::{AnnualInterestRate, LenderName, LoanName, LoanStatus},
 };
 use crate::{
+    accounts::AccountKind,
     errors::DomainError,
     events::DomainEvent,
     ledger::{AccountAccess, authorize_account_recording},
     shared_kernel::{
         authz::{FamilyActor, FamilyMemberCapability},
         currency_code::CurrencyCode,
-        ids::{FamilyId, LoanId, LoanKindId, LoanPaymentId},
-        money::{NonNegativeMoney, PositiveMoney},
+        ids::{AccountId, FamilyId, LoanId, LoanKindId, LoanPaymentId},
+        money::{NonNegativeMoney, PositiveMoney, SignedMoney},
     },
 };
+
+/// Code of the only loan kind that can be linked to a card account (system kind, `LN-22`).
+pub const LINKABLE_LOAN_KIND_CODE: &str = "credit_card";
+
+/// Where a loan's `current_balance` comes from (`LoanResponse.balance_source`, ADR-0014).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BalanceSource {
+    /// Stored and changed by payments and reversals.
+    Manual,
+    /// Derived from the linked card's ledger balance at read time (`LN-25`).
+    LinkedAccount,
+}
+
+impl BalanceSource {
+    /// Wire value: `"manual"` or `"linked_account"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::LinkedAccount => "linked_account",
+        }
+    }
+}
+
+/// The linked card as seen by a payment on a linked loan (`LN-26`): its access facts and its
+/// ledger-derived balance before the payment (negative = debt).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedCard {
+    pub access: AccountAccess,
+    pub balance: SignedMoney,
+}
 
 /// Parameters for registering a new [`Loan`].
 #[derive(Debug, Clone)]
@@ -51,7 +92,9 @@ pub struct RegisterLoanParams {
     pub name: LoanName,
     pub lender: Option<LenderName>,
     pub principal: PositiveMoney,
-    pub current_balance: PositiveMoney,
+    /// Required by [`Loan::register_at`]; must be `None` for [`Loan::register_linked_at`]
+    /// (`LN-57`: the balance of a linked loan is derived).
+    pub current_balance: Option<PositiveMoney>,
     pub annual_interest_rate: AnnualInterestRate,
     pub monthly_payment: PositiveMoney,
     pub next_payment_date: NaiveDate,
@@ -75,6 +118,9 @@ pub struct UpdateLoanParams {
     pub payment_due_day: Option<u8>,
     pub expected_payoff_date: Option<NaiveDate>,
     pub status: LoanStatus,
+    /// Never accepted while the loan is linked (`LN-24` (b)). Manual balance changes use a
+    /// separate operation, so an unlinked loan rejects it too (the HTTP layer answers `400`).
+    pub current_balance: Option<PositiveMoney>,
 }
 
 /// Parameters for reconstituting a persisted [`Loan`] aggregate.
@@ -85,6 +131,7 @@ pub struct LoanParams {
     pub name: LoanName,
     pub lender: Option<LenderName>,
     pub loan_kind_id: LoanKindId,
+    pub linked_account_id: Option<AccountId>,
     pub principal: PositiveMoney,
     pub current_balance: NonNegativeMoney,
     pub annual_interest_rate: AnnualInterestRate,
@@ -107,7 +154,11 @@ pub struct Loan {
     name: LoanName,
     lender: Option<LenderName>,
     loan_kind_id: LoanKindId,
+    /// The credit card this loan is linked to (ADR-0014); `None` for a manual loan.
+    linked_account_id: Option<AccountId>,
     principal: PositiveMoney,
+    /// Stored balance; for a linked loan it holds the derived value only after
+    /// [`Loan::apply_linked_card_balance`] (never persisted while linked).
     current_balance: NonNegativeMoney,
     annual_interest_rate: AnnualInterestRate,
     monthly_payment: PositiveMoney,
@@ -138,6 +189,7 @@ impl Loan {
             name: params.name,
             lender: params.lender,
             loan_kind_id: params.loan_kind_id,
+            linked_account_id: params.linked_account_id,
             principal: params.principal,
             current_balance: params.current_balance,
             annual_interest_rate: params.annual_interest_rate,
@@ -160,28 +212,121 @@ impl Loan {
     ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
         params.actor.require(FamilyMemberCapability::ManageLoans)?;
         validate_loan_kind(params.family_id, loan_kind)?;
-        validate_currency(
-            params.principal.currency(),
-            params.current_balance.currency(),
-        )?;
+        let current_balance =
+            params
+                .current_balance
+                .clone()
+                .ok_or_else(|| DomainError::InvariantViolation {
+                    message: "current_balance is required for a loan without a linked account"
+                        .to_owned(),
+                })?;
+        validate_currency(params.principal.currency(), current_balance.currency())?;
         validate_currency(
             params.principal.currency(),
             params.monthly_payment.currency(),
         )?;
-
-        let payment_due_day =
-            resolve_payment_due_day(params.payment_due_day, params.next_payment_date)?;
         let id = LoanId::new_v4();
-        let event = DomainEvent::LoanRegistered {
-            family_id: params.family_id,
-            loan_id: id,
-            name: params.name.clone(),
-            loan_kind_id: loan_kind.id(),
-            principal: params.principal.clone(),
-            occurred_at: now,
+        let start = LoanStart {
+            current_balance: current_balance.into_non_negative(),
+            linked_account_id: None,
         };
-        let loan = build_loan(id, params, loan_kind.id(), payment_due_day, now);
-        Ok((loan, vec![event]))
+        register_validated(id, params, loan_kind, start, now)
+    }
+
+    /// Registers a new [`Loan`] linked to `card` in one step (`LN-57`), emitting only
+    /// [`DomainEvent::LoanRegistered`]. `params.current_balance` must be `None`: the balance is
+    /// derived from the card (`LN-25`), so `0.00` is possible. The repository checks under
+    /// `FOR UPDATE` that `card` is not linked to another loan (`LN-23`).
+    pub fn register_linked_at(
+        params: RegisterLoanParams,
+        loan_kind: &LoanKind,
+        card: &AccountAccess,
+        now: DateTime<Utc>,
+    ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
+        params.actor.require(FamilyMemberCapability::ManageLoans)?;
+        validate_loan_kind(params.family_id, loan_kind)?;
+        let id = LoanId::new_v4();
+        if params.current_balance.is_some() {
+            return Err(DomainError::LinkedLoanBalanceDerived { loan_id: id });
+        }
+        validate_currency(
+            params.principal.currency(),
+            params.monthly_payment.currency(),
+        )?;
+        ensure_linkable_kind(loan_kind)?;
+        validate_card(card, params.principal.currency())?;
+        let start = LoanStart {
+            current_balance: NonNegativeMoney::zero(params.principal.currency().clone()),
+            linked_account_id: Some(card.account_id),
+        };
+        register_validated(id, params, loan_kind, start, now)
+    }
+
+    /// Links this loan to the credit card `card` (`LN-22`), returning zero events.
+    ///
+    /// `loan_kind` is this loan's current kind. The repository runs this after
+    /// `SELECT … FOR UPDATE` on the card row and then rejects a card already linked to another
+    /// non-deleted loan (`AccountAlreadyLinked`, `LN-23`).
+    pub fn link_account_at(
+        &mut self,
+        actor: FamilyActor,
+        loan_kind: &LoanKind,
+        card: &AccountAccess,
+        _now: DateTime<Utc>,
+    ) -> Result<Vec<DomainEvent>, DomainError> {
+        actor.require(FamilyMemberCapability::ManageLoans)?;
+        self.ensure_active()?;
+        if self.linked_account_id.is_some() {
+            return Err(DomainError::LoanAlreadyLinked { loan_id: self.id });
+        }
+        if loan_kind.id() != self.loan_kind_id {
+            return Err(DomainError::InvariantViolation {
+                message: format!(
+                    "Loan kind {} is not the kind {} of loan {}",
+                    loan_kind.id(),
+                    self.loan_kind_id,
+                    self.id
+                ),
+            });
+        }
+        ensure_linkable_kind(loan_kind)?;
+        validate_card(card, self.currency())?;
+        self.linked_account_id = Some(card.account_id);
+        Ok(Vec::new())
+    }
+
+    /// Unlinks this loan (`LN-27`), freezing `current_balance` at `derived_balance`, the value
+    /// derived from the card at this moment. Returns zero events; from now on the loan is manual.
+    pub fn unlink_account_at(
+        &mut self,
+        actor: FamilyActor,
+        derived_balance: NonNegativeMoney,
+        _now: DateTime<Utc>,
+    ) -> Result<Vec<DomainEvent>, DomainError> {
+        actor.require(FamilyMemberCapability::ManageLoans)?;
+        self.ensure_active()?;
+        if self.linked_account_id.is_none() {
+            return Err(DomainError::LoanNotLinked { loan_id: self.id });
+        }
+        validate_currency(self.currency(), derived_balance.currency())?;
+        self.current_balance = derived_balance;
+        self.linked_account_id = None;
+        Ok(Vec::new())
+    }
+
+    /// Replaces the in-memory `current_balance` of a linked loan with the value derived from its
+    /// card's ledger balance, `max(0, −card_balance)` (`LN-25`). Used on reads only; the derived
+    /// value is never persisted while the loan is linked.
+    pub fn apply_linked_card_balance(
+        &mut self,
+        card_balance: &SignedMoney,
+    ) -> Result<(), DomainError> {
+        if self.linked_account_id.is_none() {
+            return Err(DomainError::LoanNotLinked { loan_id: self.id });
+        }
+        validate_currency(self.currency(), card_balance.currency())?;
+        self.current_balance = derive_linked_balance(card_balance)?;
+        Ok(())
     }
 
     /// Updates mutable fields on a non-deleted [`Loan`], returning zero domain events.
@@ -196,6 +341,7 @@ impl Loan {
     ) -> Result<Vec<DomainEvent>, DomainError> {
         params.actor.require(FamilyMemberCapability::ManageLoans)?;
         self.ensure_active()?;
+        self.validate_update_link_rules(&params, loan_kind)?;
         if loan_kind.id() != self.loan_kind_id {
             validate_loan_kind(self.family_id, loan_kind)?;
         }
@@ -212,6 +358,30 @@ impl Loan {
         self.expected_payoff_date = params.expected_payoff_date;
         self.status = params.status;
         Ok(Vec::new())
+    }
+
+    /// `LN-24`: while linked the kind is locked and `current_balance` is derived. An unlinked
+    /// loan has no balance input on update either (manual changes are a separate operation).
+    fn validate_update_link_rules(
+        &self,
+        params: &UpdateLoanParams,
+        loan_kind: &LoanKind,
+    ) -> Result<(), DomainError> {
+        if self.linked_account_id.is_none() {
+            // `current_balance` is never an update input; HTTP answers `400` for an unlinked
+            // loan before this point, so this is reached only if the loan was unlinked meanwhile.
+            if params.current_balance.is_some() {
+                return Err(DomainError::LoanNotLinked { loan_id: self.id });
+            }
+            return Ok(());
+        }
+        if loan_kind.id() != self.loan_kind_id {
+            return Err(DomainError::LinkedLoanKindLocked { loan_id: self.id });
+        }
+        if params.current_balance.is_some() {
+            return Err(DomainError::LinkedLoanBalanceDerived { loan_id: self.id });
+        }
+        Ok(())
     }
 
     fn updated_payment_due_day(&self, params: &UpdateLoanParams) -> Result<u8, DomainError> {
@@ -243,10 +413,15 @@ impl Loan {
         amount: &PositiveMoney,
     ) -> Result<SuggestedPaymentSplit, DomainError> {
         validate_currency(self.currency(), amount.currency())?;
-        let monthly_interest = super::repayment::compute_monthly_interest(
-            self.current_balance.amount(),
-            self.annual_interest_rate.as_fraction(),
-        )?;
+        // A linked loan's payment is a card repayment with no interest portion (`LN-26`).
+        let monthly_interest = if self.linked_account_id.is_some() {
+            Decimal::new(0, 2)
+        } else {
+            super::repayment::compute_monthly_interest(
+                self.current_balance.amount(),
+                self.annual_interest_rate.as_fraction(),
+            )?
+        };
         let interest = monthly_interest.min(amount.amount());
         let after_interest =
             amount
@@ -282,18 +457,21 @@ impl Loan {
         latest_paid_date: Option<NaiveDate>,
         now: DateTime<Utc>,
     ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError> {
+        if self.linked_account_id.is_some() {
+            return Err(DomainError::InvariantViolation {
+                message: format!(
+                    "Loan {} is linked; record its payments with record_linked_payment_at",
+                    self.id
+                ),
+            });
+        }
         self.validate_payment_preconditions(&params, payer_account, latest_paid_date, now)?;
         let new_balance = compute_remaining_balance(
             self.current_balance.amount(),
             params.principal_portion.amount(),
             self.currency(),
         )?;
-        let schedule_before = ScheduleSnapshot {
-            next_payment_date: self.next_payment_date,
-            payment_due_day: self.payment_due_day,
-        };
-        self.next_payment_date =
-            advance_schedule(self.next_payment_date, self.payment_due_day, params.purpose)?;
+        let schedule_before = self.advance_schedule_for(params.purpose)?;
         self.current_balance = new_balance.clone();
         let paid_off = self.current_balance.is_zero();
         if paid_off {
@@ -302,7 +480,10 @@ impl Loan {
 
         let payment = build_recorded_payment(
             self,
-            payer_account.account_id,
+            PaymentAccounts {
+                source: payer_account.account_id,
+                destination: None,
+            },
             schedule_before,
             new_balance,
             params,
@@ -310,6 +491,113 @@ impl Loan {
         );
         let events = build_payment_events(self, &payment, paid_off, now);
         Ok((payment, events))
+    }
+
+    /// Records a payment on a **linked** loan (`LN-26`): a card repayment from `payer_account`
+    /// into the linked card. Requires `interest_portion = 0` and `principal_portion = amount`;
+    /// there is no overpayment check, the stored balance is not written, and the loan is never
+    /// paid off automatically. `remaining_balance = max(0, derived balance before − amount)` is
+    /// kept for history only. The event carries `destination_account_id = Some(card)` (`LD-33`).
+    pub fn record_linked_payment_at(
+        &mut self,
+        params: RecordLoanPaymentParams,
+        payer_account: &AccountAccess,
+        card: &LinkedCard,
+        latest_paid_date: Option<NaiveDate>,
+        now: DateTime<Utc>,
+    ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError> {
+        self.validate_linked_payment_preconditions(
+            &params,
+            payer_account,
+            card,
+            latest_paid_date,
+            now,
+        )?;
+        let balance_before = derive_linked_balance(&card.balance)?;
+        let rest = balance_before.amount() - params.amount.amount();
+        let remaining = NonNegativeMoney::new(
+            if rest > Decimal::ZERO {
+                rest
+            } else {
+                Decimal::new(0, 2)
+            },
+            self.currency().clone(),
+        )?;
+        let schedule_before = self.advance_schedule_for(params.purpose)?;
+        let payment = build_recorded_payment(
+            self,
+            PaymentAccounts {
+                source: payer_account.account_id,
+                destination: Some(card.access.account_id),
+            },
+            schedule_before,
+            remaining,
+            params,
+            now,
+        );
+        let events = build_payment_events(self, &payment, false, now);
+        Ok((payment, events))
+    }
+
+    fn validate_linked_payment_preconditions(
+        &self,
+        params: &RecordLoanPaymentParams,
+        payer_account: &AccountAccess,
+        card: &LinkedCard,
+        latest_paid_date: Option<NaiveDate>,
+        now: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
+        params.actor.require(FamilyMemberCapability::ViewLoans)?;
+        authorize_account_recording(params.actor, payer_account)?;
+        self.ensure_active()?;
+        if self.linked_account_id != Some(card.access.account_id) {
+            return Err(DomainError::InvariantViolation {
+                message: format!(
+                    "Account {} is not the card linked to loan {}",
+                    card.access.account_id, self.id
+                ),
+            });
+        }
+        if self.status != LoanStatus::Active {
+            return Err(DomainError::LoanNotActive {
+                loan_id: self.id,
+                status: self.status,
+            });
+        }
+        if payer_account.is_deleted {
+            return Err(DomainError::AccountDeleted {
+                account_id: payer_account.account_id,
+            });
+        }
+        validate_paid_date(params.paid_date, self.opened_date, latest_paid_date, now)?;
+        validate_payment_currencies(self.currency(), params, payer_account)?;
+        validate_linked_payment_split(params)?;
+        if payer_account.account_id == card.access.account_id {
+            return Err(DomainError::PayerIsLinkedAccount {
+                account_id: card.access.account_id,
+            });
+        }
+        if card.access.is_deleted {
+            return Err(DomainError::AccountDeleted {
+                account_id: card.access.account_id,
+            });
+        }
+        validate_currency(self.currency(), card.balance.currency())
+    }
+
+    /// Advances the schedule for `purpose` (`LN-18`) and returns the state before, so a reversal
+    /// can restore it (`LN-28`).
+    fn advance_schedule_for(
+        &mut self,
+        purpose: PaymentPurpose,
+    ) -> Result<ScheduleSnapshot, DomainError> {
+        let before = ScheduleSnapshot {
+            next_payment_date: self.next_payment_date,
+            payment_due_day: self.payment_due_day,
+        };
+        self.next_payment_date =
+            advance_schedule(self.next_payment_date, self.payment_due_day, purpose)?;
+        Ok(before)
     }
 
     fn validate_payment_preconditions(
@@ -353,12 +641,14 @@ impl Loan {
             latest_non_reversed_id,
             payer_account,
         )?;
-        let restored = restore_balance_after_reversal(
-            self.current_balance.amount(),
-            payment.principal_portion().amount(),
-            self.currency(),
-        )?;
-        self.current_balance = restored;
+        // A linked loan's balance is derived: the ledger Reversal restores the card (`LN-26`).
+        if self.linked_account_id.is_none() {
+            self.current_balance = restore_balance_after_reversal(
+                self.current_balance.amount(),
+                payment.principal_portion().amount(),
+                self.currency(),
+            )?;
+        }
         self.next_payment_date = payment.prev_next_payment_date();
         self.payment_due_day = payment.prev_payment_due_day();
         if self.status == LoanStatus::PaidOff {
@@ -399,6 +689,15 @@ impl Loan {
                 payment_id: payment.id(),
             });
         }
+        // `LN-27`: a payment made into a card that is no longer linked never reduced the stored
+        // balance, so reversing it would add principal that was never subtracted.
+        if let Some(card) = payment.destination_account_id()
+            && self.linked_account_id != Some(card)
+        {
+            return Err(DomainError::LinkedPaymentNotReversible {
+                payment_id: payment.id(),
+            });
+        }
         Ok(())
     }
 
@@ -433,6 +732,21 @@ impl Loan {
     #[must_use]
     pub const fn loan_kind_id(&self) -> LoanKindId {
         self.loan_kind_id
+    }
+
+    #[must_use]
+    pub const fn linked_account_id(&self) -> Option<AccountId> {
+        self.linked_account_id
+    }
+
+    /// `LinkedAccount` while linked to a card, otherwise `Manual` (ADR-0014).
+    #[must_use]
+    pub const fn balance_source(&self) -> BalanceSource {
+        if self.linked_account_id.is_some() {
+            BalanceSource::LinkedAccount
+        } else {
+            BalanceSource::Manual
+        }
     }
 
     #[must_use]
@@ -501,10 +815,100 @@ impl Loan {
     }
 }
 
+/// Derived debt of a linked loan: `max(0, −card_balance)` (`LN-25`). A card in credit (positive
+/// balance) means no debt.
+pub fn derive_linked_balance(card_balance: &SignedMoney) -> Result<NonNegativeMoney, DomainError> {
+    let amount = card_balance.amount();
+    // A zero or positive card balance means no debt: `0`, never a signed `-0.00` (`LN-25`).
+    let mut debt = if amount.is_sign_negative() && !amount.is_zero() {
+        -amount
+    } else {
+        Decimal::new(0, amount.scale())
+    };
+    if debt.scale() < 2 {
+        debt.rescale(2);
+    }
+    NonNegativeMoney::new(debt, card_balance.currency().clone())
+}
+
+/// Starting balance and link of a newly registered loan.
+struct LoanStart {
+    current_balance: NonNegativeMoney,
+    linked_account_id: Option<AccountId>,
+}
+
+/// Payer account and, for a linked loan, the card the payment goes into.
+struct PaymentAccounts {
+    source: AccountId,
+    destination: Option<AccountId>,
+}
+
+fn register_validated(
+    id: LoanId,
+    params: RegisterLoanParams,
+    loan_kind: &LoanKind,
+    start: LoanStart,
+    now: DateTime<Utc>,
+) -> Result<(Loan, Vec<DomainEvent>), DomainError> {
+    let payment_due_day =
+        resolve_payment_due_day(params.payment_due_day, params.next_payment_date)?;
+    let event = DomainEvent::LoanRegistered {
+        family_id: params.family_id,
+        loan_id: id,
+        name: params.name.clone(),
+        loan_kind_id: loan_kind.id(),
+        principal: params.principal.clone(),
+        occurred_at: now,
+    };
+    let loan = build_loan(id, params, loan_kind.id(), start, payment_due_day, now);
+    Ok((loan, vec![event]))
+}
+
+/// `LN-22` (d): only the system `credit_card` kind can be linked.
+fn ensure_linkable_kind(loan_kind: &LoanKind) -> Result<(), DomainError> {
+    if loan_kind.is_system() && loan_kind.code() == LINKABLE_LOAN_KIND_CODE {
+        return Ok(());
+    }
+    Err(DomainError::LoanKindNotLinkable {
+        loan_kind_id: loan_kind.id(),
+    })
+}
+
+/// `LN-22` (a)–(c): the card must be active, a `CreditCard`, and in the loan's currency.
+fn validate_card(card: &AccountAccess, loan_currency: &CurrencyCode) -> Result<(), DomainError> {
+    if card.is_deleted {
+        return Err(DomainError::AccountDeleted {
+            account_id: card.account_id,
+        });
+    }
+    if card.kind != AccountKind::CreditCard {
+        return Err(DomainError::AccountNotCreditCard {
+            account_id: card.account_id,
+        });
+    }
+    validate_currency(loan_currency, &card.currency)
+}
+
+/// `LN-26` (c): a card repayment has `interest_portion = 0` and `principal_portion = amount`.
+fn validate_linked_payment_split(params: &RecordLoanPaymentParams) -> Result<(), DomainError> {
+    let principal = params.principal_portion.amount();
+    let interest = params.interest_portion.amount();
+    let total = params.amount.amount();
+    if interest.is_zero() && principal == total {
+        return Ok(());
+    }
+    Err(DomainError::InvalidPaymentSplit {
+        principal,
+        interest,
+        total,
+    })
+}
+
 fn build_loan(
     id: LoanId,
     params: RegisterLoanParams,
     loan_kind_id: LoanKindId,
+    start: LoanStart,
     payment_due_day: u8,
     now: DateTime<Utc>,
 ) -> Loan {
@@ -514,8 +918,9 @@ fn build_loan(
         name: params.name,
         lender: params.lender,
         loan_kind_id,
+        linked_account_id: start.linked_account_id,
         principal: params.principal,
-        current_balance: params.current_balance.into_non_negative(),
+        current_balance: start.current_balance,
         annual_interest_rate: params.annual_interest_rate,
         monthly_payment: params.monthly_payment,
         next_payment_date: params.next_payment_date,
@@ -730,7 +1135,7 @@ fn last_day_of_month(year: i32, month: u32) -> Result<u32, DomainError> {
 
 fn build_recorded_payment(
     loan: &Loan,
-    source_account_id: crate::shared_kernel::ids::AccountId,
+    accounts: PaymentAccounts,
     schedule_before: ScheduleSnapshot,
     remaining_balance: NonNegativeMoney,
     params: RecordLoanPaymentParams,
@@ -740,7 +1145,8 @@ fn build_recorded_payment(
         id: LoanPaymentId::now_v7(),
         loan_id: loan.id,
         family_id: loan.family_id,
-        source_account_id,
+        source_account_id: accounts.source,
+        destination_account_id: accounts.destination,
         recorded_by: params.actor.member_id(),
         paid_date: params.paid_date,
         amount: params.amount,
@@ -774,7 +1180,7 @@ fn build_payment_events(
         payment_id: payment.id(),
         recorded_by: payment.recorded_by(),
         source_account_id: payment.source_account_id(),
-        destination_account_id: None,
+        destination_account_id: payment.destination_account_id(),
         paid_date: payment.paid_date(),
         amount: payment.amount().clone(),
         principal_portion: payment.principal_portion().clone(),
@@ -878,7 +1284,7 @@ mod tests {
         let owner = actor(Role::Owner, &[]);
 
         let mut bad_bal = register_params(fid, owner);
-        bad_bal.current_balance = PositiveMoney::new(dec!(100.00), mdl()).unwrap();
+        bad_bal.current_balance = Some(PositiveMoney::new(dec!(100.00), mdl()).unwrap());
         assert_eq!(
             Loan::register_at(bad_bal, &kind, t0()),
             Err(DomainError::CurrencyMismatch {
@@ -974,7 +1380,7 @@ mod tests {
         let owner = actor(Role::Owner, &[]);
         let kind = active_kind(None);
         let mut params = register_params(fid, owner);
-        params.current_balance = PositiveMoney::new(dec!(10500.00), eur()).unwrap();
+        params.current_balance = Some(PositiveMoney::new(dec!(10500.00), eur()).unwrap());
         params.next_payment_date = d(2027, 1, 31);
 
         let (mut loan, _) = Loan::register_at(params, &kind, t0()).unwrap();
@@ -989,6 +1395,7 @@ mod tests {
             name: loan.name().clone(),
             lender: loan.lender().cloned(),
             loan_kind_id: kind.id(),
+            linked_account_id: None,
             principal: loan.principal().clone(),
             current_balance: loan.current_balance().clone(),
             annual_interest_rate: loan.annual_interest_rate(),
@@ -1115,7 +1522,7 @@ mod tests {
             name: LoanName::try_new("Home Mortgage").unwrap(),
             lender: Some(LenderName::try_new("maib").unwrap()),
             principal: PositiveMoney::new(dec!(10000.00), eur()).unwrap(),
-            current_balance: PositiveMoney::new(dec!(7500.00), eur()).unwrap(),
+            current_balance: Some(PositiveMoney::new(dec!(7500.00), eur()).unwrap()),
             annual_interest_rate: AnnualInterestRate::from_percent_str("24.99").unwrap(),
             monthly_payment: PositiveMoney::new(dec!(250.00), eur()).unwrap(),
             next_payment_date: d(2026, 12, 15),
@@ -1136,6 +1543,7 @@ mod tests {
             payment_due_day: None,
             expected_payoff_date: None,
             status,
+            current_balance: None,
         }
     }
 
@@ -1146,6 +1554,7 @@ mod tests {
             name: LoanName::try_new("Settled").unwrap(),
             lender: None,
             loan_kind_id,
+            linked_account_id: None,
             principal: PositiveMoney::new(dec!(1000.00), eur()).unwrap(),
             current_balance: NonNegativeMoney::new(dec!(0.00), eur()).unwrap(),
             annual_interest_rate: AnnualInterestRate::from_percent_str("5.00").unwrap(),

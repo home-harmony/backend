@@ -6,7 +6,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use uuid::Uuid;
 
 use super::{
-    loan::Loan,
+    loan::{LinkedCard, Loan},
     loan_kind::LoanKind,
     loan_payment::{LoanPayment, LoanPaymentIdempotencyPayload},
     value_objects::{LoanKindName, LoanName},
@@ -17,7 +17,7 @@ use crate::ledger::AccountAccess;
 use crate::shared_kernel::{
     currency_code::CurrencyCode,
     ids::{AccountId, FamilyId, LoanId, LoanKindId, LoanPaymentId, TransactionId},
-    money::NonNegativeMoney,
+    money::{NonNegativeMoney, SignedMoney},
     ports::Updated,
 };
 
@@ -83,6 +83,34 @@ pub trait LoanRepository: Send + Sync {
     /// Inserts a newly registered [`Loan`].
     fn insert_new(&self, loan: &Loan) -> impl Future<Output = Result<(), DomainError>> + Send;
 
+    /// Registers a loan linked to `account_id` in one OCC-retried transaction (`LN-57`): locks
+    /// the card's `payment_accounts` row (`FOR UPDATE`, [`DomainError::AccountNotFound`] if it
+    /// is not in `family_id`), calls `op(&card)`, then fails with
+    /// [`DomainError::AccountAlreadyLinked`] if another non-deleted loan links the card
+    /// (`LN-23`), else inserts the loan.
+    fn register_linked<F>(
+        &self,
+        family_id: FamilyId,
+        account_id: AccountId,
+        op: F,
+    ) -> impl Future<Output = Result<(Loan, Vec<DomainEvent>), DomainError>> + Send
+    where
+        F: Fn(&AccountAccess) -> Result<(Loan, Vec<DomainEvent>), DomainError> + Send + Sync;
+
+    /// Links `loan_id` to `account_id` in one OCC-retried transaction (`LN-22`, `LN-23`): locks
+    /// the card row (`FOR UPDATE`) and the loan row, calls `op(&mut loan, &card)`, then fails
+    /// with [`DomainError::AccountAlreadyLinked`] if another non-deleted loan links the card,
+    /// else writes the loan. Returns the updated loan.
+    fn link_account<F>(
+        &self,
+        family_id: FamilyId,
+        loan_id: LoanId,
+        account_id: AccountId,
+        op: F,
+    ) -> impl Future<Output = Result<Updated<Loan>, DomainError>> + Send
+    where
+        F: Fn(&mut Loan, &AccountAccess) -> Result<Vec<DomainEvent>, DomainError> + Send + Sync;
+
     /// Atomic read -> mutate -> write of one [`Loan`] inside an OCC-retried transaction.
     fn update<T, F>(
         &self,
@@ -96,8 +124,11 @@ pub trait LoanRepository: Send + Sync {
 
     /// Atomically verifies idempotency, locks the [`Loan`] (`FOR UPDATE`) and payer account
     /// (`FOR KEY SHARE`), loads the latest **non-reversed** payment's `paid_date` (`LN-50`),
-    /// invokes `op(&mut loan, &payer_account, latest_paid_date)`, updates the loan row, and
-    /// inserts the child [`LoanPayment`] inside an OCC-retried transaction.
+    /// invokes `op(&mut loan, &payer_account, linked_card, latest_paid_date)`, updates the loan
+    /// row, and inserts the child [`LoanPayment`] inside an OCC-retried transaction.
+    ///
+    /// `linked_card` is `Some` when the loan is linked (`LN-26`): the card row is locked
+    /// `FOR KEY SHARE` and its ledger-derived balance is read in the same transaction.
     fn record_payment<F>(
         &self,
         family_id: FamilyId,
@@ -111,6 +142,7 @@ pub trait LoanRepository: Send + Sync {
         F: Fn(
                 &mut Loan,
                 &AccountAccess,
+                Option<&LinkedCard>,
                 Option<NaiveDate>,
             ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>
             + Send
@@ -231,6 +263,48 @@ pub trait LoanKindRepository: Send + Sync {
         F: Fn(&mut LoanKind) -> Result<(T, Vec<DomainEvent>), DomainError> + Send + Sync;
 }
 
+/// Consumer-owned read port for the ledger-derived balances of the card accounts that loans are
+/// linked to (ADR-0014 revision 2026-12-10, `LN-25`).
+///
+/// One call reads every requested account in **one** read-only transaction (the Sprint 3
+/// balance read), including soft-deleted accounts, whose ledger history still counts.
+pub trait LinkedAccountBalanceReader: Send + Sync {
+    /// Returns the current signed balance of each account in `account_ids` that exists in
+    /// `family_id` (negative = debt on a card). Missing accounts are left out.
+    fn read_card_balances(
+        &self,
+        family_id: FamilyId,
+        account_ids: &[AccountId],
+    ) -> impl Future<Output = Result<Vec<(AccountId, SignedMoney)>, DomainError>> + Send;
+}
+
+/// Replaces the balance of every linked loan in `loans` with its derived value, reading all card
+/// balances with **one** [`LinkedAccountBalanceReader`] call (`LN-25`). A linked loan whose card
+/// is missing keeps its stored balance; that cannot happen while the card FK holds.
+pub async fn apply_linked_balances<R: LinkedAccountBalanceReader>(
+    reader: &R,
+    family_id: FamilyId,
+    loans: &mut [&mut Loan],
+) -> Result<(), DomainError> {
+    let account_ids: Vec<AccountId> = loans
+        .iter()
+        .filter_map(|loan| loan.linked_account_id())
+        .collect();
+    if account_ids.is_empty() {
+        return Ok(());
+    }
+    let balances = reader.read_card_balances(family_id, &account_ids).await?;
+    for loan in loans.iter_mut() {
+        let Some(card) = loan.linked_account_id() else {
+            continue;
+        };
+        if let Some((_, balance)) = balances.iter().find(|(id, _)| *id == card) {
+            loan.apply_linked_card_balance(balance)?;
+        }
+    }
+    Ok(())
+}
+
 /// Consumer-owned read port summing recurring obligations linked to a loan (`ADR-0010`).
 ///
 /// Used to compute `DebtServiceCost(loan) = monthly_payment + sum(linked obligations)`.
@@ -262,7 +336,7 @@ impl PendingLedgerizationPayment {
             payment_id: self.payment.id(),
             recorded_by: self.payment.recorded_by(),
             source_account_id: self.payment.source_account_id(),
-            destination_account_id: None,
+            destination_account_id: self.payment.destination_account_id(),
             paid_date: self.payment.paid_date(),
             amount: self.payment.amount().clone(),
             principal_portion: self.payment.principal_portion().clone(),

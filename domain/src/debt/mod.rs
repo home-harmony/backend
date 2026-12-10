@@ -10,16 +10,19 @@ pub mod ports;
 pub mod repayment;
 pub mod value_objects;
 
-pub use loan::{Loan, LoanParams, RegisterLoanParams, UpdateLoanParams};
+pub use loan::{
+    BalanceSource, LINKABLE_LOAN_KIND_CODE, LinkedCard, Loan, LoanParams, RegisterLoanParams,
+    UpdateLoanParams, derive_linked_balance,
+};
 pub use loan_kind::{LoanKind, LoanKindParams};
 pub use loan_payment::{
     LoanPayment, LoanPaymentIdempotencyPayload, LoanPaymentParams, MAX_LEDGER_ATTEMPTS,
     PaymentPurpose, RecordLoanPaymentParams, SuggestedPaymentSplit,
 };
 pub use ports::{
-    LedgerSweepClaim, LinkedObligationsReader, LoanKindRepository, LoanPaymentListFilter,
-    LoanRepository, LoanWithKind, PendingLedgerizationPayment, RecordLoanPaymentOutcome,
-    ZeroLinkedObligationsReader,
+    LedgerSweepClaim, LinkedAccountBalanceReader, LinkedObligationsReader, LoanKindRepository,
+    LoanPaymentListFilter, LoanRepository, LoanWithKind, PendingLedgerizationPayment,
+    RecordLoanPaymentOutcome, ZeroLinkedObligationsReader, apply_linked_balances,
 };
 pub use repayment::{
     ExcludedLoan, LoanMonthEntry, LoanPayoffSummary, MAX_HORIZON_MONTHS, MonthlyProjection,

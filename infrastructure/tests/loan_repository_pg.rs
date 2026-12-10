@@ -19,10 +19,10 @@ use domain::{
         AccountKind, AccountName, PaymentAccount, PaymentAccountRepository, RegisterAccountParams,
     },
     debt::{
-        AnnualInterestRate, LenderName, Loan, LoanKind, LoanKindName, LoanKindRepository, LoanName,
-        LoanPaymentIdempotencyPayload, LoanPaymentListFilter, LoanRepository, LoanStatus,
-        PaymentPurpose, RecordLoanPaymentOutcome, RecordLoanPaymentParams, RegisterLoanParams,
-        UpdateLoanParams,
+        AnnualInterestRate, LenderName, LinkedAccountBalanceReader, Loan, LoanKind, LoanKindName,
+        LoanKindRepository, LoanName, LoanPaymentIdempotencyPayload, LoanPaymentListFilter,
+        LoanRepository, LoanStatus, PaymentPurpose, RecordLoanPaymentOutcome,
+        RecordLoanPaymentParams, RegisterLoanParams, UpdateLoanParams,
     },
     errors::DomainError,
     family::{Family, FamilyName, FamilyRepository, MemberDisplayName},
@@ -645,6 +645,204 @@ async fn ln_05_update_keeps_soft_deleted_kind_when_unchanged_but_rejects_switchi
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn ln_23_concurrent_links_of_one_card_commit_once_and_deleted_loans_release_the_card()
+-> Result<()> {
+    let (_container, pool) = start_migrated_postgres().await?;
+    let (fam_repo, kind_repo, loan_repo) = repos(&pool);
+    let acct_repo = DsqlPaymentAccountRepository::new(pool.clone());
+    let (fid, owner) = seed_family(&fam_repo, "Card Family").await?;
+    let cc = system_kind_by_code(&kind_repo, fid, "credit_card").await?;
+    let card_c = seed_card(&acct_repo, fid, owner, "Visa", dec(-30_000, 2)).await?;
+    let card_d = seed_card(&acct_repo, fid, owner, "Master", dec(0, 2)).await?;
+    let payer = seed_eur_account(&acct_repo, fid, owner, "Main").await?;
+    let l1 = insert_sample_loan(&loan_repo, fid, owner, &cc, "Card One", 0).await?;
+    let l2 = insert_sample_loan(&loan_repo, fid, owner, &cc, "Card Two", 1).await?;
+
+    // Two concurrent links of `C`: exactly one commits.
+    let link = |repo: Arc<DsqlLoanRepository>, loan_id: LoanId, card: AccountId| {
+        let kind = cc.clone();
+        tokio::spawn(async move {
+            repo.link_account(fid, loan_id, card, |loan, access| {
+                loan.link_account_at(owner, &kind, access, pay_now())
+            })
+            .await
+        })
+    };
+    let shared = Arc::new(loan_repo.clone());
+    let (res_1, res_2) = tokio::join!(
+        link(Arc::clone(&shared), l1.id(), card_c.id()),
+        link(Arc::clone(&shared), l2.id(), card_c.id()),
+    );
+    let (res_1, res_2) = (res_1?, res_2?);
+    let already = Err(DomainError::AccountAlreadyLinked {
+        account_id: card_c.id(),
+    });
+    let (winner, loser) = match (&res_1, &res_2) {
+        (Ok(_), Err(_)) => {
+            assert_eq!(res_2.map(|_| ()), already);
+            (l1.id(), l2.id())
+        }
+        (Err(_), Ok(_)) => {
+            assert_eq!(res_1.map(|_| ()), already);
+            (l2.id(), l1.id())
+        }
+        _ => anyhow::bail!("expected exactly one link to commit: {res_1:?} / {res_2:?}"),
+    };
+    let stored = repo_reloaded(&pool, fid, winner).await?;
+    assert_eq!(stored.loan.linked_account_id(), Some(card_c.id()));
+    assert_eq!(
+        repo_reloaded(&pool, fid, loser)
+            .await?
+            .loan
+            .linked_account_id(),
+        None
+    );
+
+    // A soft-deleted loan still linked to `D` does not block `D` (`LN-57` registration).
+    let mut l0_params = register_params(fid, owner, "Old Card")?;
+    l0_params.current_balance = None;
+    let (l0, _) = loan_repo
+        .register_linked(fid, card_d.id(), |access| {
+            Loan::register_linked_at(l0_params.clone(), &cc, access, pay_now())
+        })
+        .await?;
+    soft_delete_loan(&loan_repo, fid, l0.id(), owner).await?;
+    let relinked = shared
+        .link_account(fid, loser, card_d.id(), |loan, access| {
+            loan.link_account_at(owner, &cc, access, pay_now())
+        })
+        .await?;
+    assert_eq!(relinked.value.linked_account_id(), Some(card_d.id()));
+
+    // Derived balance (`LN-25`) and a linked payment into the card (`LN-26`).
+    let balances = loan_repo.read_card_balances(fid, &[card_c.id()]).await?;
+    assert_eq!(balances.len(), 1);
+    assert_eq!(balances[0].1.amount(), dec(-30_000, 2));
+    let payment = record_linked_pg_payment(&loan_repo, fid, winner, owner, payer.id()).await?;
+    assert_eq!(payment.destination_account_id(), Some(card_c.id()));
+    assert_eq!(payment.remaining_balance().amount(), dec(20_000, 2));
+    let listed = loan_repo
+        .list_payments_keyset(
+            fid,
+            winner,
+            &LoanPaymentListFilter {
+                cursor: None,
+                fetch_limit: 10,
+            },
+        )
+        .await?;
+    assert_eq!(listed[0].destination_account_id(), Some(card_c.id()));
+    let unchanged = repo_reloaded(&pool, fid, winner).await?;
+    assert_eq!(
+        unchanged.loan.current_balance(),
+        stored.loan.current_balance()
+    );
+
+    ledgerize(&pool, &payment).await?;
+    let after = loan_repo.read_card_balances(fid, &[card_c.id()]).await?;
+    assert_eq!(after[0].1.amount(), dec(-20_000, 2));
+    Ok(())
+}
+
+async fn system_kind_by_code(
+    repo: &DsqlLoanKindRepository,
+    fid: FamilyId,
+    code: &str,
+) -> Result<LoanKind> {
+    repo.list_for_family(fid, false)
+        .await?
+        .into_iter()
+        .find(|kind| kind.is_system() && kind.code() == code)
+        .with_context(|| format!("system kind {code} missing"))
+}
+
+async fn seed_card(
+    repo: &DsqlPaymentAccountRepository,
+    family_id: FamilyId,
+    owner: FamilyActor,
+    name: &str,
+    opening: Decimal,
+) -> Result<PaymentAccount> {
+    let eur = CurrencyCode::try_new("EUR")?;
+    let (account, _) = PaymentAccount::register_at(
+        RegisterAccountParams {
+            family_id,
+            actor: owner,
+            owner_member_id: owner.member_id(),
+            name: AccountName::try_new(name)?,
+            kind: AccountKind::CreditCard,
+            currency: eur.clone(),
+            opening_balance: SignedMoney::new(opening, eur),
+            credit_limit: None,
+            last_four: None,
+            bank_name: None,
+            color: None,
+            included_in_budget: true,
+        },
+        Utc::now().trunc_subsecs(6),
+    )?;
+    repo.insert_new(&account).await?;
+    Ok(account)
+}
+
+/// Records a `100.00 EUR` principal-only payment into the loan's linked card (`LN-26`).
+async fn record_linked_pg_payment(
+    repo: &DsqlLoanRepository,
+    family_id: FamilyId,
+    loan_id: LoanId,
+    actor: FamilyActor,
+    source_account_id: AccountId,
+) -> Result<domain::debt::LoanPayment> {
+    let eur = CurrencyCode::try_new("EUR")?;
+    let amount = PositiveMoney::new(dec(10_000, 2), eur.clone())?;
+    let principal_portion = NonNegativeMoney::new(dec(10_000, 2), eur.clone())?;
+    let interest_portion = NonNegativeMoney::new(dec(0, 2), eur)?;
+    let idempotency_key = Uuid::new_v4();
+    let paid_date = d(2026, 12, 15);
+    let expected = LoanPaymentIdempotencyPayload {
+        loan_id,
+        recorded_by: actor.member_id(),
+        source_account_id,
+        paid_date,
+        amount: amount.clone(),
+        principal_portion: principal_portion.clone(),
+        interest_portion: interest_portion.clone(),
+        purpose: PaymentPurpose::Extra,
+    };
+    let params = RecordLoanPaymentParams {
+        actor,
+        paid_date,
+        amount,
+        principal_portion,
+        interest_portion,
+        purpose: PaymentPurpose::Extra,
+        idempotency_key,
+    };
+    let (outcome, _) = repo
+        .record_payment(
+            family_id,
+            loan_id,
+            source_account_id,
+            idempotency_key,
+            &expected,
+            move |loan, payer, linked_card, latest_paid_date| {
+                let card = linked_card.ok_or(DomainError::LoanNotLinked { loan_id })?;
+                loan.record_linked_payment_at(
+                    params.clone(),
+                    payer,
+                    card,
+                    latest_paid_date,
+                    pay_now(),
+                )
+            },
+        )
+        .await?;
+    let (RecordLoanPaymentOutcome::Created(p) | RecordLoanPaymentOutcome::Replayed(p)) = outcome;
+    Ok(p)
+}
+
 async fn ledger_attempts(pool: &PgPool, payment_id: Uuid) -> Result<i16> {
     Ok(
         sqlx::query_scalar("SELECT ledger_attempts FROM debt_loan_payments WHERE id = $1")
@@ -657,13 +855,14 @@ async fn ledger_attempts(pool: &PgPool, payment_id: Uuid) -> Result<i16> {
 /// Writes the ledger `loan_payment` row for `payment` (as `ledger_events` does, `LD-28` key).
 async fn ledgerize(pool: &PgPool, payment: &domain::debt::LoanPayment) -> Result<TransactionId> {
     let repo = DsqlTransactionRepository::new(pool.clone());
+    let destination_id = payment.destination_account_id();
     let expected = TransactionIdempotencyPayload {
         recorded_by: payment.recorded_by(),
         kind: TransactionKind::LoanPayment,
         amount: payment.amount().clone(),
         destination_amount: None,
         source_account_id: Some(payment.source_account_id()),
-        destination_account_id: None,
+        destination_account_id: destination_id,
         category_id: None,
         tags: Vec::new(),
         description: None,
@@ -677,7 +876,7 @@ async fn ledgerize(pool: &PgPool, payment: &domain::debt::LoanPayment) -> Result
             key,
             &expected,
             Some(source_id),
-            None,
+            destination_id,
             None,
             |ctx| {
                 let source_account =
@@ -692,6 +891,7 @@ async fn ledgerize(pool: &PgPool, payment: &domain::debt::LoanPayment) -> Result
                         payment_id: payment.id(),
                         recorded_by: payment.recorded_by(),
                         source_account,
+                        destination_account: ctx.destination_account.as_ref(),
                         paid_date: payment.paid_date(),
                         amount: payment.amount().clone(),
                         description: None,
@@ -798,26 +998,34 @@ async fn insert_sample_loan(
     raw_name: &str,
     offset_secs: i64,
 ) -> Result<Loan> {
+    let now = Utc::now().trunc_subsecs(6) + Duration::seconds(offset_secs);
+    let params = register_params(fid, actor, raw_name)?;
+    let (loan, _) = Loan::register_at(params, kind, now)?;
+    repo.insert_new(&loan).await?;
+    Ok(loan)
+}
+
+fn register_params(
+    fid: FamilyId,
+    actor: FamilyActor,
+    raw_name: &str,
+) -> Result<RegisterLoanParams> {
     let eur = CurrencyCode::try_new("EUR")?;
     let date = NaiveDate::from_ymd_opt(2026, 12, 15).context("valid date")?;
-    let now = Utc::now().trunc_subsecs(6) + Duration::seconds(offset_secs);
-    let params = RegisterLoanParams {
+    Ok(RegisterLoanParams {
         family_id: fid,
         actor,
         name: LoanName::try_new(raw_name)?,
         lender: Some(LenderName::try_new("maib")?),
         principal: PositiveMoney::new(Decimal::new(1_000_000, 2), eur.clone())?,
-        current_balance: PositiveMoney::new(Decimal::new(750_000, 2), eur.clone())?,
+        current_balance: Some(PositiveMoney::new(Decimal::new(750_000, 2), eur.clone())?),
         annual_interest_rate: AnnualInterestRate::from_percent_str("24.99")?,
         monthly_payment: PositiveMoney::new(Decimal::new(25_000, 2), eur)?,
         next_payment_date: date,
         payment_due_day: None,
         opened_date: date,
         expected_payoff_date: None,
-    };
-    let (loan, _) = Loan::register_at(params, kind, now)?;
-    repo.insert_new(&loan).await?;
-    Ok(loan)
+    })
 }
 
 async fn apply_sample_update(
@@ -850,6 +1058,7 @@ fn build_update_params(actor: FamilyActor) -> Result<UpdateLoanParams, DomainErr
         payment_due_day: None,
         expected_payoff_date: None,
         status: LoanStatus::Paused,
+        current_balance: None,
     })
 }
 
@@ -1004,7 +1213,7 @@ async fn record_pg_payment(
         p.source_account_id,
         p.idempotency_key,
         &expected,
-        move |loan, payer, latest_paid_date| {
+        move |loan, payer, _linked_card, latest_paid_date| {
             loan.record_payment_at(params.clone(), payer, latest_paid_date, pay_now())
         },
     )

@@ -7,23 +7,25 @@ use uuid::Uuid;
 
 use domain::{
     debt::{
-        AnnualInterestRate, LedgerSweepClaim, LenderName, Loan, LoanKindName, LoanName, LoanParams,
-        LoanPayment, LoanPaymentIdempotencyPayload, LoanPaymentListFilter, LoanRepository,
-        LoanStatus, LoanWithKind, PendingLedgerizationPayment, RecordLoanPaymentOutcome,
+        AnnualInterestRate, LedgerSweepClaim, LenderName, LinkedAccountBalanceReader, LinkedCard,
+        Loan, LoanKindName, LoanName, LoanParams, LoanPayment, LoanPaymentIdempotencyPayload,
+        LoanPaymentListFilter, LoanRepository, LoanStatus, LoanWithKind,
+        PendingLedgerizationPayment, RecordLoanPaymentOutcome,
     },
     errors::DomainError,
     events::DomainEvent,
     ledger::AccountAccess,
     shared_kernel::{
         AccountId, CurrencyCode, FamilyId, LoanId, LoanKindId, LoanPaymentId, NonNegativeMoney,
-        PositiveMoney, TransactionId, Updated,
+        PositiveMoney, SignedMoney, TransactionId, Updated,
     },
 };
 
+use super::linked_card_balance::read_card_balance;
 use super::loan_payment_sql::{
     RecordPaymentAttempt, attempt_link_payment_reversal_transaction,
     attempt_link_payment_transaction, attempt_record_payment, attempt_reverse_payment,
-    fetch_payments_keyset,
+    fetch_payments_keyset, lock_card_for_link,
 };
 use super::loan_payment_sweep_sql::{
     SweepScan, attempt_claim_pending_ledgerization, attempt_claim_pending_reversal_ledgerization,
@@ -31,6 +33,7 @@ use super::loan_payment_sweep_sql::{
 
 const FIND_BY_ID_SQL: &str = "\
     SELECT l.id, l.family_id, l.name, l.lender, l.loan_kind_id, lk.name AS loan_kind_name, \
+           l.linked_account_id, \
            l.principal_value, l.principal_currency, l.balance_value, l.balance_currency, \
            l.annual_interest_rate, l.monthly_payment_value, l.monthly_payment_curr, \
            l.next_payment_date, l.payment_due_day, l.opened_date, l.expected_payoff_date, l.status, \
@@ -42,6 +45,7 @@ const FIND_BY_ID_SQL: &str = "\
 
 const LIST_ALL_SQL: &str = "\
     SELECT l.id, l.family_id, l.name, l.lender, l.loan_kind_id, lk.name AS loan_kind_name, \
+           l.linked_account_id, \
            l.principal_value, l.principal_currency, l.balance_value, l.balance_currency, \
            l.annual_interest_rate, l.monthly_payment_value, l.monthly_payment_curr, \
            l.next_payment_date, l.payment_due_day, l.opened_date, l.expected_payoff_date, l.status, \
@@ -54,6 +58,7 @@ const LIST_ALL_SQL: &str = "\
 
 const LIST_ACTIVE_SQL: &str = "\
     SELECT l.id, l.family_id, l.name, l.lender, l.loan_kind_id, lk.name AS loan_kind_name, \
+           l.linked_account_id, \
            l.principal_value, l.principal_currency, l.balance_value, l.balance_currency, \
            l.annual_interest_rate, l.monthly_payment_value, l.monthly_payment_curr, \
            l.next_payment_date, l.payment_due_day, l.opened_date, l.expected_payoff_date, l.status, \
@@ -65,7 +70,7 @@ const LIST_ACTIVE_SQL: &str = "\
     ORDER BY l.created_at ASC, l.id ASC";
 
 pub(super) const SELECT_FOR_UPDATE_SQL: &str = "\
-    SELECT id, family_id, name, lender, loan_kind_id, \
+    SELECT id, family_id, name, lender, loan_kind_id, linked_account_id, \
            principal_value, principal_currency, balance_value, balance_currency, \
            annual_interest_rate, monthly_payment_value, monthly_payment_curr, \
            next_payment_date, payment_due_day, opened_date, expected_payoff_date, status, \
@@ -73,6 +78,13 @@ pub(super) const SELECT_FOR_UPDATE_SQL: &str = "\
     FROM debt_loans \
     WHERE family_id = $1 AND id = $2 \
     FOR UPDATE";
+
+/// Another non-deleted loan of the family already linked to the card (`LN-23`).
+const OTHER_LINK_EXISTS_SQL: &str = "\
+    SELECT EXISTS ( \
+        SELECT 1 FROM debt_loans \
+        WHERE family_id = $1 AND linked_account_id = $2 AND deleted_at IS NULL AND id <> $3 \
+    )";
 
 /// Aurora DSQL implementation of [`LoanRepository`].
 #[derive(Debug, Clone)]
@@ -89,6 +101,7 @@ struct LoanWithKindRow {
     lender: Option<String>,
     loan_kind_id: Uuid,
     loan_kind_name: String,
+    linked_account_id: Option<Uuid>,
     principal_value: Decimal,
     principal_currency: String,
     balance_value: Decimal,
@@ -112,6 +125,7 @@ pub(super) struct LoanRow {
     name: String,
     lender: Option<String>,
     loan_kind_id: Uuid,
+    linked_account_id: Option<Uuid>,
     principal_value: Decimal,
     principal_currency: String,
     balance_value: Decimal,
@@ -233,6 +247,39 @@ impl LoanRepository for DsqlLoanRepository {
             .map_err(|err| internal_err("Failed to insert Loan aggregate", err))?
     }
 
+    async fn register_linked<F>(
+        &self,
+        family_id: FamilyId,
+        account_id: AccountId,
+        op: F,
+    ) -> Result<(Loan, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(&AccountAccess) -> Result<(Loan, Vec<DomainEvent>), DomainError> + Send + Sync,
+    {
+        retry_on_occ(&self.occ_config, || {
+            attempt_register_linked(&self.pool, family_id, account_id, &op)
+        })
+        .await
+        .map_err(|err| internal_err("Failed to register linked Loan", err))?
+    }
+
+    async fn link_account<F>(
+        &self,
+        family_id: FamilyId,
+        loan_id: LoanId,
+        account_id: AccountId,
+        op: F,
+    ) -> Result<Updated<Loan>, DomainError>
+    where
+        F: Fn(&mut Loan, &AccountAccess) -> Result<Vec<DomainEvent>, DomainError> + Send + Sync,
+    {
+        retry_on_occ(&self.occ_config, || {
+            attempt_link_account(&self.pool, family_id, loan_id, account_id, &op)
+        })
+        .await
+        .map_err(|err| internal_err("Failed to link card to Loan", err))?
+    }
+
     async fn update<T, F>(
         &self,
         family_id: FamilyId,
@@ -263,6 +310,7 @@ impl LoanRepository for DsqlLoanRepository {
         F: Fn(
                 &mut Loan,
                 &AccountAccess,
+                Option<&LinkedCard>,
                 Option<NaiveDate>,
             ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>
             + Send
@@ -383,6 +431,38 @@ impl LoanRepository for DsqlLoanRepository {
     }
 }
 
+impl LinkedAccountBalanceReader for DsqlLoanRepository {
+    async fn read_card_balances(
+        &self,
+        family_id: FamilyId,
+        account_ids: &[AccountId],
+    ) -> Result<Vec<(AccountId, SignedMoney)>, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN READ ONLY")
+            .await
+            .map_err(|err| internal_err("Failed to begin linked card balance tx", err))?;
+        let mut balances = Vec::with_capacity(account_ids.len());
+        for &account_id in account_ids {
+            if balances.iter().any(|(id, _)| *id == account_id) {
+                continue;
+            }
+            match read_card_balance(&mut tx, family_id, account_id).await {
+                Ok(Some(balance)) => balances.push((account_id, balance)),
+                Ok(None) => {}
+                Err(TxFailure::Domain(err)) => return Err(err),
+                Err(TxFailure::Db(err) | TxFailure::UniqueViolation(err)) => {
+                    return Err(internal_err("Failed to read linked card balance", err));
+                }
+            }
+        }
+        tx.commit()
+            .await
+            .map_err(|err| internal_err("Failed to commit linked card balance tx", err))?;
+        Ok(balances)
+    }
+}
+
 fn reconstitute_loan_with_kind(row: LoanWithKindRow) -> Result<LoanWithKind, DomainError> {
     let loan_kind_name = LoanKindName::try_new(row.loan_kind_name)
         .map_err(|err| internal_err("Invalid persisted loan_kind_name", err))?;
@@ -392,6 +472,7 @@ fn reconstitute_loan_with_kind(row: LoanWithKindRow) -> Result<LoanWithKind, Dom
         name: row.name,
         lender: row.lender,
         loan_kind_id: row.loan_kind_id,
+        linked_account_id: row.linked_account_id,
         principal_value: row.principal_value,
         principal_currency: row.principal_currency,
         balance_value: row.balance_value,
@@ -467,6 +548,11 @@ pub(super) fn reconstitute_loan(row: LoanRow) -> Result<Loan, DomainError> {
             .map_err(|err| internal_err("Invalid persisted lender name", err))?,
         loan_kind_id: LoanKindId::try_from_uuid(row.loan_kind_id)
             .map_err(|err| internal_err("Invalid persisted loan_kind_id", err))?,
+        linked_account_id: row
+            .linked_account_id
+            .map(AccountId::try_from_uuid)
+            .transpose()
+            .map_err(|err| internal_err("Invalid persisted linked_account_id", err))?,
         principal,
         current_balance,
         annual_interest_rate: rate,
@@ -536,7 +622,7 @@ async fn insert_loan_row(conn: &mut PgConnection, loan: &Loan) -> Result<(), TxF
             next_payment_date, payment_due_day, opened_date, expected_payoff_date, status, \
             created_at, deleted_at \
          ) VALUES ( \
-            $1, $2, $3, $4, $5, NULL, \
+            $1, $2, $3, $4, $5, $20, \
             $6, $7, $8, $9, \
             $10, $11, $12, \
             $13, $14, $15, $16, $17, $18, $19 \
@@ -561,10 +647,106 @@ async fn insert_loan_row(conn: &mut PgConnection, loan: &Loan) -> Result<(), TxF
     .bind(loan.status().as_str())
     .bind(loan.created_at())
     .bind(loan.deleted_at())
+    .bind(loan.linked_account_id().map(AccountId::into_inner))
     .execute(conn)
     .await?;
 
     Ok(())
+}
+
+/// Fails with [`DomainError::AccountAlreadyLinked`] when a non-deleted loan other than
+/// `loan_id` links `card_id` (`LN-23`). Runs after the card row is locked `FOR UPDATE`, so
+/// concurrent links of one card serialize on that lock (`LN-57`).
+async fn ensure_card_not_linked_elsewhere(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    card_id: AccountId,
+    loan_id: LoanId,
+) -> Result<(), TxFailure> {
+    let exists = sqlx::query_scalar::<_, bool>(OTHER_LINK_EXISTS_SQL)
+        .bind(family_id.into_inner())
+        .bind(card_id.into_inner())
+        .bind(loan_id.into_inner())
+        .fetch_one(conn)
+        .await?;
+    if exists {
+        return Err(TxFailure::Domain(DomainError::AccountAlreadyLinked {
+            account_id: card_id,
+        }));
+    }
+    Ok(())
+}
+
+async fn attempt_register_linked<F>(
+    pool: &PgPool,
+    family_id: FamilyId,
+    account_id: AccountId,
+    op: &F,
+) -> Result<Result<(Loan, Vec<DomainEvent>), DomainError>, sqlx::Error>
+where
+    F: Fn(&AccountAccess) -> Result<(Loan, Vec<DomainEvent>), DomainError>,
+{
+    let mut tx = pool.begin().await?;
+    let result = run_register_linked(&mut tx, family_id, account_id, op).await;
+    finish_tx(tx, result).await
+}
+
+async fn run_register_linked<F>(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    account_id: AccountId,
+    op: &F,
+) -> Result<(Loan, Vec<DomainEvent>), TxFailure>
+where
+    F: Fn(&AccountAccess) -> Result<(Loan, Vec<DomainEvent>), DomainError>,
+{
+    let card = lock_card_for_link(conn, family_id, account_id).await?;
+    let (loan, events) = op(&card)?;
+    ensure_card_not_linked_elsewhere(conn, family_id, account_id, loan.id()).await?;
+    insert_loan_row(conn, &loan).await?;
+    Ok((loan, events))
+}
+
+async fn attempt_link_account<F>(
+    pool: &PgPool,
+    family_id: FamilyId,
+    loan_id: LoanId,
+    account_id: AccountId,
+    op: &F,
+) -> Result<Result<Updated<Loan>, DomainError>, sqlx::Error>
+where
+    F: Fn(&mut Loan, &AccountAccess) -> Result<Vec<DomainEvent>, DomainError>,
+{
+    let mut tx = pool.begin().await?;
+    let result = run_link_account(&mut tx, family_id, loan_id, account_id, op).await;
+    finish_tx(tx, result).await
+}
+
+async fn run_link_account<F>(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    loan_id: LoanId,
+    account_id: AccountId,
+    op: &F,
+) -> Result<Updated<Loan>, TxFailure>
+where
+    F: Fn(&mut Loan, &AccountAccess) -> Result<Vec<DomainEvent>, DomainError>,
+{
+    let card = lock_card_for_link(conn, family_id, account_id).await?;
+    let row = sqlx::query_as::<_, LoanRow>(SELECT_FOR_UPDATE_SQL)
+        .bind(family_id.into_inner())
+        .bind(loan_id.into_inner())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(DomainError::LoanNotFound { loan_id })?;
+    let mut loan = reconstitute_loan(row)?;
+    let events = op(&mut loan, &card)?;
+    ensure_card_not_linked_elsewhere(conn, family_id, account_id, loan_id).await?;
+    update_loan_row(conn, family_id, &loan).await?;
+    Ok(Updated {
+        value: loan,
+        events,
+    })
 }
 
 async fn attempt_update<T, F>(
@@ -643,7 +825,7 @@ pub(super) async fn update_loan_row(
          SET name = $3, lender = $4, loan_kind_id = $5, balance_value = $6, balance_currency = $7, \
              annual_interest_rate = $8, monthly_payment_value = $9, monthly_payment_curr = $10, \
              next_payment_date = $11, payment_due_day = $12, expected_payoff_date = $13, \
-             status = $14, deleted_at = $15 \
+             status = $14, deleted_at = $15, linked_account_id = $16 \
          WHERE family_id = $1 AND id = $2",
     )
     .bind(family_id.into_inner())
@@ -661,6 +843,7 @@ pub(super) async fn update_loan_row(
     .bind(loan.expected_payoff_date())
     .bind(loan.status().as_str())
     .bind(loan.deleted_at())
+    .bind(loan.linked_account_id().map(AccountId::into_inner))
     .execute(conn)
     .await?;
 
@@ -708,6 +891,7 @@ mod tests {
             name: "Home Loan".to_owned(),
             lender: Some("maib".to_owned()),
             loan_kind_id: Uuid::new_v4(),
+            linked_account_id: None,
             principal_value: Decimal::new(1_000_000, 2),
             principal_currency: "EUR".to_owned(),
             balance_value: Decimal::new(750_000, 2),

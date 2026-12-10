@@ -28,6 +28,8 @@ struct RecordedPaymentEvent<'a> {
     payment_id: LoanPaymentId,
     recorded_by: MemberId,
     source_account_id: AccountId,
+    /// Linked credit card the payment goes into (`LD-33` (c)).
+    destination_account_id: Option<AccountId>,
     paid_date: NaiveDate,
     amount: &'a PositiveMoney,
     description: Option<TransactionDescription>,
@@ -47,6 +49,7 @@ where
                 payment_id,
                 recorded_by,
                 source_account_id,
+                destination_account_id,
                 paid_date,
                 amount,
                 ..
@@ -57,6 +60,7 @@ where
                     payment_id: *payment_id,
                     recorded_by: *recorded_by,
                     source_account_id: *source_account_id,
+                    destination_account_id: *destination_account_id,
                     paid_date: *paid_date,
                     amount,
                     description,
@@ -115,7 +119,7 @@ where
                 derive_loan_payment_idempotency_key(input.family_id, input.payment_id),
                 &expected,
                 Some(input.source_account_id),
-                None,
+                input.destination_account_id,
                 None,
                 |ctx| {
                     let source_account =
@@ -124,12 +128,21 @@ where
                             .ok_or(DomainError::AccountNotFound {
                                 account_id: input.source_account_id,
                             })?;
+                    let destination_account = match input.destination_account_id {
+                        Some(card_id) => Some(ctx.destination_account.as_ref().ok_or(
+                            DomainError::AccountNotFound {
+                                account_id: card_id,
+                            },
+                        )?),
+                        None => None,
+                    };
                     Transaction::record_loan_payment_at(
                         RecordLoanPaymentTxParams {
                             family_id: input.family_id,
                             payment_id: input.payment_id,
                             recorded_by: input.recorded_by,
                             source_account,
+                            destination_account,
                             paid_date: input.paid_date,
                             amount: input.amount.clone(),
                             description: input.description.clone(),
@@ -272,7 +285,7 @@ fn build_expected_payload(input: &RecordedPaymentEvent<'_>) -> TransactionIdempo
         amount: input.amount.clone(),
         destination_amount: None,
         source_account_id: Some(input.source_account_id),
-        destination_account_id: None,
+        destination_account_id: input.destination_account_id,
         category_id: None,
         tags: Vec::new(),
         description: input.description.clone(),

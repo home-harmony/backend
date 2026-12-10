@@ -364,6 +364,20 @@ pub const DEBT_ROUTE_POLICIES: &[RoutePolicy] = &[
     },
     RoutePolicy {
         method: "POST",
+        path: "/loans/{id}/link",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
+        },
+    },
+    RoutePolicy {
+        method: "POST",
+        path: "/loans/{id}/unlink",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
+        },
+    },
+    RoutePolicy {
+        method: "POST",
         path: "/loans/{id}/payments",
         scope: RouteScope::FamilyScoped {
             policy: RECORD_LOAN_PAYMENT_POLICY,
@@ -1286,7 +1300,7 @@ mod tests {
 
     #[test]
     fn debt_route_policies_cover_all_13_routes_with_expected_role_gates() {
-        assert_eq!(DEBT_ROUTE_POLICIES.len(), 13);
+        assert_eq!(DEBT_ROUTE_POLICIES.len(), 15);
         let member_id = MemberId::new_v4();
         let owner = FamilyActor::new(member_id, Role::Owner, &[]);
         let member = FamilyActor::new(member_id, Role::Member, &[]);

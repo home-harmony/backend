@@ -53,6 +53,8 @@ pub struct LoanPaymentParams {
     pub loan_id: LoanId,
     pub family_id: FamilyId,
     pub source_account_id: AccountId,
+    /// The linked credit card the payment was made into (`LN-26`); `None` for a manual loan.
+    pub destination_account_id: Option<AccountId>,
     pub recorded_by: MemberId,
     pub paid_date: NaiveDate,
     pub amount: PositiveMoney,
@@ -104,6 +106,7 @@ pub struct LoanPayment {
     loan_id: LoanId,
     family_id: FamilyId,
     source_account_id: AccountId,
+    destination_account_id: Option<AccountId>,
     recorded_by: MemberId,
     paid_date: NaiveDate,
     amount: PositiveMoney,
@@ -147,6 +150,7 @@ impl LoanPayment {
             loan_id: params.loan_id,
             family_id: params.family_id,
             source_account_id: params.source_account_id,
+            destination_account_id: params.destination_account_id,
             recorded_by: params.recorded_by,
             paid_date: params.paid_date,
             amount: params.amount,
@@ -257,6 +261,12 @@ impl LoanPayment {
     #[must_use]
     pub const fn source_account_id(&self) -> AccountId {
         self.source_account_id
+    }
+
+    /// The linked credit card this payment went into (`LN-26`); `None` for a manual loan.
+    #[must_use]
+    pub const fn destination_account_id(&self) -> Option<AccountId> {
+        self.destination_account_id
     }
 
     #[must_use]

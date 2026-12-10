@@ -339,7 +339,7 @@ async fn loans_validates_currency_money_rates_and_names() {
 }
 
 #[tokio::test]
-async fn ln_09_post_and_put_loans_reject_linked_account_id_with_400_and_store_nothing() {
+async fn ln_09_put_rejects_linked_account_id_and_failed_post_link_stores_nothing() {
     let fx = RoleMatrixFixture::new();
     let sys = seed_system_kind("mortgage", "Mortgage", 1).unwrap();
     let existing = sample_loan(fx.family_id, sys.id(), "Existing", LoanStatus::Active, None);
@@ -356,13 +356,14 @@ async fn ln_09_post_and_put_loans_reject_linked_account_id_with_400_and_store_no
     );
     let fid = fx.family_header();
 
+    // `LN-57`: POST accepts `linked_account_id`; an unknown card fails and stores nothing.
     let mut post_body = create_loan_body(sys.id(), "EUR");
     post_body["linked_account_id"] = json!(Uuid::new_v4().to_string());
     assert_problem(
         app.clone(),
         post_req("/loans", fx.owner.user_id, &fid, &post_body.to_string()).unwrap(),
-        StatusCode::BAD_REQUEST,
-        "INVALID_JSON",
+        StatusCode::NOT_FOUND,
+        "ACCOUNT_NOT_FOUND",
     )
     .await
     .unwrap();
@@ -400,6 +401,7 @@ async fn get_loan_includes_suggested_next_payment_capped_or_null_when_paid_off()
         name: LoanName::try_new("Almost Paid").unwrap(),
         lender: None,
         loan_kind_id: sys.id(),
+        linked_account_id: None,
         principal: PositiveMoney::new(dec!(2000.00), eur.clone()).unwrap(),
         current_balance: NonNegativeMoney::new(dec!(100.00), eur.clone()).unwrap(),
         annual_interest_rate: AnnualInterestRate::from_percent_str("12").unwrap(),
@@ -819,15 +821,33 @@ async fn assert_rejected_post_json(
 ) -> anyhow::Result<()> {
     let fid = fx.family_header();
     let uid = fx.owner.user_id;
-    let mut with_link = create_loan_body(kind_id, "EUR");
-    with_link["linked_account_id"] = json!(Uuid::new_v4().to_string());
+    let mut v4_link = create_loan_body(kind_id, "EUR");
+    v4_link["linked_account_id"] = json!(Uuid::now_v7().to_string());
     assert_problem(
         app.clone(),
-        post_req("/loans", uid, &fid, &with_link.to_string())?,
+        post_req("/loans", uid, &fid, &v4_link.to_string())?,
         StatusCode::BAD_REQUEST,
         "INVALID_JSON",
     )
     .await?;
+
+    let mut no_balance = create_loan_body(kind_id, "EUR");
+    no_balance
+        .as_object_mut()
+        .map(|body| body.remove("current_balance"));
+    let json = assert_problem(
+        app.clone(),
+        post_req("/loans", uid, &fid, &no_balance.to_string())?,
+        StatusCode::BAD_REQUEST,
+        "INVALID_JSON",
+    )
+    .await?;
+    anyhow::ensure!(
+        json["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("current_balance")),
+        "body {json}"
+    );
 
     let mut v7_kind = create_loan_body(kind_id, "EUR");
     v7_kind["loan_kind_id"] = json!(Uuid::now_v7().to_string());
@@ -1117,6 +1137,7 @@ fn sample_loan(
         name: LoanName::try_new(name).unwrap_or_else(|_| unreachable!()),
         lender: Some(LenderName::try_new("maib").unwrap_or_else(|_| unreachable!())),
         loan_kind_id,
+        linked_account_id: None,
         principal: PositiveMoney::new(dec!(10000.00), eur.clone())
             .unwrap_or_else(|_| unreachable!()),
         current_balance: NonNegativeMoney::new(dec!(7500.00), eur.clone())

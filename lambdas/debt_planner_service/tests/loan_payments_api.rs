@@ -1237,6 +1237,7 @@ fn sample_loan(
         name: LoanName::try_new(name).unwrap_or_else(|_| unreachable!()),
         lender: Some(LenderName::try_new("maib").unwrap_or_else(|_| unreachable!())),
         loan_kind_id,
+        linked_account_id: None,
         principal: PositiveMoney::new(dec!(10000.00), eur.clone())
             .unwrap_or_else(|_| unreachable!()),
         current_balance: NonNegativeMoney::new(balance, eur.clone())

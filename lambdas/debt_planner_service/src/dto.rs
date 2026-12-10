@@ -17,8 +17,6 @@ use domain::{
     },
 };
 
-const MANUAL_BALANCE_SOURCE: &str = "manual";
-
 /// Query parameters for `GET /loan-kinds`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ListLoanKindsQuery {
@@ -64,7 +62,9 @@ pub struct UpdateLoanKindRequest {
     pub name: String,
 }
 
-/// Request body for `POST /loans` (rejects `linked_account_id` until Sprint 5).
+/// Request body for `POST /loans`. With `linked_account_id` the loan is registered and linked to
+/// that card in one step and `current_balance` must be absent (`LN-57`); without it,
+/// `current_balance` is required.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateLoanRequest {
@@ -72,8 +72,11 @@ pub struct CreateLoanRequest {
     #[serde(default)]
     pub lender: Option<String>,
     pub loan_kind_id: LoanKindId,
+    #[serde(default)]
+    pub linked_account_id: Option<AccountId>,
     pub principal: MoneyInput,
-    pub current_balance: MoneyInput,
+    #[serde(default)]
+    pub current_balance: Option<MoneyInput>,
     pub annual_interest_rate_percent: String,
     pub monthly_payment: MoneyInput,
     pub next_payment_date: NaiveDate,
@@ -102,6 +105,17 @@ pub struct UpdateLoanRequest {
     #[serde(default)]
     pub expected_payoff_date: Option<NaiveDate>,
     pub status: LoanStatus,
+    /// Accepted only to answer `422 LINKED_LOAN_BALANCE_DERIVED` on a linked loan (ADR-0014
+    /// revision change 3); an unlinked loan's balance changes only through payments.
+    #[serde(default)]
+    pub current_balance: Option<MoneyInput>,
+}
+
+/// Request body for `POST /loans/{id}/link` (`LN-22`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkLoanRequest {
+    pub account_id: AccountId,
 }
 
 /// Request body for `POST /loans/{id}/payments`.
@@ -144,6 +158,8 @@ pub struct LoanResponse {
     pub lender: Option<LenderName>,
     pub loan_kind_id: LoanKindId,
     pub loan_kind_name: LoanKindName,
+    /// Card account the loan is linked to (`LN-22`), else `null`.
+    pub linked_account_id: Option<AccountId>,
     pub principal: PositiveMoney,
     pub current_balance: NonNegativeMoney,
     pub annual_interest_rate_percent: String,
@@ -192,6 +208,8 @@ pub struct LoanPaymentResponse {
     pub interest_portion: NonNegativeMoney,
     pub remaining_balance: NonNegativeMoney,
     pub source_account_id: AccountId,
+    /// Linked card the payment went into (`LN-26`), else `null`.
+    pub destination_account_id: Option<AccountId>,
     pub recorded_by: MemberId,
     pub purpose: PaymentPurpose,
     /// `"pending"`, `"ledgerized"` or `"failed"` (`LN-51`).
@@ -286,6 +304,7 @@ impl LoanResponse {
             lender: loan.lender().cloned(),
             loan_kind_id: loan.loan_kind_id(),
             loan_kind_name,
+            linked_account_id: loan.linked_account_id(),
             principal: loan.principal().clone(),
             current_balance: loan.current_balance().clone(),
             annual_interest_rate_percent: loan.annual_interest_rate().to_percent_string(),
@@ -295,7 +314,7 @@ impl LoanResponse {
             opened_date: loan.opened_date(),
             expected_payoff_date: loan.expected_payoff_date(),
             status: loan.status(),
-            balance_source: MANUAL_BALANCE_SOURCE.to_owned(),
+            balance_source: loan.balance_source().as_str().to_owned(),
             created_at: loan.created_at(),
             deleted_at: loan.deleted_at(),
         }
@@ -330,6 +349,7 @@ impl From<&LoanPayment> for LoanPaymentResponse {
             interest_portion: payment.interest_portion().clone(),
             remaining_balance: payment.remaining_balance().clone(),
             source_account_id: payment.source_account_id(),
+            destination_account_id: payment.destination_account_id(),
             recorded_by: payment.recorded_by(),
             purpose: payment.purpose(),
             ledger_status: payment.ledger_status(),

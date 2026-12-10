@@ -151,7 +151,7 @@ fn ln_06_register_loan_validates_currency_positive_balance_and_allows_capitalize
     let now = base_time();
 
     let mut params = sample_loan_params(family_id, owner).unwrap();
-    params.current_balance = PositiveMoney::new(dec!(7500.00), eur.clone()).unwrap();
+    params.current_balance = Some(PositiveMoney::new(dec!(7500.00), eur.clone()).unwrap());
     params.next_payment_date = d(2026, 12, 15);
     params.opened_date = d(2025, 3, 1);
     let (loan, events) = Loan::register_at(params, &kind, now).unwrap();
@@ -166,12 +166,13 @@ fn ln_06_register_loan_validates_currency_positive_balance_and_allows_capitalize
     ));
 
     let mut capitalized = sample_loan_params(family_id, owner).unwrap();
-    capitalized.current_balance = PositiveMoney::new(dec!(10500.00), eur.clone()).unwrap();
+    capitalized.current_balance = Some(PositiveMoney::new(dec!(10500.00), eur.clone()).unwrap());
     let (cap_loan, _) = Loan::register_at(capitalized, &kind, now).unwrap();
     assert_eq!(cap_loan.current_balance().amount(), dec!(10500.00));
 
     let mut bad_bal_currency = sample_loan_params(family_id, owner).unwrap();
-    bad_bal_currency.current_balance = PositiveMoney::new(dec!(7500.00), mdl.clone()).unwrap();
+    bad_bal_currency.current_balance =
+        Some(PositiveMoney::new(dec!(7500.00), mdl.clone()).unwrap());
     assert_eq!(
         Loan::register_at(bad_bal_currency, &kind, now),
         Err(DomainError::CurrencyMismatch {
@@ -227,6 +228,7 @@ fn ln_07_update_loan_mutates_allowed_fields_and_preserves_immutables() {
         payment_due_day: Some(20),
         expected_payoff_date: Some(d(2029, 1, 20)),
         status: LoanStatus::Active,
+        current_balance: None,
     };
     let events = loan.update_at(upd, &k2, now).unwrap();
     assert!(events.is_empty());
@@ -247,6 +249,7 @@ fn ln_07_update_loan_mutates_allowed_fields_and_preserves_immutables() {
         payment_due_day: None,
         expected_payoff_date: None,
         status: LoanStatus::Active,
+        current_balance: None,
     };
     assert!(matches!(
         loan.update_at(bad_curr_upd, &k2, now),
@@ -1223,7 +1226,7 @@ fn ln_46_suggested_split_computes_half_even_interest_excess_and_currency_check()
     let kind = system_kind().unwrap();
     let owner = actor(Role::Owner);
     let mut odd_params = sample_loan_params(FamilyId::new_v4(), owner).unwrap();
-    odd_params.current_balance = PositiveMoney::new(dec!(333.33), eur.clone()).unwrap();
+    odd_params.current_balance = Some(PositiveMoney::new(dec!(333.33), eur.clone()).unwrap());
     odd_params.annual_interest_rate = AnnualInterestRate::from_percent_str("10").unwrap();
     let (odd_loan, _) = Loan::register_at(odd_params, &kind, base_time()).unwrap();
     let odd_split = odd_loan
@@ -1238,7 +1241,7 @@ fn ln_46_suggested_split_computes_half_even_interest_excess_and_currency_check()
         (dec!(3.00), dec!(0.02), dec!(3.00), dec!(6.98)),
     ] {
         let mut tie_params = sample_loan_params(FamilyId::new_v4(), owner).unwrap();
-        tie_params.current_balance = PositiveMoney::new(balance, eur.clone()).unwrap();
+        tie_params.current_balance = Some(PositiveMoney::new(balance, eur.clone()).unwrap());
         tie_params.annual_interest_rate = AnnualInterestRate::from_percent_str("6").unwrap();
         let (tie_loan, _) = Loan::register_at(tie_params, &kind, base_time()).unwrap();
         let split = tie_loan
@@ -1274,7 +1277,7 @@ fn ln_28_reverse_latest_payment_restores_balance_schedule_and_requires_payment_s
     let t_rev = t2 + Duration::minutes(10);
 
     let mut params = sample_loan_params(FamilyId::new_v4(), owner).unwrap();
-    params.current_balance = PositiveMoney::new(dec!(1240.00), eur.clone()).unwrap();
+    params.current_balance = Some(PositiveMoney::new(dec!(1240.00), eur.clone()).unwrap());
     params.next_payment_date = d(2026, 11, 15);
     params.opened_date = d(2025, 3, 1);
     let (mut loan, _) = Loan::register_at(params, &kind, t1).unwrap();
@@ -1570,6 +1573,7 @@ fn update_status_params(actor: FamilyActor, status: LoanStatus) -> UpdateLoanPar
         payment_due_day: None,
         expected_payoff_date: None,
         status,
+        current_balance: None,
     }
 }
 
@@ -1585,6 +1589,7 @@ fn loan_with_schedule(next_payment_date: NaiveDate, payment_due_day: u8) -> Loan
         name: LoanName::try_new("Car Loan").unwrap_or_else(|_| unreachable!()),
         lender: None,
         loan_kind_id: LoanKindId::new_v4(),
+        linked_account_id: None,
         principal: PositiveMoney::new(dec!(2000.00), eur.clone())
             .unwrap_or_else(|_| unreachable!()),
         current_balance: NonNegativeMoney::new(dec!(1000.00), eur.clone())
@@ -1666,7 +1671,7 @@ fn sample_loan_params(
         name: LoanName::try_new("Apartment")?,
         lender: None,
         principal: PositiveMoney::new(dec!(10000.00), eur.clone())?,
-        current_balance: PositiveMoney::new(dec!(9000.00), eur.clone())?,
+        current_balance: Some(PositiveMoney::new(dec!(9000.00), eur.clone())?),
         annual_interest_rate: AnnualInterestRate::from_percent_str("7.99")?,
         monthly_payment: PositiveMoney::new(dec!(300.00), eur)?,
         next_payment_date: date,

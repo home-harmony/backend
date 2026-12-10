@@ -5,6 +5,7 @@ pub mod category_repository;
 pub mod exchange_rate_reader;
 pub mod family_repository;
 mod family_writes;
+mod linked_card_balance;
 pub mod loan_kind_repository;
 mod loan_payment_sql;
 mod loan_payment_sweep_sql;

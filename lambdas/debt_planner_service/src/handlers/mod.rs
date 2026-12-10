@@ -26,7 +26,9 @@ use domain::{
 use crate::dto::MoneyInput;
 
 pub use loan_kinds::{delete_loan_kind, get_loan_kinds, post_loan_kinds, put_loan_kind};
-pub use loans::{delete_loan, get_loan, get_loans, post_loans, put_loan};
+pub use loans::{
+    delete_loan, get_loan, get_loans, post_link_loan, post_loans, post_unlink_loan, put_loan,
+};
 pub use payments::{get_loan_payments, post_loan_payment, post_reverse_loan_payment};
 pub use plans::post_generate_repayment_plan;
 

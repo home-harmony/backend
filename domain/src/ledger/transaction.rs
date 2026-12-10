@@ -133,6 +133,8 @@ pub struct RecordLoanPaymentTxParams<'a> {
     pub payment_id: LoanPaymentId,
     pub recorded_by: MemberId,
     pub source_account: &'a AccountAccess,
+    /// The linked credit card the payment goes into (`LD-33` (c)); `None` for a manual loan.
+    pub destination_account: Option<&'a AccountAccess>,
     pub paid_date: NaiveDate,
     pub amount: PositiveMoney,
     pub description: Option<TransactionDescription>,
@@ -386,6 +388,11 @@ impl Transaction {
     ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
         ensure_account_active(params.source_account)?;
         validate_currency(&params.source_account.currency, params.amount.currency())?;
+        if let Some(card) = params.destination_account {
+            ensure_account_active(card)?;
+            // Cross-currency linked payments (`LD-33` (d)) arrive with Sprint 5 B4.
+            validate_currency(&card.currency, params.amount.currency())?;
+        }
         let created_at = normalize_timestamp(now);
         let (transaction, recorded) = build_transaction_with_id(
             TransactionId::now_v7(),
@@ -396,7 +403,7 @@ impl Transaction {
                 amount: params.amount,
                 destination_amount: None,
                 source_account_id: Some(params.source_account.account_id),
-                destination_account_id: None,
+                destination_account_id: params.destination_account.map(|card| card.account_id),
                 category_id: None,
                 amendment_of_id: None,
                 tags: Vec::new(),

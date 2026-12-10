@@ -81,6 +81,31 @@ impl LoanRepository for EmptyLoanRepo {
         Ok(())
     }
 
+    async fn register_linked<F>(
+        &self,
+        _family_id: FamilyId,
+        account_id: AccountId,
+        _op: F,
+    ) -> Result<(Loan, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(&AccountAccess) -> Result<(Loan, Vec<DomainEvent>), DomainError> + Send + Sync,
+    {
+        Err(DomainError::AccountNotFound { account_id })
+    }
+
+    async fn link_account<F>(
+        &self,
+        _family_id: FamilyId,
+        loan_id: LoanId,
+        _account_id: AccountId,
+        _op: F,
+    ) -> Result<domain::shared_kernel::Updated<Loan>, DomainError>
+    where
+        F: Fn(&mut Loan, &AccountAccess) -> Result<Vec<DomainEvent>, DomainError> + Send + Sync,
+    {
+        Err(DomainError::LoanNotFound { loan_id })
+    }
+
     async fn update<T, F>(
         &self,
         _family_id: FamilyId,
@@ -107,6 +132,7 @@ impl LoanRepository for EmptyLoanRepo {
         F: Fn(
                 &mut Loan,
                 &AccountAccess,
+                Option<&domain::debt::LinkedCard>,
                 Option<NaiveDate>,
             ) -> Result<(domain::debt::LoanPayment, Vec<DomainEvent>), DomainError>
             + Send
@@ -297,6 +323,31 @@ impl LoanRepository for PendingReversalStubRepo {
         Ok(())
     }
 
+    async fn register_linked<F>(
+        &self,
+        _family_id: FamilyId,
+        account_id: AccountId,
+        _op: F,
+    ) -> Result<(Loan, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(&AccountAccess) -> Result<(Loan, Vec<DomainEvent>), DomainError> + Send + Sync,
+    {
+        Err(DomainError::AccountNotFound { account_id })
+    }
+
+    async fn link_account<F>(
+        &self,
+        _family_id: FamilyId,
+        loan_id: LoanId,
+        _account_id: AccountId,
+        _op: F,
+    ) -> Result<domain::shared_kernel::Updated<Loan>, DomainError>
+    where
+        F: Fn(&mut Loan, &AccountAccess) -> Result<Vec<DomainEvent>, DomainError> + Send + Sync,
+    {
+        Err(DomainError::LoanNotFound { loan_id })
+    }
+
     async fn update<T, F>(
         &self,
         _family_id: FamilyId,
@@ -323,6 +374,7 @@ impl LoanRepository for PendingReversalStubRepo {
         F: Fn(
                 &mut Loan,
                 &AccountAccess,
+                Option<&domain::debt::LinkedCard>,
                 Option<NaiveDate>,
             ) -> Result<(domain::debt::LoanPayment, Vec<DomainEvent>), DomainError>
             + Send
@@ -414,6 +466,7 @@ async fn ln_31_offline_sweep_republishes_pending_reversals_and_counts_stale() ->
         loan_id: LoanId::new_v4(),
         family_id: FamilyId::new_v4(),
         source_account_id: AccountId::new_v4(),
+        destination_account_id: None,
         recorded_by: MemberId::new_v4(),
         paid_date: NaiveDate::from_ymd_opt(2026, 12, 10).context("date")?,
         amount: PositiveMoney::new(Decimal::new(25_000, 2), eur.clone())?,
@@ -437,6 +490,7 @@ async fn ln_31_offline_sweep_republishes_pending_reversals_and_counts_stale() ->
         loan_id: rev_11m.loan_id(),
         family_id: rev_11m.family_id(),
         source_account_id: rev_11m.source_account_id(),
+        destination_account_id: None,
         recorded_by: rev_11m.recorded_by(),
         paid_date: rev_11m.paid_date(),
         amount: rev_11m.amount().clone(),
@@ -460,6 +514,7 @@ async fn ln_31_offline_sweep_republishes_pending_reversals_and_counts_stale() ->
         loan_id: rev_11m.loan_id(),
         family_id: rev_11m.family_id(),
         source_account_id: rev_11m.source_account_id(),
+        destination_account_id: None,
         recorded_by: rev_11m.recorded_by(),
         paid_date: rev_11m.paid_date(),
         amount: rev_11m.amount().clone(),
@@ -963,7 +1018,7 @@ async fn seed_loan(
         name: LoanName::try_new(raw_name)?,
         lender: Some(LenderName::try_new("maib")?),
         principal: PositiveMoney::new(Decimal::new(1_000_000, 2), eur.clone())?,
-        current_balance: PositiveMoney::new(Decimal::new(500_000, 2), eur.clone())?,
+        current_balance: Some(PositiveMoney::new(Decimal::new(500_000, 2), eur.clone())?),
         annual_interest_rate: AnnualInterestRate::from_percent_str("12.00")?,
         monthly_payment: PositiveMoney::new(Decimal::new(25_000, 2), eur)?,
         next_payment_date: date,
@@ -1021,7 +1076,7 @@ async fn record_eur_payment(
             source_account_id,
             idempotency_key,
             &expected,
-            move |loan, payer, latest_paid_date| {
+            move |loan, payer, _linked_card, latest_paid_date| {
                 loan.record_payment_at(params.clone(), payer, latest_paid_date, now)
             },
         )

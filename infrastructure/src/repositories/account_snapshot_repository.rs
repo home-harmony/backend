@@ -264,7 +264,9 @@ struct RebuildKey {
     as_of: DateTime<Utc>,
 }
 
-async fn fetch_balance_inputs(
+/// Reads the watermark-formula inputs of one account inside the caller's transaction; shared
+/// with the linked-card balance read of the debt repository (`LN-25`).
+pub(super) async fn fetch_balance_inputs(
     conn: &mut PgConnection,
     family_id: FamilyId,
     account_id: AccountId,

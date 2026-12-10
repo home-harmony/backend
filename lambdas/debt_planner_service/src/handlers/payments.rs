@@ -173,8 +173,16 @@ where
             source_account_id,
             idempotency_key,
             &expected,
-            move |loan, payer, latest_paid_date| {
-                loan.record_payment_at(params.clone(), payer, latest_paid_date, now)
+            move |loan, payer, linked_card, latest_paid_date| match linked_card {
+                // `LN-26`: a payment on a linked loan is a card repayment into the card.
+                Some(card) => loan.record_linked_payment_at(
+                    params.clone(),
+                    payer,
+                    card,
+                    latest_paid_date,
+                    now,
+                ),
+                None => loan.record_payment_at(params.clone(), payer, latest_paid_date, now),
             },
         )
         .await?;

@@ -16,8 +16,9 @@ use api::{
 };
 use domain::{
     debt::{
-        LinkedObligationsReader, Loan, LoanRepository, LoanStatus, PlanLoanInput,
-        RepaymentPlanCalculator, RepaymentPlanInput, plan_loan_input_from_loan,
+        LinkedAccountBalanceReader, LinkedObligationsReader, Loan, LoanRepository, LoanStatus,
+        PlanLoanInput, RepaymentPlanCalculator, RepaymentPlanInput, apply_linked_balances,
+        plan_loan_input_from_loan,
     },
     errors::DomainError,
     ledger::{ExchangeRateReader, FamilyCurrencyReader},
@@ -38,7 +39,7 @@ pub async fn post_generate_repayment_plan<K, L, M, E, O, P>(
 ) -> Response
 where
     K: Send + Sync + 'static,
-    L: LoanRepository + Send + Sync + 'static,
+    L: LoanRepository + LinkedAccountBalanceReader + Send + Sync + 'static,
     M: FamilyCurrencyReader + Send + Sync + 'static,
     E: ExchangeRateReader + Send + Sync + 'static,
     O: LinkedObligationsReader + Send + Sync + 'static,
@@ -56,7 +57,7 @@ async fn generate_plan_workflow<K, L, M, E, O, P>(
     req: GenerateRepaymentPlanRequest,
 ) -> Result<RepaymentPlanResponse, DomainError>
 where
-    L: LoanRepository,
+    L: LoanRepository + LinkedAccountBalanceReader,
     M: FamilyCurrencyReader,
     E: ExchangeRateReader,
     O: LinkedObligationsReader,
@@ -65,10 +66,13 @@ where
     let home_currency = resolve_home_currency(&*state.membership_reader, claims.family_id).await?;
     ensure_currency_match(&home_currency, extra_budget.currency())?;
 
-    let loans = state
+    let mut loans = state
         .loan_repo
         .list_for_family(claims.family_id, true)
         .await?;
+    // ADR-0014 revision change 8: plans read a linked loan's derived balance.
+    let mut loan_refs: Vec<&mut Loan> = loans.iter_mut().map(|pair| &mut pair.loan).collect();
+    apply_linked_balances(&*state.loan_repo, claims.family_id, &mut loan_refs).await?;
     let rates = load_required_rates(&*state.rate_reader, &home_currency, &loans).await?;
     let plan_loans = build_plan_loans(
         &*state.obligations_reader,

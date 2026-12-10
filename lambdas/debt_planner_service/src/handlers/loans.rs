@@ -1,4 +1,5 @@
-//! Loans registry HTTP handlers (`GET/POST /loans`, `GET/PUT/DELETE /loans/{id}`).
+//! Loans registry HTTP handlers (`GET/POST /loans`, `GET/PUT/DELETE /loans/{id}`,
+//! `POST /loans/{id}/link`, `POST /loans/{id}/unlink`).
 
 use axum::{
     extract::{Path, Query, State, rejection::QueryRejection},
@@ -14,23 +15,24 @@ use api::{
 };
 use domain::{
     debt::{
-        AnnualInterestRate, LenderName, Loan, LoanKind, LoanKindRepository, LoanName,
-        LoanRepository, RegisterLoanParams, UpdateLoanParams,
+        AnnualInterestRate, LINKABLE_LOAN_KIND_CODE, LenderName, LinkedAccountBalanceReader, Loan,
+        LoanKind, LoanKindRepository, LoanName, LoanRepository, LoanWithKind, RegisterLoanParams,
+        UpdateLoanParams, apply_linked_balances, derive_linked_balance,
     },
     errors::DomainError,
-    shared_kernel::{EventPublisher, LoanId, LoanKindId},
+    shared_kernel::{AccountId, EventPublisher, LoanId, LoanKindId},
 };
 
 use super::{parse_path_loan_id, parse_positive_money, publish_best_effort};
 use crate::{
     app_state::AppState,
     dto::{
-        CreateLoanRequest, ListLoansQuery, ListLoansResponse, LoanDetailResponse, LoanResponse,
-        UpdateLoanRequest,
+        CreateLoanRequest, LinkLoanRequest, ListLoansQuery, ListLoansResponse, LoanDetailResponse,
+        LoanResponse, UpdateLoanRequest,
     },
 };
 
-/// `GET /loans` — lists family loans (`ViewLoans`).
+/// `GET /loans` — lists family loans (`ViewLoans`); linked loans carry their derived balance.
 pub async fn get_loans<K, L, M, E, O, P>(
     State(state): State<AppState<K, L, M, E, O, P>>,
     claims: AuthClaims,
@@ -38,7 +40,7 @@ pub async fn get_loans<K, L, M, E, O, P>(
 ) -> Response
 where
     K: Send + Sync + 'static,
-    L: LoanRepository + Send + Sync + 'static,
+    L: LoanRepository + LinkedAccountBalanceReader + Send + Sync + 'static,
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: Send + Sync + 'static,
@@ -61,7 +63,8 @@ where
     }
 }
 
-/// `POST /loans` — registers a new loan (`ManageLoans`).
+/// `POST /loans` — registers a new loan, linked to a card when `linked_account_id` is given
+/// (`ManageLoans`; `LN-57`).
 pub async fn post_loans<K, L, M, E, O, P>(
     State(state): State<AppState<K, L, M, E, O, P>>,
     claims: AuthClaims,
@@ -69,12 +72,17 @@ pub async fn post_loans<K, L, M, E, O, P>(
 ) -> Response
 where
     K: LoanKindRepository + Send + Sync + 'static,
-    L: LoanRepository + Send + Sync + 'static,
+    L: LoanRepository + LinkedAccountBalanceReader + Send + Sync + 'static,
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
+    // Without a link the balance is an input (`LN-01`): keep answering a missing field the
+    // way serde did before the field became optional.
+    if req.linked_account_id.is_none() && req.current_balance.is_none() {
+        return invalid_json("missing field `current_balance`");
+    }
     match create_loan_workflow(&state, &claims, req).await {
         Ok(resp) => created(resp).into_response(),
         Err(err) => domain_error_response(err),
@@ -89,7 +97,7 @@ pub async fn get_loan<K, L, M, E, O, P>(
 ) -> Response
 where
     K: Send + Sync + 'static,
-    L: LoanRepository + Send + Sync + 'static,
+    L: LoanRepository + LinkedAccountBalanceReader + Send + Sync + 'static,
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: Send + Sync + 'static,
@@ -114,7 +122,7 @@ pub async fn put_loan<K, L, M, E, O, P>(
 ) -> Response
 where
     K: LoanKindRepository + Send + Sync + 'static,
-    L: LoanRepository + Send + Sync + 'static,
+    L: LoanRepository + LinkedAccountBalanceReader + Send + Sync + 'static,
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: Send + Sync + 'static,
@@ -124,6 +132,15 @@ where
         Ok(id) => id,
         Err(resp) => return *resp,
     };
+    if req.current_balance.is_some() {
+        // An unlinked loan's balance changes only through payments: `current_balance` stays an
+        // unknown field for it (`400`); a linked loan answers `422` from the domain.
+        match is_linked(&*state.loan_repo, &claims, loan_id).await {
+            Ok(true) => {}
+            Ok(false) => return invalid_json("unknown field `current_balance`"),
+            Err(err) => return domain_error_response(err),
+        }
+    }
     match update_loan_workflow(&state, &claims, loan_id, req).await {
         Ok(resp) => ok(resp).into_response(),
         Err(err) => domain_error_response(err),
@@ -154,28 +171,83 @@ where
     }
 }
 
-async fn list_loans_workflow<L: LoanRepository>(
+/// `POST /loans/{id}/link` — links a loan of the system `credit_card` kind to a card account
+/// (`ManageLoans`; `LN-22`, `LN-23`).
+pub async fn post_link_loan<K, L, M, E, O, P>(
+    State(state): State<AppState<K, L, M, E, O, P>>,
+    claims: AuthClaims,
+    Path(raw_id): Path<String>,
+    ApiJson(req): ApiJson<LinkLoanRequest>,
+) -> Response
+where
+    K: LoanKindRepository + Send + Sync + 'static,
+    L: LoanRepository + LinkedAccountBalanceReader + Send + Sync + 'static,
+    M: Send + Sync + 'static,
+    E: Send + Sync + 'static,
+    O: Send + Sync + 'static,
+    P: EventPublisher + Send + Sync + 'static,
+{
+    let loan_id = match parse_path_loan_id(&raw_id) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    match link_loan_workflow(&state, &claims, loan_id, req.account_id).await {
+        Ok(resp) => ok(resp).into_response(),
+        Err(err) => domain_error_response(err),
+    }
+}
+
+/// `POST /loans/{id}/unlink` — unlinks a loan, freezing its balance at the derived value
+/// (`ManageLoans`; `LN-27`).
+pub async fn post_unlink_loan<K, L, M, E, O, P>(
+    State(state): State<AppState<K, L, M, E, O, P>>,
+    claims: AuthClaims,
+    Path(raw_id): Path<String>,
+) -> Response
+where
+    K: Send + Sync + 'static,
+    L: LoanRepository + LinkedAccountBalanceReader + Send + Sync + 'static,
+    M: Send + Sync + 'static,
+    E: Send + Sync + 'static,
+    O: Send + Sync + 'static,
+    P: EventPublisher + Send + Sync + 'static,
+{
+    let loan_id = match parse_path_loan_id(&raw_id) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    match unlink_loan_workflow(&state, &claims, loan_id).await {
+        Ok(resp) => ok(resp).into_response(),
+        Err(err) => domain_error_response(err),
+    }
+}
+
+fn invalid_json(detail: &str) -> Response {
+    ApiError::problem(StatusCode::BAD_REQUEST, "INVALID_JSON", detail).into_response()
+}
+
+async fn list_loans_workflow<L: LoanRepository + LinkedAccountBalanceReader>(
     repo: &L,
     claims: &AuthClaims,
     query: ListLoansQuery,
 ) -> Result<ListLoansResponse, DomainError> {
-    let rows = repo
+    let mut rows = repo
         .list_for_family(claims.family_id, query.include_deleted)
         .await?;
+    let mut loans: Vec<&mut Loan> = rows.iter_mut().map(|pair| &mut pair.loan).collect();
+    apply_linked_balances(repo, claims.family_id, &mut loans).await?;
     let items = rows.iter().map(LoanResponse::from_with_kind).collect();
     Ok(ListLoansResponse { items })
 }
 
-async fn get_loan_workflow<L: LoanRepository>(
+async fn get_loan_workflow<L: LoanRepository + LinkedAccountBalanceReader>(
     repo: &L,
     claims: &AuthClaims,
     loan_id: LoanId,
 ) -> Result<LoanDetailResponse, DomainError> {
-    let pair = repo
-        .find_by_id(claims.family_id, loan_id)
-        .await?
-        .ok_or(DomainError::LoanNotFound { loan_id })?;
+    let mut pair = find_loan(repo, claims, loan_id).await?;
     pair.loan.ensure_active()?;
+    apply_linked_balances(repo, claims.family_id, &mut [&mut pair.loan]).await?;
     LoanDetailResponse::from_with_kind(&pair)
 }
 
@@ -186,15 +258,32 @@ async fn create_loan_workflow<K, L, M, E, O, P>(
 ) -> Result<LoanResponse, DomainError>
 where
     K: LoanKindRepository,
-    L: LoanRepository,
+    L: LoanRepository + LinkedAccountBalanceReader,
     P: EventPublisher,
 {
     let loan_kind_id = req.loan_kind_id;
+    let linked_account_id = req.linked_account_id;
     let params = build_register_params(claims, req)?;
     let kind = find_visible_kind(&*state.loan_kind_repo, claims, loan_kind_id).await?;
-    let (loan, events) = Loan::register_at(params, &kind, Utc::now())?;
-    state.loan_repo.insert_new(&loan).await?;
+    let now = Utc::now();
+    let (mut loan, events) = match linked_account_id {
+        Some(account_id) => {
+            state
+                .loan_repo
+                .register_linked(claims.family_id, account_id, |card| {
+                    // Cloned per attempt because OCC retries may re-execute this closure.
+                    Loan::register_linked_at(params.clone(), &kind, card, now)
+                })
+                .await?
+        }
+        None => {
+            let registered = Loan::register_at(params, &kind, now)?;
+            state.loan_repo.insert_new(&registered.0).await?;
+            registered
+        }
+    };
     publish_best_effort(&*state.publisher, &events).await;
+    apply_linked_balances(&*state.loan_repo, claims.family_id, &mut [&mut loan]).await?;
     Ok(LoanResponse::new(&loan, kind.name().clone()))
 }
 
@@ -206,7 +295,7 @@ async fn update_loan_workflow<K, L, M, E, O, P>(
 ) -> Result<LoanResponse, DomainError>
 where
     K: LoanKindRepository,
-    L: LoanRepository,
+    L: LoanRepository + LinkedAccountBalanceReader,
     P: EventPublisher,
 {
     let loan_kind_id = req.loan_kind_id;
@@ -218,11 +307,13 @@ where
         .update(claims.family_id, loan_id, |loan| {
             // Cloned per attempt because OCC retries may re-execute this closure.
             let events = loan.update_at(params.clone(), &kind, now)?;
-            Ok((LoanResponse::new(&*loan, kind.name().clone()), events))
+            Ok((loan.clone(), events))
         })
         .await?;
     publish_best_effort(&*state.publisher, &updated.events).await;
-    Ok(updated.value)
+    let mut loan = updated.value;
+    apply_linked_balances(&*state.loan_repo, claims.family_id, &mut [&mut loan]).await?;
+    Ok(LoanResponse::new(&loan, kind.name().clone()))
 }
 
 async fn delete_loan_workflow<K, L, M, E, O, P>(
@@ -246,6 +337,101 @@ where
     Ok(())
 }
 
+async fn link_loan_workflow<K, L, M, E, O, P>(
+    state: &AppState<K, L, M, E, O, P>,
+    claims: &AuthClaims,
+    loan_id: LoanId,
+    account_id: AccountId,
+) -> Result<LoanResponse, DomainError>
+where
+    K: LoanKindRepository,
+    L: LoanRepository + LinkedAccountBalanceReader,
+    P: EventPublisher,
+{
+    let kind = find_linkable_kind(&*state.loan_kind_repo, claims).await?;
+    let now = Utc::now();
+    let updated = state
+        .loan_repo
+        .link_account(claims.family_id, loan_id, account_id, |loan, card| {
+            if loan.loan_kind_id() != kind.id() {
+                // `LN-22` (d): only a loan of the system `credit_card` kind can be linked.
+                loan.ensure_active()?;
+                return Err(DomainError::LoanKindNotLinkable {
+                    loan_kind_id: loan.loan_kind_id(),
+                });
+            }
+            loan.link_account_at(claims.actor(), &kind, card, now)
+        })
+        .await?;
+    publish_best_effort(&*state.publisher, &updated.events).await;
+    let mut loan = updated.value;
+    apply_linked_balances(&*state.loan_repo, claims.family_id, &mut [&mut loan]).await?;
+    Ok(LoanResponse::new(&loan, kind.name().clone()))
+}
+
+async fn unlink_loan_workflow<K, L, M, E, O, P>(
+    state: &AppState<K, L, M, E, O, P>,
+    claims: &AuthClaims,
+    loan_id: LoanId,
+) -> Result<LoanResponse, DomainError>
+where
+    L: LoanRepository + LinkedAccountBalanceReader,
+    P: EventPublisher,
+{
+    let pair = find_loan(&*state.loan_repo, claims, loan_id).await?;
+    pair.loan.ensure_active()?;
+    let card_id = pair
+        .loan
+        .linked_account_id()
+        .ok_or(DomainError::LoanNotLinked { loan_id })?;
+    let balances = state
+        .loan_repo
+        .read_card_balances(claims.family_id, &[card_id])
+        .await?;
+    let (_, card_balance) = balances.into_iter().find(|(id, _)| *id == card_id).ok_or(
+        DomainError::AccountNotFound {
+            account_id: card_id,
+        },
+    )?;
+    let derived = derive_linked_balance(&card_balance)?;
+    let now = Utc::now();
+    let updated = state
+        .loan_repo
+        .update(claims.family_id, loan_id, |loan| {
+            if let Some(current) = loan.linked_account_id()
+                && current != card_id
+            {
+                return Err(DomainError::InvariantViolation {
+                    message: format!("Loan {loan_id} was re-linked during unlink"),
+                });
+            }
+            let events = loan.unlink_account_at(claims.actor(), derived.clone(), now)?;
+            Ok((loan.clone(), events))
+        })
+        .await?;
+    publish_best_effort(&*state.publisher, &updated.events).await;
+    Ok(LoanResponse::new(&updated.value, pair.loan_kind_name))
+}
+
+async fn find_loan<L: LoanRepository>(
+    repo: &L,
+    claims: &AuthClaims,
+    loan_id: LoanId,
+) -> Result<LoanWithKind, DomainError> {
+    repo.find_by_id(claims.family_id, loan_id)
+        .await?
+        .ok_or(DomainError::LoanNotFound { loan_id })
+}
+
+async fn is_linked<L: LoanRepository>(
+    repo: &L,
+    claims: &AuthClaims,
+    loan_id: LoanId,
+) -> Result<bool, DomainError> {
+    let pair = find_loan(repo, claims, loan_id).await?;
+    Ok(pair.loan.linked_account_id().is_some())
+}
+
 async fn find_visible_kind<K: LoanKindRepository>(
     repo: &K,
     claims: &AuthClaims,
@@ -254,6 +440,20 @@ async fn find_visible_kind<K: LoanKindRepository>(
     repo.find_visible_by_id(claims.family_id, loan_kind_id)
         .await?
         .ok_or(DomainError::LoanKindNotFound { loan_kind_id })
+}
+
+/// The seeded system `credit_card` kind, the only kind a loan can be linked under (`LN-22`).
+async fn find_linkable_kind<K: LoanKindRepository>(
+    repo: &K,
+    claims: &AuthClaims,
+) -> Result<LoanKind, DomainError> {
+    repo.list_for_family(claims.family_id, false)
+        .await?
+        .into_iter()
+        .find(|kind| kind.is_system() && kind.code() == LINKABLE_LOAN_KIND_CODE)
+        .ok_or_else(|| DomainError::Internal {
+            message: format!("System loan kind `{LINKABLE_LOAN_KIND_CODE}` is not seeded"),
+        })
 }
 
 fn build_register_params(
@@ -266,7 +466,11 @@ fn build_register_params(
         name: LoanName::try_new(req.name)?,
         lender: req.lender.map(LenderName::try_new).transpose()?,
         principal: parse_positive_money(&req.principal, "principal")?,
-        current_balance: parse_positive_money(&req.current_balance, "current_balance")?,
+        current_balance: req
+            .current_balance
+            .as_ref()
+            .map(|balance| parse_positive_money(balance, "current_balance"))
+            .transpose()?,
         annual_interest_rate: AnnualInterestRate::from_percent_str(
             &req.annual_interest_rate_percent,
         )?,
@@ -294,5 +498,10 @@ fn build_update_params(
         payment_due_day: req.payment_due_day,
         expected_payoff_date: req.expected_payoff_date,
         status: req.status,
+        current_balance: req
+            .current_balance
+            .as_ref()
+            .map(|balance| parse_positive_money(balance, "current_balance"))
+            .transpose()?,
     })
 }
