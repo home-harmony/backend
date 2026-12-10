@@ -21,7 +21,7 @@ use crate::errors::DomainError;
 use crate::events::DomainEvent;
 use crate::shared_kernel::{
     currency_code::CurrencyCode,
-    ids::{AccountId, CategoryId, FamilyId, MemberId, TransactionId},
+    ids::{AccountId, CategoryId, FamilyId, LoanPaymentId, MemberId, TransactionId},
     ports::Updated,
 };
 
@@ -148,6 +148,17 @@ pub enum AmendOutcome {
     Replayed(AmendedPair),
 }
 
+/// Outcome of an idempotent [`TransactionRepository::reverse_loan_payment`] call (`LD-32`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReverseLoanPaymentOutcome {
+    /// A standalone `Reversal` transaction was persisted.
+    Created(Transaction),
+    /// A standalone `Reversal` for `payment_id` already exists and is returned idempotently.
+    Replayed(Transaction),
+    /// The original `loan_payment` transaction has not been ledgerized yet (ack & wait for sweep).
+    OriginalNotLedgerized,
+}
+
 /// Filter and keyset pagination parameters for [`TransactionRepository::list_keyset`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TransactionListFilter {
@@ -245,6 +256,18 @@ pub trait TransactionRepository: Send + Sync {
     ) -> impl Future<Output = Result<Vec<DomainEvent>, DomainError>> + Send
     where
         F: Fn(&mut Transaction, &MutationTargetState) -> Result<Vec<DomainEvent>, DomainError>
+            + Send
+            + Sync;
+
+    /// Atomically creates a standalone `Reversal` row for a reversed loan payment (`LD-31`, `LD-32`).
+    fn reverse_loan_payment<F>(
+        &self,
+        family_id: FamilyId,
+        payment_id: LoanPaymentId,
+        build: F,
+    ) -> impl Future<Output = Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), DomainError>> + Send
+    where
+        F: Fn(&Transaction, bool) -> Result<(Transaction, Vec<DomainEvent>), DomainError>
             + Send
             + Sync;
 }

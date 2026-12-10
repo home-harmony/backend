@@ -8,8 +8,8 @@ use domain::{
         AccountBalanceSnapshot, AccountKind, AccountName, BankName, LastFour, PaymentAccount,
     },
     shared_kernel::{
-        AccountId, CurrencyCode, FamilyId, HexColor, MemberId, Money, SignedMoney, SnapshotId,
-        YearMonth,
+        AccountId, CurrencyCode, FamilyId, HexColor, MemberId, PositiveMoney, SignedMoney,
+        SnapshotId, YearMonth,
     },
 };
 
@@ -76,7 +76,7 @@ pub struct AccountResponse {
     pub currency: CurrencyCode,
     pub opening_balance: SignedMoney,
     pub current_balance: SignedMoney,
-    pub credit_limit: Option<Money>,
+    pub credit_limit: Option<PositiveMoney>,
     pub last_four: Option<LastFour>,
     pub bank_name: Option<BankName>,
     pub color: Option<HexColor>,

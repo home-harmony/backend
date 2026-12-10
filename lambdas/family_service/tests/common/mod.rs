@@ -31,7 +31,7 @@ use domain::{
         UserFamilySummary,
     },
     shared_kernel::{
-        CurrencyCode, FamilyId, InviteTokenId, MemberId, Permission, Role, Updated, UserId,
+        CurrencyCode, FamilyId, GuestPermission, InviteTokenId, MemberId, Role, Updated, UserId,
     },
 };
 use family_service::{AppState, build_router};
@@ -270,7 +270,7 @@ pub fn build_family_with_all_roles() -> Result<(Family, RoleUsers)> {
     let (member, member_id) = add_member(&mut fam, owner, Role::Member, vec![], "Member")?;
     let (child, _) = add_member(&mut fam, owner, Role::Child, vec![], "Child")?;
     let (other, _) = add_member(&mut fam, owner, Role::Guest, vec![], "Guest")?;
-    let all = Permission::all().to_vec();
+    let all = GuestPermission::all().to_vec();
     let (other_all_perms, other_all_perms_id) =
         add_member(&mut fam, owner, Role::Guest, all, "GuestAll")?;
     let (removed_member, removed_member_id) = add_removed_member(&mut fam, owner)?;
@@ -293,13 +293,14 @@ pub fn add_member(
     family: &mut Family,
     owner: UserId,
     role: Role,
-    permissions: Vec<Permission>,
+    permissions: Vec<GuestPermission>,
     name: &str,
 ) -> Result<(UserId, MemberId)> {
     let uid = UserId::new_v4();
     let (inv, _) =
         family.create_invite(owner, role, permissions, None, InviteTtl::from_hours(24)?)?;
-    let (joined, _) = family.accept_invite(inv.token(), uid, MemberDisplayName::try_new(name)?)?;
+    let token = inv.token().context("raw invite token")?;
+    let (joined, _) = family.accept_invite(token, uid, MemberDisplayName::try_new(name)?)?;
     Ok((uid, joined.id()))
 }
 
@@ -312,7 +313,7 @@ pub fn add_removed_member(family: &mut Family, owner: UserId) -> Result<(UserId,
 pub fn seed_other_invite(
     family: &mut Family,
     owner: UserId,
-    perm: Permission,
+    perm: GuestPermission,
     relationship: &str,
 ) -> Result<InviteTokenId> {
     let (invite, _) = family.create_invite(
@@ -322,7 +323,7 @@ pub fn seed_other_invite(
         Some(Relationship::try_new(relationship)?),
         InviteTtl::from_hours(24)?,
     )?;
-    Ok(invite.token())
+    invite.token().context("raw invite token")
 }
 
 pub fn mark_family_soft_deleted(family: &Family) -> Family {
@@ -510,7 +511,7 @@ fn clone_with_scope(family: &Family, scope: TokenScope) -> Family {
         TokenScope::One(target) => family
             .invite_tokens()
             .iter()
-            .filter(|t| t.token() == target)
+            .filter(|t| t.token() == Some(target))
             .cloned()
             .collect(),
     };
@@ -528,7 +529,7 @@ fn clone_with_scope(family: &Family, scope: TokenScope) -> Family {
 fn merge_back(stored: &mut Family, updated: Family) {
     let mut merged_tokens = stored.invite_tokens().to_vec();
     for tok in updated.invite_tokens() {
-        if let Some(pos) = merged_tokens.iter().position(|t| t.token() == tok.token()) {
+        if let Some(pos) = merged_tokens.iter().position(|t| t.id() == tok.id()) {
             merged_tokens[pos] = tok.clone();
         } else {
             merged_tokens.push(tok.clone());

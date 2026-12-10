@@ -4,8 +4,8 @@
 //! - Every transaction leg carries strictly positive money (`PositiveMoney > 0`).
 //! - `occurred_at` is normalized to microsecond precision (`trunc_subsecs(6)`) so
 //!   PostgreSQL/Aurora DSQL `TIMESTAMPTZ` values round-trip identically on idempotent replays.
-//! - Recording requires `DomainAction::RecordTransactions`; callers without
-//!   `Permission::RecordAnyTransaction` may reference only accounts they own (`LD-12`).
+//! - Recording requires `RecordOwnTransactions` or `RecordAnyTransaction`; callers without
+//!   `RecordAnyTransaction` may reference only accounts they own (`LD-12`).
 //! - Referenced accounts and categories must be active (`deleted_at == None`, `LD-11`).
 //! - `Income` requires `CategoryKind::Income`; `Expense` requires `CategoryKind::Expense`;
 //!   `Transfer` and `CashWithdrawal` accept `None` or `Some(CategoryKind::Transfer)` (`LD-05`).
@@ -25,7 +25,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, SubsecRound, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, SubsecRound, TimeDelta, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -41,16 +41,20 @@ use crate::{
     errors::DomainError,
     events::DomainEvent,
     shared_kernel::{
-        authz::{DomainAction, Permission, Role},
+        authz::{FamilyActor, FamilyMemberCapability},
         currency_code::CurrencyCode,
-        ids::{AccountId, CategoryId, FamilyId, MemberId, TransactionId},
-        positive_money::PositiveMoney,
-        signed_money::SignedMoney,
+        ids::{AccountId, CategoryId, FamilyId, LoanPaymentId, MemberId, TransactionId},
+        money::{PositiveMoney, SignedMoney},
     },
 };
 
 const REVERSAL_IDEMPOTENCY_DOMAIN: &[u8] = b"home-harmony:reversal-idempotency:v1:";
+const LOAN_PAYMENT_IDEMPOTENCY_DOMAIN: &[u8] = b"home-harmony:loan-payment-idempotency:v1:";
 const TIMESTAMPTZ_SUBSEC_DIGITS: u16 = 6;
+const RECORD_CAPABILITIES: [FamilyMemberCapability; 2] = [
+    FamilyMemberCapability::RecordOwnTransactions,
+    FamilyMemberCapability::RecordAnyTransaction,
+];
 
 /// Parameters for reconstituting a persisted [`Transaction`] aggregate.
 #[derive(Debug, Clone)]
@@ -77,9 +81,7 @@ pub struct TransactionParams {
 #[derive(Debug, Clone)]
 pub struct RecordIncomeParams<'a> {
     pub family_id: FamilyId,
-    pub caller_member_id: MemberId,
-    pub caller_role: Role,
-    pub caller_permissions: &'a [Permission],
+    pub actor: FamilyActor,
     pub destination_account: &'a AccountAccess,
     pub category: Option<&'a Category>,
     pub amount: PositiveMoney,
@@ -93,9 +95,7 @@ pub struct RecordIncomeParams<'a> {
 #[derive(Debug, Clone)]
 pub struct RecordExpenseParams<'a> {
     pub family_id: FamilyId,
-    pub caller_member_id: MemberId,
-    pub caller_role: Role,
-    pub caller_permissions: &'a [Permission],
+    pub actor: FamilyActor,
     pub source_account: &'a AccountAccess,
     pub category: Option<&'a Category>,
     pub amount: PositiveMoney,
@@ -110,9 +110,7 @@ pub struct RecordExpenseParams<'a> {
 #[derive(Debug, Clone)]
 pub struct RecordTransferParams<'a> {
     pub family_id: FamilyId,
-    pub caller_member_id: MemberId,
-    pub caller_role: Role,
-    pub caller_permissions: &'a [Permission],
+    pub actor: FamilyActor,
     pub source_account: &'a AccountAccess,
     pub destination_account: &'a AccountAccess,
     pub category: Option<&'a Category>,
@@ -127,6 +125,19 @@ pub struct RecordTransferParams<'a> {
 /// Type alias clarifying intent when calling [`Transaction::record_cash_withdrawal`].
 pub type RecordCashWithdrawalParams<'a> = RecordTransferParams<'a>;
 
+/// Parameters for ledgerizing a committed loan payment as a
+/// [`TransactionKind::LoanPayment`] row (`LD-28`).
+#[derive(Debug, Clone)]
+pub struct RecordLoanPaymentTxParams<'a> {
+    pub family_id: FamilyId,
+    pub payment_id: LoanPaymentId,
+    pub recorded_by: MemberId,
+    pub source_account: &'a AccountAccess,
+    pub paid_at: NaiveDate,
+    pub amount: PositiveMoney,
+    pub description: Option<TransactionDescription>,
+}
+
 /// Parameters for amending an existing active [`Transaction`] via an atomic
 /// `Reversal` + `Corrected` pair (`LD-13`–`LD-15`, `LD-17`).
 #[derive(Debug, Clone)]
@@ -135,9 +146,7 @@ pub struct AmendTransactionParams<'a> {
     pub is_already_amended: bool,
     /// Accounts the **original** touches (source/destination), soft-deleted ones included (`LD-21`).
     pub original_accounts: &'a [AccountAccess],
-    pub caller_member_id: MemberId,
-    pub caller_role: Role,
-    pub caller_permissions: &'a [Permission],
+    pub actor: FamilyActor,
     pub corrected_kind: TransactionKind,
     pub source_account: Option<&'a AccountAccess>,
     pub destination_account: Option<&'a AccountAccess>,
@@ -271,12 +280,7 @@ impl Transaction {
         params: RecordIncomeParams<'_>,
         now: DateTime<Utc>,
     ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
-        authorize_account_recording(
-            params.caller_member_id,
-            params.caller_role,
-            params.caller_permissions,
-            params.destination_account,
-        )?;
+        authorize_account_recording(params.actor, params.destination_account)?;
         ensure_account_active(params.destination_account)?;
         let category_id = validate_required_category(params.category, CategoryKind::Income)?;
         validate_currency(
@@ -286,7 +290,7 @@ impl Transaction {
 
         Ok(build_recorded_transaction(RecordedSpec {
             family_id: params.family_id,
-            recorded_by: params.caller_member_id,
+            recorded_by: params.actor.member_id(),
             kind: TransactionKind::Income,
             amount: params.amount,
             destination_amount: None,
@@ -314,19 +318,14 @@ impl Transaction {
         params: RecordExpenseParams<'_>,
         now: DateTime<Utc>,
     ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
-        authorize_account_recording(
-            params.caller_member_id,
-            params.caller_role,
-            params.caller_permissions,
-            params.source_account,
-        )?;
+        authorize_account_recording(params.actor, params.source_account)?;
         ensure_account_active(params.source_account)?;
         let category_id = validate_required_category(params.category, CategoryKind::Expense)?;
         validate_currency(&params.source_account.currency, params.amount.currency())?;
 
         Ok(build_recorded_transaction(RecordedSpec {
             family_id: params.family_id,
-            recorded_by: params.caller_member_id,
+            recorded_by: params.actor.member_id(),
             kind: TransactionKind::Expense,
             amount: params.amount,
             destination_amount: None,
@@ -372,6 +371,98 @@ impl Transaction {
         record_two_account_movement(params, TransactionKind::CashWithdrawal, true, now)
     }
 
+    /// Ledgerizes a committed loan payment as a [`TransactionKind::LoanPayment`] row using
+    /// `Utc::now()` as `created_at` (`LD-28`).
+    pub fn record_loan_payment(
+        params: RecordLoanPaymentTxParams<'_>,
+    ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
+        Self::record_loan_payment_at(params, Utc::now())
+    }
+
+    /// Ledgerizes a committed loan payment at an explicit `now` timestamp (`LD-28`).
+    pub fn record_loan_payment_at(
+        params: RecordLoanPaymentTxParams<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
+        ensure_account_active(params.source_account)?;
+        validate_currency(&params.source_account.currency, params.amount.currency())?;
+        let created_at = normalize_timestamp(now);
+        let (transaction, recorded) = build_transaction_with_id(
+            TransactionId::now_v7(),
+            RecordedSpec {
+                family_id: params.family_id,
+                recorded_by: params.recorded_by,
+                kind: TransactionKind::LoanPayment,
+                amount: params.amount,
+                destination_amount: None,
+                source_account_id: Some(params.source_account.account_id),
+                destination_account_id: None,
+                category_id: None,
+                amendment_of_id: None,
+                tags: Vec::new(),
+                description: params.description,
+                occurred_at: loan_payment_occurred_at(params.paid_at),
+                created_at,
+                idempotency_key: derive_loan_payment_idempotency_key(
+                    params.family_id,
+                    params.payment_id,
+                ),
+            },
+        );
+        let ledgerized = DomainEvent::LoanPaymentLedgerized {
+            family_id: params.family_id,
+            payment_id: params.payment_id,
+            transaction_id: transaction.id,
+            occurred_at: created_at,
+        };
+        Ok((transaction, vec![recorded, ledgerized]))
+    }
+
+    /// Creates a standalone [`TransactionKind::Reversal`] entry for a reversed `LoanPayment`
+    /// transaction using `Utc::now()` (`LD-31`, `LD-32`).
+    pub fn reverse_loan_payment(
+        original: &Transaction,
+        is_already_amended: bool,
+        payment_id: LoanPaymentId,
+        reversed_by: MemberId,
+    ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
+        Self::reverse_loan_payment_at(
+            original,
+            is_already_amended,
+            payment_id,
+            reversed_by,
+            Utc::now(),
+        )
+    }
+
+    /// Creates a standalone [`TransactionKind::Reversal`] entry for a reversed `LoanPayment`
+    /// transaction at an explicit `now` timestamp (`LD-31`, `LD-32`).
+    pub fn reverse_loan_payment_at(
+        original: &Transaction,
+        is_already_amended: bool,
+        payment_id: LoanPaymentId,
+        reversed_by: MemberId,
+        now: DateTime<Utc>,
+    ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
+        guard_loan_payment_reversal(original, is_already_amended, payment_id)?;
+        let created_at = normalize_timestamp(now);
+        let reversal = build_reversal_transaction(
+            TransactionId::now_v7(),
+            original,
+            reversed_by,
+            payment_id.into_inner(),
+            created_at,
+        );
+        let event = build_loan_payment_reversal_ledgerized_event(
+            original,
+            &reversal,
+            payment_id,
+            reversed_by,
+            created_at,
+        );
+        Ok((reversal, vec![event]))
+    }
+
     /// Amends an active, un-amended non-reversal transaction using `Utc::now()` as `created_at`
     /// (`LD-13`–`LD-15`, `LD-17`).
     pub fn amend(
@@ -396,11 +487,7 @@ impl Transaction {
             params.original,
             params.is_already_amended,
             params.original_accounts,
-            &Caller {
-                member_id: params.caller_member_id,
-                role: params.caller_role,
-                permissions: params.caller_permissions,
-            },
+            params.actor,
         )?;
         let validated = validate_corrected_payload(&params)?;
         let (reversal_id, corrected_id) = mint_ordered_transaction_ids();
@@ -411,7 +498,7 @@ impl Transaction {
         let reversal = build_reversal_transaction(
             reversal_id,
             params.original,
-            params.caller_member_id,
+            params.actor.member_id(),
             params.idempotency_key,
             created_at,
         );
@@ -433,43 +520,23 @@ impl Transaction {
     /// touches, soft-deleted ones included.
     pub fn soft_delete(
         &mut self,
-        caller_member_id: MemberId,
-        caller_role: Role,
-        caller_permissions: &[Permission],
+        actor: FamilyActor,
         is_already_amended: bool,
         target_accounts: &[AccountAccess],
     ) -> Result<Vec<DomainEvent>, DomainError> {
-        self.soft_delete_at(
-            caller_member_id,
-            caller_role,
-            caller_permissions,
-            is_already_amended,
-            target_accounts,
-            Utc::now(),
-        )
+        self.soft_delete_at(actor, is_already_amended, target_accounts, Utc::now())
     }
 
     /// Soft-deletes this active, un-amended non-reversal transaction at an explicit `now`
     /// timestamp (`LD-16`, `LD-17`, `LD-21`, `LD-27`).
     pub fn soft_delete_at(
         &mut self,
-        caller_member_id: MemberId,
-        caller_role: Role,
-        caller_permissions: &[Permission],
+        actor: FamilyActor,
         is_already_amended: bool,
         target_accounts: &[AccountAccess],
         now: DateTime<Utc>,
     ) -> Result<Vec<DomainEvent>, DomainError> {
-        guard_mutable_target(
-            self,
-            is_already_amended,
-            target_accounts,
-            &Caller {
-                member_id: caller_member_id,
-                role: caller_role,
-                permissions: caller_permissions,
-            },
-        )?;
+        guard_mutable_target(self, is_already_amended, target_accounts, actor)?;
         let deleted_at = normalize_timestamp(now);
         self.deleted_at = Some(deleted_at);
         Ok(vec![DomainEvent::TransactionDeleted {
@@ -482,29 +549,22 @@ impl Transaction {
             source_account_id: self.source_account_id,
             destination_account_id: self.destination_account_id,
             original_occurred_at: self.occurred_at,
-            deleted_by: caller_member_id,
+            deleted_by: actor.member_id(),
             occurred_at: deleted_at,
         }])
     }
 
-    /// Projects the mutation guard for `caller` onto this row without changing it (`LD-25`, `LD-26`).
+    /// Projects the mutation guard for `actor` onto this row without changing it (`LD-25`, `LD-26`).
     /// `touched_accounts` are the accounts this transaction touches, soft-deleted ones included.
     #[must_use]
     pub fn capabilities_for(
         &self,
         is_already_amended: bool,
         touched_accounts: &[AccountAccess],
-        caller_member_id: MemberId,
-        caller_role: Role,
-        caller_permissions: &[Permission],
+        actor: FamilyActor,
     ) -> TransactionCapabilities {
-        let caller = Caller {
-            member_id: caller_member_id,
-            role: caller_role,
-            permissions: caller_permissions,
-        };
         let allowed =
-            guard_mutable_target(self, is_already_amended, touched_accounts, &caller).is_ok();
+            guard_mutable_target(self, is_already_amended, touched_accounts, actor).is_ok();
         TransactionCapabilities {
             can_amend: allowed,
             can_delete: allowed,
@@ -655,7 +715,33 @@ impl Transaction {
         self.deleted_at.is_some()
     }
 
+    /// Rebuilds the [`DomainEvent::TransactionRecorded`] this row emitted when it was created.
+    ///
+    /// Deterministic (business `occurred_at`), so re-publishing it on a replay (`LD-29`) is
+    /// idempotent for snapshot and projection consumers.
+    #[must_use]
+    pub fn to_recorded_event(&self) -> DomainEvent {
+        DomainEvent::TransactionRecorded {
+            family_id: self.family_id,
+            transaction_id: self.id,
+            recorded_by: self.recorded_by,
+            kind: self.kind,
+            amount: self.amount.clone(),
+            destination_amount: self.destination_amount.clone(),
+            source_account_id: self.source_account_id,
+            destination_account_id: self.destination_account_id,
+            category_id: self.category_id,
+            amendment_of_id: self.amendment_of_id,
+            occurred_at: self.occurred_at,
+        }
+    }
+
     fn matches_idempotency_payload(&self, candidate: &TransactionIdempotencyPayload) -> bool {
+        // Loan names are mutable on `Loan`, so a sweep replay after a rename carries the new
+        // `loan_name` in `description` while all immutable financial fields match (`H1`).
+        let description_matches = (self.kind == TransactionKind::LoanPayment
+            && candidate.kind == TransactionKind::LoanPayment)
+            || self.description == candidate.description;
         self.recorded_by == candidate.recorded_by
             && self.kind == candidate.kind
             && self.amount == candidate.amount
@@ -664,17 +750,39 @@ impl Transaction {
             && self.destination_account_id == candidate.destination_account_id
             && self.category_id == candidate.category_id
             && self.tags == candidate.tags
-            && self.description == candidate.description
+            && description_matches
             && normalize_timestamp(self.occurred_at) == normalize_timestamp(candidate.occurred_at)
     }
+}
+
+/// Maps a payment business date (`NaiveDate`) to the deterministic ledger timestamp
+/// `YYYY-MM-DDT12:00:00Z` used for `TransactionKind::LoanPayment` (`LD-28`).
+#[must_use]
+pub fn loan_payment_occurred_at(paid_at: NaiveDate) -> DateTime<Utc> {
+    (NaiveDateTime::new(paid_at, NaiveTime::MIN) + TimeDelta::hours(12)).and_utc()
 }
 
 /// Deterministically derives an RFC 9562 UUID v8 reversal idempotency key domain-separated
 /// by `family_id` from a client amendment `key` (`LD-18`).
 #[must_use]
 pub fn derive_reversal_idempotency_key(family_id: FamilyId, key: Uuid) -> Uuid {
+    derive_domain_separated_key(REVERSAL_IDEMPOTENCY_DOMAIN, family_id, key)
+}
+
+/// Deterministically derives the RFC 9562 UUID v8 idempotency key of the `loan_payment` ledger
+/// row for `payment_id`, domain-separated from client keys and reversal keys (`LD-28`).
+#[must_use]
+pub fn derive_loan_payment_idempotency_key(family_id: FamilyId, payment_id: LoanPaymentId) -> Uuid {
+    derive_domain_separated_key(
+        LOAN_PAYMENT_IDEMPOTENCY_DOMAIN,
+        family_id,
+        payment_id.into_inner(),
+    )
+}
+
+fn derive_domain_separated_key(domain: &[u8], family_id: FamilyId, key: Uuid) -> Uuid {
     let mut hasher = Sha256::new();
-    hasher.update(REVERSAL_IDEMPOTENCY_DOMAIN);
+    hasher.update(domain);
     hasher.update(family_id.as_uuid().as_bytes());
     hasher.update(key.as_bytes());
     let digest = hasher.finalize();
@@ -686,6 +794,23 @@ pub fn derive_reversal_idempotency_key(family_id: FamilyId, key: Uuid) -> Uuid {
     Uuid::from_bytes(bytes)
 }
 
+/// Verifies that `actor` has ledger recording rights on `account` (`LD-12`, `LD-21`).
+///
+/// Requires `RecordAnyTransaction`, or `RecordOwnTransactions` when `actor` owns `account`.
+/// Reused by the Debt context (`S4-P0-16`) when validating payer accounts on loan payments.
+pub fn authorize_account_recording(
+    actor: FamilyActor,
+    account: &AccountAccess,
+) -> Result<(), DomainError> {
+    actor.require_any(&RECORD_CAPABILITIES)?;
+    if actor.can(FamilyMemberCapability::RecordAnyTransaction)
+        || actor.is_member(account.owner_member_id)
+    {
+        return Ok(());
+    }
+    Err(DomainError::InsufficientRole { role: actor.role() })
+}
+
 fn record_two_account_movement(
     params: RecordTransferParams<'_>,
     kind: TransactionKind,
@@ -693,9 +818,7 @@ fn record_two_account_movement(
     now: DateTime<Utc>,
 ) -> Result<(Transaction, Vec<DomainEvent>), DomainError> {
     validate_two_accounts(
-        params.caller_member_id,
-        params.caller_role,
-        params.caller_permissions,
+        params.actor,
         params.source_account,
         params.destination_account,
         require_cash_withdrawal,
@@ -710,7 +833,7 @@ fn record_two_account_movement(
 
     Ok(build_recorded_transaction(RecordedSpec {
         family_id: params.family_id,
-        recorded_by: params.caller_member_id,
+        recorded_by: params.actor.member_id(),
         kind,
         amount: params.amount,
         destination_amount: params.destination_amount,
@@ -726,20 +849,13 @@ fn record_two_account_movement(
     }))
 }
 
-/// Verified caller identity (from `AuthClaims`) for mutation guards.
-struct Caller<'a> {
-    member_id: MemberId,
-    role: Role,
-    permissions: &'a [Permission],
-}
-
 /// Shared original-row guard of `amend_at` and `soft_delete_at` (`LD-15`–`LD-17`, `LD-21`, `LD-27`).
 /// `capabilities_for` projects the same guard, so the two can never disagree (`LD-26`).
 fn guard_mutable_target(
     target: &Transaction,
     is_already_amended: bool,
     target_accounts: &[AccountAccess],
-    caller: &Caller<'_>,
+    actor: FamilyActor,
 ) -> Result<(), DomainError> {
     match target.kind {
         TransactionKind::Reversal => return Err(DomainError::CannotAmendReversal),
@@ -756,7 +872,7 @@ fn guard_mutable_target(
             transaction_id: target.id,
         });
     }
-    authorize_transaction_mutation(target, target_accounts, caller)
+    authorize_transaction_mutation(target, target_accounts, actor)
 }
 
 /// `RecordAnyTransaction` callers may mutate any row; others only rows they recorded **and** whose
@@ -765,25 +881,20 @@ fn guard_mutable_target(
 fn authorize_transaction_mutation(
     target: &Transaction,
     target_accounts: &[AccountAccess],
-    caller: &Caller<'_>,
+    actor: FamilyActor,
 ) -> Result<(), DomainError> {
-    let denied = DomainError::InsufficientRole { role: caller.role };
-    caller
-        .role
-        .assert_can_perform(caller.permissions, DomainAction::RecordTransactions)?;
-    if caller
-        .role
-        .has_permission(caller.permissions, Permission::RecordAnyTransaction)
-    {
+    let denied = DomainError::InsufficientRole { role: actor.role() };
+    actor.require_any(&RECORD_CAPABILITIES)?;
+    if actor.can(FamilyMemberCapability::RecordAnyTransaction) {
         return Ok(());
     }
-    if target.recorded_by != caller.member_id {
+    if !actor.is_member(target.recorded_by) {
         return Err(denied);
     }
     let owns_all_touched = touched_account_ids(target).all(|account_id| {
         target_accounts
             .iter()
-            .any(|acc| acc.account_id == account_id && acc.owner_member_id == caller.member_id)
+            .any(|acc| acc.account_id == account_id && actor.is_member(acc.owner_member_id))
     });
     if owns_all_touched {
         Ok(())
@@ -831,12 +942,7 @@ fn validate_corrected_income(
             message: "Income transaction requires destination_account".to_owned(),
         });
     };
-    authorize_account_recording(
-        params.caller_member_id,
-        params.caller_role,
-        params.caller_permissions,
-        destination_account,
-    )?;
+    authorize_account_recording(params.actor, destination_account)?;
     ensure_account_active(destination_account)?;
     let category_id = validate_required_category(params.category, CategoryKind::Income)?;
     validate_currency(&destination_account.currency, params.amount.currency())?;
@@ -862,12 +968,7 @@ fn validate_corrected_expense(
             message: "Expense transaction requires source_account".to_owned(),
         });
     };
-    authorize_account_recording(
-        params.caller_member_id,
-        params.caller_role,
-        params.caller_permissions,
-        source_account,
-    )?;
+    authorize_account_recording(params.actor, source_account)?;
     ensure_account_active(source_account)?;
     let category_id = validate_required_category(params.category, CategoryKind::Expense)?;
     validate_currency(&source_account.currency, params.amount.currency())?;
@@ -891,9 +992,7 @@ fn validate_corrected_transfer(
         });
     };
     validate_two_accounts(
-        params.caller_member_id,
-        params.caller_role,
-        params.caller_permissions,
+        params.actor,
         source_account,
         destination_account,
         require_cash_withdrawal,
@@ -913,25 +1012,13 @@ fn validate_corrected_transfer(
 }
 
 fn validate_two_accounts(
-    caller_member_id: MemberId,
-    caller_role: Role,
-    caller_permissions: &[Permission],
+    actor: FamilyActor,
     source_account: &AccountAccess,
     destination_account: &AccountAccess,
     require_cash_withdrawal: bool,
 ) -> Result<(), DomainError> {
-    authorize_account_recording(
-        caller_member_id,
-        caller_role,
-        caller_permissions,
-        source_account,
-    )?;
-    authorize_account_recording(
-        caller_member_id,
-        caller_role,
-        caller_permissions,
-        destination_account,
-    )?;
+    authorize_account_recording(actor, source_account)?;
+    authorize_account_recording(actor, destination_account)?;
     ensure_account_active(source_account)?;
     ensure_account_active(destination_account)?;
     ensure_distinct_accounts(source_account.account_id, destination_account.account_id)?;
@@ -939,22 +1026,6 @@ fn validate_two_accounts(
         ensure_cash_withdrawal_kinds(source_account.kind, destination_account.kind)?;
     }
     Ok(())
-}
-
-fn authorize_account_recording(
-    caller_member_id: MemberId,
-    caller_role: Role,
-    caller_permissions: &[Permission],
-    account: &AccountAccess,
-) -> Result<(), DomainError> {
-    caller_role.assert_can_perform(caller_permissions, DomainAction::RecordTransactions)?;
-    if caller_role.has_permission(caller_permissions, Permission::RecordAnyTransaction) {
-        return Ok(());
-    }
-    if account.owner_member_id == caller_member_id {
-        return Ok(());
-    }
-    Err(DomainError::InsufficientRole { role: caller_role })
 }
 
 fn ensure_account_active(account: &AccountAccess) -> Result<(), DomainError> {
@@ -1057,6 +1128,59 @@ fn validate_currency(expected: &CurrencyCode, actual: &CurrencyCode) -> Result<(
     Ok(())
 }
 
+fn guard_loan_payment_reversal(
+    original: &Transaction,
+    is_already_amended: bool,
+    payment_id: LoanPaymentId,
+) -> Result<(), DomainError> {
+    if original.kind != TransactionKind::LoanPayment {
+        return Err(DomainError::InvariantViolation {
+            message: "Only loan_payment transactions can be reversed via reverse_loan_payment_at"
+                .to_owned(),
+        });
+    }
+    if original.deleted_at.is_some() {
+        return Err(DomainError::TransactionDeleted {
+            transaction_id: original.id,
+        });
+    }
+    if is_already_amended {
+        return Err(DomainError::TransactionAlreadyAmended {
+            transaction_id: original.id,
+        });
+    }
+    if original.idempotency_key
+        != derive_loan_payment_idempotency_key(original.family_id, payment_id)
+    {
+        return Err(DomainError::InvariantViolation {
+            message: "payment_id does not match loan_payment transaction idempotency_key"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn build_loan_payment_reversal_ledgerized_event(
+    original: &Transaction,
+    reversal: &Transaction,
+    payment_id: LoanPaymentId,
+    reversed_by: MemberId,
+    created_at: DateTime<Utc>,
+) -> DomainEvent {
+    DomainEvent::LoanPaymentReversalLedgerized {
+        family_id: original.family_id,
+        payment_id,
+        reversal_transaction_id: reversal.id,
+        amendment_of_id: original.id,
+        source_account_id: reversal.source_account_id,
+        destination_account_id: reversal.destination_account_id,
+        amount: reversal.amount.clone(),
+        original_occurred_at: original.occurred_at,
+        reversed_by,
+        occurred_at: created_at,
+    }
+}
+
 fn mint_ordered_transaction_ids() -> (TransactionId, TransactionId) {
     loop {
         let first = TransactionId::now_v7();
@@ -1117,7 +1241,7 @@ fn build_corrected_transaction(
 ) -> (Transaction, DomainEvent) {
     let spec = RecordedSpec {
         family_id: params.original.family_id,
-        recorded_by: params.caller_member_id,
+        recorded_by: params.actor.member_id(),
         kind: params.corrected_kind,
         amount: params.amount,
         destination_amount: params.destination_amount,
@@ -1474,6 +1598,93 @@ mod tests {
         deleted.deleted_at = Some(now);
         assert_eq!(
             deleted.verify_amendment_replay(original_id, &payload),
+            Err(DomainError::IdempotencyConflict {
+                idempotency_key: key
+            })
+        );
+    }
+
+    #[test]
+    fn verify_idempotent_replay_allows_changed_description_only_for_loan_payments() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+        let account_id = AccountId::new_v4();
+        let recorded_by = MemberId::new_v4();
+        let key = Uuid::new_v4();
+        let amount = positive(dec!(250.00), "EUR");
+        let desc = |s: &str| Some(TransactionDescription::try_new(s).unwrap());
+
+        let loan_tx = Transaction::reconstitute(TransactionParams {
+            id: TransactionId::now_v7(),
+            family_id: FamilyId::new_v4(),
+            recorded_by,
+            kind: TransactionKind::LoanPayment,
+            amount: amount.clone(),
+            destination_amount: None,
+            source_account_id: Some(account_id),
+            destination_account_id: None,
+            category_id: None,
+            amendment_of_id: None,
+            tags: Vec::new(),
+            description: desc("Car Loan"),
+            occurred_at: now,
+            created_at: now,
+            idempotency_key: key,
+            deleted_at: None,
+        });
+        let mut renamed_payload = TransactionIdempotencyPayload {
+            recorded_by,
+            kind: TransactionKind::LoanPayment,
+            amount: amount.clone(),
+            destination_amount: None,
+            source_account_id: Some(account_id),
+            destination_account_id: None,
+            category_id: None,
+            tags: Vec::new(),
+            description: desc("Toyota Corolla"),
+            occurred_at: now,
+        };
+        assert_eq!(loan_tx.verify_idempotent_replay(&renamed_payload), Ok(()));
+
+        renamed_payload.amount = positive(dec!(260.00), "EUR");
+        assert_eq!(
+            loan_tx.verify_idempotent_replay(&renamed_payload),
+            Err(DomainError::IdempotencyConflict {
+                idempotency_key: key
+            })
+        );
+
+        let expense_tx = Transaction::reconstitute(TransactionParams {
+            id: TransactionId::now_v7(),
+            family_id: FamilyId::new_v4(),
+            recorded_by,
+            kind: TransactionKind::Expense,
+            amount: amount.clone(),
+            destination_amount: None,
+            source_account_id: Some(account_id),
+            destination_account_id: None,
+            category_id: Some(CategoryId::new_v4()),
+            amendment_of_id: None,
+            tags: Vec::new(),
+            description: desc("Coffee"),
+            occurred_at: now,
+            created_at: now,
+            idempotency_key: key,
+            deleted_at: None,
+        });
+        let changed_expense = TransactionIdempotencyPayload {
+            recorded_by,
+            kind: TransactionKind::Expense,
+            amount,
+            destination_amount: None,
+            source_account_id: Some(account_id),
+            destination_account_id: None,
+            category_id: expense_tx.category_id(),
+            tags: Vec::new(),
+            description: desc("Tea"),
+            occurred_at: now,
+        };
+        assert_eq!(
+            expense_tx.verify_idempotent_replay(&changed_expense),
             Err(DomainError::IdempotencyConflict {
                 idempotency_key: key
             })

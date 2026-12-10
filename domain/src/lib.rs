@@ -8,10 +8,11 @@
 //!
 //! ```text
 //! domain/
-//! ├── shared_kernel/  — Ids, Money, CurrencyCode, Role/Permission, EventPublisher, Updated<T>
+//! ├── shared_kernel/  — Ids, generic Money<S> (Signed/NonNegative/Positive), CurrencyCode, Role/FamilyActor, EventPublisher, Updated<T>
 //! ├── family/         — Family aggregate, members, invites, family ports
 //! ├── accounts/       — PaymentAccount, AccountBalanceSnapshot, account ports
 //! ├── ledger/         — Category, Transaction, ledger ports
+//! ├── debt/           — Loan kinds, loans, payments, payoff engine, debt ports
 //! ├── events/         — Domain events emitted by aggregates
 //! ├── errors.rs       — Domain-level error types
 //! └── lib.rs          — Public API of the crate
@@ -20,7 +21,8 @@
 //! ## Dependency rule (enforced by `tests/module_boundaries.rs`)
 //!
 //! `shared_kernel` → nothing; `family` → kernel; `accounts` → kernel;
-//! `ledger` → kernel + accounts. See ADR-0023.
+//! `ledger` → kernel + accounts; `debt` → kernel + accounts + ledger;
+//! `debt::repayment` → kernel only. See ADR-0023.
 //!
 //! ## Non-Negotiable Rules
 //!
@@ -31,6 +33,7 @@
 //!   `X-Family-Id` and verified against active `family_members` membership (ADR-0011)
 
 pub mod accounts;
+pub mod debt;
 pub mod errors;
 pub mod events;
 pub mod family;

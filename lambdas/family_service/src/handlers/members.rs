@@ -159,7 +159,7 @@ where
                 relationship.clone(),
                 ttl,
             )?;
-            Ok((InviteResponse::from(&invite), events))
+            Ok((InviteResponse::try_from(&invite)?, events))
         })
         .await?;
     publish_best_effort(&*state.publisher, &updated.events).await;

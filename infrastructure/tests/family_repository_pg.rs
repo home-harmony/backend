@@ -17,7 +17,9 @@ use domain::{
         Family, FamilyName, FamilyParams, FamilyRepository, InviteToken, InviteTtl,
         MemberDisplayName, MembershipReader, Relationship, TokenScope,
     },
-    shared_kernel::{CurrencyCode, FamilyId, InviteTokenId, MemberId, Permission, Role, UserId},
+    shared_kernel::{
+        CurrencyCode, FamilyId, GuestPermission, InviteTokenId, MemberId, Role, UserId,
+    },
 };
 use infrastructure::{db::migrations::run_postgres_migrations, repositories::DsqlFamilyRepository};
 
@@ -170,7 +172,7 @@ async fn reactivated_member_round_trips_preserving_id_and_updating_role_and_perm
         (access.role, access.permissions),
         (
             Role::Guest,
-            vec![Permission::ViewBudget, Permission::ViewLoans]
+            vec![GuestPermission::ViewBudget, GuestPermission::ViewLoans]
         )
     );
     Ok(())
@@ -185,7 +187,7 @@ async fn role_change_and_member_removal_persist_across_reload_and_auth_queries()
     let (family, owner_uid, member_uid, member_id) = build_owner_and_member_fixture()?;
     repo.insert_new(&family).await?;
 
-    let new_perms = vec![Permission::ViewBudget, Permission::ViewReports];
+    let new_perms = vec![GuestPermission::ViewBudget, GuestPermission::ViewReports];
     let perms_for_op = new_perms.clone();
     repo.update(family.id(), TokenScope::None, move |fam| {
         let events =
@@ -426,18 +428,19 @@ fn build_family_with_other_member() -> Result<(Family, UserId, InviteTokenId)> {
     let (invite, _) = family.create_invite_at(
         owner_uid,
         Role::Guest,
-        vec![Permission::ViewBudget, Permission::ViewReports],
+        vec![GuestPermission::ViewBudget, GuestPermission::ViewReports],
         Some(Relationship::try_new("Grandma")?),
         InviteTtl::from_hours(48)?,
         now,
     )?;
     family.accept_invite_at(
-        invite.token(),
+        invite.token().context("raw invite token")?,
         other_uid,
         MemberDisplayName::try_new("Nana")?,
         now,
     )?;
-    Ok((family, other_uid, invite.token()))
+    let token = invite.token().context("raw invite token")?;
+    Ok((family, other_uid, token))
 }
 
 fn assert_loaded_family_and_invite(
@@ -458,7 +461,7 @@ fn assert_loaded_family_and_invite(
     assert_eq!(loaded_invite.role(), Role::Guest);
     assert_eq!(
         loaded_invite.permissions(),
-        &[Permission::ViewBudget, Permission::ViewReports]
+        &[GuestPermission::ViewBudget, GuestPermission::ViewReports]
     );
     assert_eq!(
         loaded_invite.relationship().map(Relationship::as_str),
@@ -477,7 +480,7 @@ fn assert_loaded_other_member(loaded: &Family, other_uid: UserId) -> Result<()> 
     assert_eq!(other_member.role(), Role::Guest);
     assert_eq!(
         other_member.permissions(),
-        &[Permission::ViewBudget, Permission::ViewReports]
+        &[GuestPermission::ViewBudget, GuestPermission::ViewReports]
     );
     assert_eq!(
         other_member.relationship().map(Relationship::as_str),
@@ -506,7 +509,7 @@ fn build_soft_deleted_family_fixture() -> Result<(Family, MemberId)> {
         now,
     )?;
     let (joined, _) = family.accept_invite_at(
-        invite.token(),
+        invite.token().context("raw invite token")?,
         member_uid,
         MemberDisplayName::try_new("Member")?,
         now,
@@ -567,7 +570,7 @@ async fn seed_removed_member_family(
         now,
     )?;
     let (joined, _) = family.accept_invite_at(
-        invite.token(),
+        invite.token().context("raw invite token")?,
         removed_uid,
         MemberDisplayName::try_new("Alice Kid")?,
         now,
@@ -609,7 +612,7 @@ fn build_removed_member_fixture() -> Result<(Family, UserId, UserId, MemberId)> 
         now,
     )?;
     let (joined, _) = family.accept_invite_at(
-        inv.token(),
+        inv.token().context("raw invite token")?,
         member_uid,
         MemberDisplayName::try_new("Initial")?,
         now,
@@ -635,7 +638,7 @@ fn assert_reactivated_member(
     assert_eq!(member.display_name().as_str(), "Reactivated");
     assert_eq!(
         member.permissions(),
-        &[Permission::ViewBudget, Permission::ViewLoans]
+        &[GuestPermission::ViewBudget, GuestPermission::ViewLoans]
     );
     assert_eq!(
         member.relationship().map(Relationship::as_str),
@@ -657,14 +660,15 @@ async fn reactivate_member_as_other(
             let (inv, events) = fam.create_invite(
                 owner_uid,
                 Role::Guest,
-                vec![Permission::ViewBudget, Permission::ViewLoans],
+                vec![GuestPermission::ViewBudget, GuestPermission::ViewLoans],
                 Some(Relationship::try_new("Aunt")?),
                 InviteTtl::from_hours(48)?,
             )?;
             Ok((inv.token(), events))
         })
         .await?
-        .value;
+        .value
+        .context("raw invite token")?;
     accept_invite_via_repo(repo, family_id, inv_tok, member_uid, "Reactivated").await?;
     Ok(inv_tok)
 }
@@ -689,7 +693,7 @@ fn build_owner_and_member_fixture() -> Result<(Family, UserId, UserId, MemberId)
         now,
     )?;
     let (joined, _) = family.accept_invite_at(
-        inv.token(),
+        inv.token().context("raw invite token")?,
         member_uid,
         MemberDisplayName::try_new("Member")?,
         now,
@@ -716,7 +720,7 @@ async fn assert_soft_deleted_member_persisted(
     assert_eq!(removed.role(), Role::Guest);
     assert_eq!(
         removed.permissions(),
-        &[Permission::ViewBudget, Permission::ViewReports]
+        &[GuestPermission::ViewBudget, GuestPermission::ViewReports]
     );
     Ok(())
 }
@@ -739,7 +743,8 @@ fn build_family_with_unused_invite() -> Result<(Family, UserId, InviteTokenId)> 
         InviteTtl::from_hours(24)?,
         now,
     )?;
-    Ok((family, owner_uid, inv.token()))
+    let token = inv.token().context("raw invite token")?;
+    Ok((family, owner_uid, token))
 }
 
 fn build_family_with_two_unused_invites() -> Result<(Family, InviteTokenId, InviteTokenId)> {
@@ -751,7 +756,8 @@ fn build_family_with_two_unused_invites() -> Result<(Family, InviteTokenId, Invi
         None,
         InviteTtl::from_hours(24)?,
     )?;
-    Ok((family, tok1, inv2.token()))
+    let tok2 = inv2.token().context("raw invite token")?;
+    Ok((family, tok1, tok2))
 }
 
 async fn accept_invite_via_repo(

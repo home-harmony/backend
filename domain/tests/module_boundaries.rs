@@ -7,13 +7,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const CONTEXTS: [&str; 4] = ["shared_kernel", "family", "accounts", "ledger"];
+const CONTEXTS: [&str; 5] = ["shared_kernel", "family", "accounts", "ledger", "debt"];
 
 /// Contexts that `context` may import. Anything else is a boundary violation.
 fn allowed(context: &str) -> &'static [&'static str] {
     match context {
         "family" | "accounts" => &["shared_kernel"],
         "ledger" => &["shared_kernel", "accounts"],
+        "debt" => &["shared_kernel", "accounts", "ledger"],
         _ => &[],
     }
 }
@@ -110,6 +111,41 @@ fn contexts_only_import_contexts_they_are_allowed_to() {
     assert!(
         violations.is_empty(),
         "module boundary violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn debt_repayment_only_imports_shared_kernel() {
+    let repayment_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/debt/repayment");
+    let mut files = Vec::new();
+    rust_files(&repayment_dir, &mut files);
+    assert!(
+        !files.is_empty(),
+        "expected Rust files under debt/repayment"
+    );
+
+    let mut violations = Vec::new();
+    for file in &files {
+        let text = fs::read_to_string(file).unwrap_or_default();
+        for root in crate_roots(&text) {
+            if !matches!(root.as_str(), "shared_kernel" | "errors") {
+                violations.push(format!(
+                    "{} imports `crate::{root}` (only `shared_kernel` and `errors` allowed in `debt::repayment`)",
+                    file.display()
+                ));
+            }
+        }
+        if text.contains("super::") {
+            violations.push(format!(
+                "{} uses `super::` which could reach `debt` outside `shared_kernel`",
+                file.display()
+            ));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "debt::repayment boundary violations:\n{}",
         violations.join("\n")
     );
 }

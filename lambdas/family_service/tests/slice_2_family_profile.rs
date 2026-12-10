@@ -361,7 +361,7 @@ fn create_family_with_member(owner: UserId, member: UserId, role: Role) -> Resul
     )?;
     let (inv, _) = fam.create_invite(owner, role, vec![], None, InviteTtl::from_hours(24)?)?;
     fam.accept_invite(
-        inv.token(),
+        inv.token().context("raw invite token")?,
         member,
         MemberDisplayName::try_new("Caller Member")?,
     )?;

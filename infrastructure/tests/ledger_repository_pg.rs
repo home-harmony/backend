@@ -31,8 +31,8 @@ use domain::{
         TransactionRepository, UpdateCategoryParams,
     },
     shared_kernel::{
-        AccountId, CategoryId, CurrencyCode, FamilyId, HexColor, MemberId, PositiveMoney, Role,
-        SignedMoney, TransactionId, UserId,
+        AccountId, CategoryId, CurrencyCode, ExchangeRateId, FamilyActor, FamilyId, HexColor,
+        MemberId, PositiveMoney, Role, SignedMoney, TransactionId, UserId,
     },
 };
 use infrastructure::{
@@ -88,7 +88,7 @@ async fn system_categories_are_visible_filtered_and_protected_from_mutation() ->
     assert!(!income.is_empty());
     assert!(income.iter().all(|c| c.kind() == CategoryKind::Income));
 
-    let salary_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[0].id);
+    let salary_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[0].id);
     let salary = repos
         .categories
         .find_visible_by_id(fam.family_id, salary_id)
@@ -221,9 +221,9 @@ async fn record_persists_income_expense_transfer_and_cash_withdrawal_with_uuid_v
         t0,
     )
     .await?;
-    let salary_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[0].id);
-    let groceries_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
-    let atm_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[15].id);
+    let salary_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[0].id);
+    let groceries_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
+    let atm_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[15].id);
 
     let inc = record_income(
         &repos.transactions,
@@ -364,7 +364,7 @@ async fn record_rejects_missing_and_soft_deleted_accounts_and_categories() -> Re
         }
     );
 
-    let active_cat = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let active_cat = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
     soft_delete_account(&repos.accounts, &fam, acct.id(), t0).await?;
     let err = record_expense_raw(
         &repos.transactions,
@@ -402,7 +402,7 @@ async fn idempotency_replays_exact_payload_with_zero_events_and_rejects_modified
         t0,
     )
     .await?;
-    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
     let idem_key = Uuid::new_v4();
 
     let (first_outcome, first_events) = record_expense_raw(
@@ -469,7 +469,7 @@ async fn concurrent_identical_idempotency_key_resolves_to_one_created_and_one_re
         t0,
     )
     .await?;
-    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
     let idem_key = Uuid::new_v4();
 
     let (r1, r2) = tokio::join!(
@@ -585,7 +585,7 @@ async fn list_keyset_paginates_stably_across_identical_occurred_at_timestamps() 
         t0,
     )
     .await?;
-    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
 
     let mut seeded = Vec::new();
     for offset_secs in [-3600_i64, 0, 0, 0, 0, 0, 3600] {
@@ -639,9 +639,9 @@ async fn list_keyset_applies_filters_audit_toggle_and_tenant_isolation() -> Resu
         t0,
     )
     .await?;
-    let salary_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[0].id);
-    let groceries_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
-    let utilities_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[5].id);
+    let salary_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[0].id);
+    let groceries_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
+    let utilities_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[5].id);
 
     let inc = record_income(
         &repos.transactions,
@@ -713,7 +713,7 @@ async fn list_keyset_member_scope_includes_own_records_and_inbound_allowance_tra
     let (_container, repos) = start_repos().await?;
     let group = seed_multi_member_family(&repos.families, "Scoped Home").await?;
     let t0 = Utc::now().trunc_subsecs(6);
-    let groceries_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
 
     let owner_acct = register_account_for(
         &repos.accounts,
@@ -837,7 +837,7 @@ async fn list_keyset_projects_is_amended_and_touched_accounts_including_deleted_
     let fam = &group.family;
     let t0 = Utc::now().trunc_subsecs(6);
     let t1 = t0 + Duration::minutes(5);
-    let groceries_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
 
     let owner_acct = register_account_for(
         &repos.accounts,
@@ -967,7 +967,7 @@ async fn soft_delete_loads_original_accounts_for_ld21_including_deleted_own_acco
     let group = seed_multi_member_family(&repos.families, "LD-21 Home").await?;
     let fam = &group.family;
     let t0 = Utc::now().trunc_subsecs(6);
-    let groceries_id = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries_id = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
 
     let owner_acct = register_account_for(
         &repos.accounts,
@@ -1122,7 +1122,7 @@ async fn amend_single_and_cross_currency_preserves_original_and_orders_audit_tra
         t0,
     )
     .await?;
-    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
 
     let orig_exp = record_expense(
         &repos.transactions,
@@ -1145,7 +1145,7 @@ async fn amend_single_and_cross_currency_preserves_original_and_orders_audit_tra
         Uuid::new_v4(),
     )
     .await?;
-    assert_single_currency_amendment(&repos.transactions, fam.family_id, &orig_exp, &exp_pair)
+    assert_single_currency_amendment(&repos.transactions, fam.family_id, &orig_exp, &exp_pair, t1)
         .await?;
 
     let t2 = t1 + Duration::minutes(5);
@@ -1200,7 +1200,7 @@ async fn amend_idempotency_replays_with_zero_events_and_rejects_mismatch() -> Re
         t0,
     )
     .await?;
-    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
 
     let orig_a = record_expense(
         &repos.transactions,
@@ -1334,7 +1334,7 @@ async fn concurrent_double_amendment_with_distinct_keys_allows_exactly_one() -> 
         t0,
     )
     .await?;
-    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
 
     let orig = record_expense(
         &repos.transactions,
@@ -1406,7 +1406,7 @@ async fn soft_delete_hides_transaction_and_rejects_double_delete_amended_and_rev
         t0,
     )
     .await?;
-    let groceries = CategoryId::from_uuid(SYSTEM_CATEGORIES[4].id);
+    let groceries = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
 
     let tx_del = record_expense(
         &repos.transactions,
@@ -1655,7 +1655,7 @@ async fn seed_multi_member_family(
         now,
     )?;
     let (member, _) = family.accept_invite_at(
-        mem_inv.token(),
+        mem_inv.token().context("raw invite token")?,
         UserId::new_v4(),
         MemberDisplayName::try_new("Spouse")?,
         now,
@@ -1669,7 +1669,7 @@ async fn seed_multi_member_family(
         now,
     )?;
     let (child, _) = family.accept_invite_at(
-        child_inv.token(),
+        child_inv.token().context("raw invite token")?,
         UserId::new_v4(),
         MemberDisplayName::try_new("Kid")?,
         now,
@@ -1709,9 +1709,7 @@ async fn register_account_for(
     let (account, _) = PaymentAccount::register_at(
         RegisterAccountParams {
             family_id: fam.family_id,
-            caller_member_id: fam.owner_member_id,
-            caller_role: Role::Owner,
-            caller_permissions: vec![],
+            actor: FamilyActor::new(fam.owner_member_id, Role::Owner, &[]),
             owner_member_id,
             name: AccountName::try_new(name)?,
             kind,
@@ -1737,7 +1735,7 @@ async fn soft_delete_account(
 ) -> Result<()> {
     let owner = fam.owner_member_id;
     repo.update(fam.family_id, account_id, move |acct| {
-        let events = acct.soft_delete_at(owner, Role::Owner, &[], now)?;
+        let events = acct.soft_delete_at(FamilyActor::new(owner, Role::Owner, &[]), now)?;
         Ok(((), events))
     })
     .await?;
@@ -1747,8 +1745,7 @@ async fn soft_delete_account(
 fn build_custom_category(family_id: FamilyId, name: &str, kind: CategoryKind) -> Result<Category> {
     let cat = Category::create_custom(CreateCategoryParams {
         family_id,
-        caller_role: Role::Owner,
-        caller_permissions: vec![],
+        actor: FamilyActor::new(MemberId::new_v4(), Role::Owner, &[]),
         name: CategoryName::try_new(name)?,
         kind,
         icon: Some(CategoryIcon::try_new("coffee")?),
@@ -1764,8 +1761,7 @@ async fn rename_custom_category(
     new_name: &str,
 ) -> Result<(), DomainError> {
     let params = UpdateCategoryParams {
-        caller_role: Role::Owner,
-        caller_permissions: vec![],
+        actor: FamilyActor::new(MemberId::new_v4(), Role::Owner, &[]),
         name: CategoryName::try_new(new_name)?,
         icon: Some(CategoryIcon::try_new("cup-soda")?),
         color: Some(HexColor::try_new("#654321")?),
@@ -1785,7 +1781,8 @@ async fn soft_delete_category(
     now: DateTime<Utc>,
 ) -> Result<(), DomainError> {
     repo.update(family_id, category_id, move |cat| {
-        let events = cat.soft_delete_at(Role::Owner, &[], now)?;
+        let events =
+            cat.soft_delete_at(FamilyActor::new(MemberId::new_v4(), Role::Owner, &[]), now)?;
         Ok(((), events))
     })
     .await
@@ -1835,9 +1832,7 @@ async fn record_income(
                 Transaction::record_income_at(
                     RecordIncomeParams {
                         family_id,
-                        caller_member_id: owner,
-                        caller_role: Role::Owner,
-                        caller_permissions: &[],
+                        actor: FamilyActor::new(owner, Role::Owner, &[]),
                         destination_account: dest,
                         category: ctx.category.as_ref(),
                         amount: amount.clone(),
@@ -1928,9 +1923,7 @@ async fn record_expense_raw(
             Transaction::record_expense_at(
                 RecordExpenseParams {
                     family_id,
-                    caller_member_id: owner,
-                    caller_role: Role::Owner,
-                    caller_permissions: &[],
+                    actor: FamilyActor::new(owner, Role::Owner, &[]),
                     source_account: src,
                     category: ctx.category.as_ref(),
                     amount: amount.clone(),
@@ -1996,9 +1989,7 @@ async fn record_transfer(
                 Transaction::record_transfer_at(
                     RecordTransferParams {
                         family_id,
-                        caller_member_id: owner,
-                        caller_role: Role::Owner,
-                        caller_permissions: &[],
+                        actor: FamilyActor::new(owner, Role::Owner, &[]),
                         source_account: src,
                         destination_account: dst,
                         category: ctx.category.as_ref(),
@@ -2072,9 +2063,7 @@ async fn record_cash_withdrawal(
                 Transaction::record_cash_withdrawal_at(
                     RecordCashWithdrawalParams {
                         family_id,
-                        caller_member_id: owner,
-                        caller_role: Role::Owner,
-                        caller_permissions: &[],
+                        actor: FamilyActor::new(owner, Role::Owner, &[]),
                         source_account: src,
                         destination_account: dst,
                         category: ctx.category.as_ref(),
@@ -2164,7 +2153,7 @@ async fn collect_all_keyset_pages(
             break;
         };
         assert!(page.has_more);
-        cursor = Some((next.timestamp, TransactionId::from_uuid(next.id)));
+        cursor = Some((next.timestamp, TransactionId::from_uuid_unchecked(next.id)));
     }
     Ok(collected)
 }
@@ -2326,7 +2315,7 @@ async fn insert_exchange_rate(
         "INSERT INTO exchange_rates (id, base_currency, quote_currency, rate, fetched_at) \
          VALUES ($1, $2, $3, $4, $5)",
     )
-    .bind(Uuid::new_v4())
+    .bind(ExchangeRateId::now_v7().into_inner())
     .bind(base)
     .bind(quote)
     .bind(rate)
@@ -2379,9 +2368,7 @@ async fn record_expense_as(
                 Transaction::record_expense_at(
                     RecordExpenseParams {
                         family_id,
-                        caller_member_id,
-                        caller_role,
-                        caller_permissions: &[],
+                        actor: FamilyActor::new(caller_member_id, caller_role, &[]),
                         source_account: src,
                         category: ctx.category.as_ref(),
                         amount: amount.clone(),
@@ -2452,9 +2439,7 @@ async fn record_fx_transfer(
                 Transaction::record_transfer_at(
                     RecordTransferParams {
                         family_id,
-                        caller_member_id: owner,
-                        caller_role: Role::Owner,
-                        caller_permissions: &[],
+                        actor: FamilyActor::new(owner, Role::Owner, &[]),
                         source_account: src,
                         destination_account: dst,
                         category: ctx.category.as_ref(),
@@ -2548,9 +2533,7 @@ async fn amend_expense_raw(
                     original,
                     is_already_amended: state.is_already_amended,
                     original_accounts: &state.touched_accounts,
-                    caller_member_id: owner,
-                    caller_role: Role::Owner,
-                    caller_permissions: &[],
+                    actor: FamilyActor::new(owner, Role::Owner, &[]),
                     corrected_kind: TransactionKind::Expense,
                     source_account: ctx.source_account.as_ref(),
                     destination_account: ctx.destination_account.as_ref(),
@@ -2612,9 +2595,7 @@ async fn amend_fx_transfer(
                         original,
                         is_already_amended: state.is_already_amended,
                         original_accounts: &state.touched_accounts,
-                        caller_member_id: owner,
-                        caller_role: Role::Owner,
-                        caller_permissions: &[],
+                        actor: FamilyActor::new(owner, Role::Owner, &[]),
                         corrected_kind: TransactionKind::Transfer,
                         source_account: ctx.source_account.as_ref(),
                         destination_account: ctx.destination_account.as_ref(),
@@ -2647,9 +2628,7 @@ async fn soft_delete_tx(
     let owner = fam.owner_member_id;
     repo.soft_delete(fam.family_id, target_id, move |tx, state| {
         tx.soft_delete_at(
-            owner,
-            Role::Owner,
-            &[],
+            FamilyActor::new(owner, Role::Owner, &[]),
             state.is_already_amended,
             &state.touched_accounts,
             now,
@@ -2668,9 +2647,7 @@ async fn soft_delete_as(
 ) -> Result<Vec<DomainEvent>, DomainError> {
     repo.soft_delete(family_id, target_id, move |tx, state| {
         tx.soft_delete_at(
-            caller_member_id,
-            caller_role,
-            &[],
+            FamilyActor::new(caller_member_id, caller_role, &[]),
             state.is_already_amended,
             &state.touched_accounts,
             now,
@@ -2684,12 +2661,16 @@ async fn assert_single_currency_amendment(
     family_id: FamilyId,
     original: &Transaction,
     pair: &AmendedPair,
+    corrected_occurred_at: DateTime<Utc>,
 ) -> Result<()> {
     assert!(pair.reversal.id() < pair.corrected.id());
     assert_eq!(pair.reversal.amendment_of_id(), Some(original.id()));
     assert_eq!(pair.corrected.amendment_of_id(), Some(original.id()));
     assert_eq!(pair.reversal.kind(), TransactionKind::Reversal);
-    assert_eq!(pair.reversal.occurred_at(), pair.corrected.occurred_at());
+    // LD-19: Reversal keeps the original's business date; Corrected takes the payload's.
+    assert_eq!(pair.reversal.occurred_at(), original.occurred_at());
+    assert_eq!(pair.corrected.occurred_at(), corrected_occurred_at);
+    assert_ne!(pair.reversal.occurred_at(), pair.corrected.occurred_at());
 
     let reloaded_orig = repo
         .find_by_id(family_id, original.id())

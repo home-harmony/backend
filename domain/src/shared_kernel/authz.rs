@@ -1,47 +1,51 @@
-//! `Role`, `Permission`, and compile-time `DomainAction` authorization matrix.
+//! `Role`, `GuestPermission`, `FamilyMemberCapability`, and `FamilyActor` authorization model.
 //!
-//! All authorization checks evaluate through a single exhaustive 4-column matrix
-//! in [`action_policy`], giving O(1) lookup and compile-time safety whenever a new
-//! `Permission`, `Role`, or `DomainAction` is added.
+//! # Conceptual Separation
+//! - [`GuestPermission`]: The 8 configurable capability flags an `Owner` may delegate to a
+//!   `Role::Guest` at invite or role-change time (persisted as JSONB in `family_members.permissions`).
+//! - [`FamilyMemberCapability`]: Flat enum of every atomic authorization right held by a family
+//!   member — both the 8 Guest-delegatable rights and role-locked rights (`ViewFamilyWorkspace`,
+//!   `ManageFamily`, `ManageAnyAccount`, `ManageLoans`).
+//! - [`FamilyActor`]: Immutable, `Copy` value object representing a verified active member acting
+//!   in a Family Workspace, with Invariant 10 enforced once at construction.
 //!
-//! # Authorization Matrix (4 Roles × 13 Actions)
+//! Composite HTTP route gates (`AnyOf` / `AllOf`) live in `api::auth::RouteAccessPolicy`, not here.
 //!
-//! | Action / Permission      | `Owner` | `Member` | `Child` | `Guest`  |
-//! | :----------------------- | :-----: | :------: | :-----: | :------: |
-//! | `RecordOwnTransactions`  | Allow   | Allow    | Allow   | Custom*  |
-//! | `ManageOwnAccounts`      | Allow   | Allow    | Allow   | Custom*  |
-//! | `RecordAnyTransaction`   | Allow   | Allow    | Deny    | Custom*  |
-//! | `ViewAllTransactions`    | Allow   | Allow    | Deny    | Custom*  |
-//! | `ViewAllAccounts`        | Allow   | Allow    | Deny    | Custom*  |
-//! | `ViewLoans`              | Allow   | Allow    | Deny    | Custom*  |
-//! | `ViewBudget`             | Allow   | Allow    | Deny    | Custom*  |
-//! | `ViewReports`            | Allow   | Allow    | Deny    | Custom*  |
-//! | `ViewFamilyWorkspace`    | Allow   | Allow    | Allow   | Allow    |
-//! | `ManageFamily`           | Allow   | Deny     | Deny    | Deny     |
-//! | `AccessAccounts`         | Allow   | Allow    | Allow   | Custom*  |
-//! | `AccessLedger`           | Allow   | Allow    | Allow   | Custom*  |
-//! | `RecordTransactions`     | Allow   | Allow    | Allow   | Custom*  |
+//! # Baseline Capability Matrix (4 Roles × 12 Capabilities)
 //!
-//! \* **`Custom`**: allowed only when the `Permission` flag (or any matching capability
-//! flag for composite actions) is present in `family_members.permissions`.
+//! | Capability               | `Owner` | `Member` | `Child` | `Guest` (base) |
+//! | :----------------------- | :-----: | :------: | :-----: | :------------: |
+//! | `RecordOwnTransactions`  | Allow   | Allow    | Allow   | Guest grant*   |
+//! | `ManageOwnAccounts`      | Allow   | Allow    | Allow   | Guest grant*   |
+//! | `RecordAnyTransaction`   | Allow   | Allow    | Deny    | Guest grant*   |
+//! | `ViewAllTransactions`    | Allow   | Allow    | Deny    | Guest grant*   |
+//! | `ViewAllAccounts`        | Allow   | Allow    | Deny    | Guest grant*   |
+//! | `ViewLoans`              | Allow   | Allow    | Deny    | Guest grant*   |
+//! | `ViewBudget`             | Allow   | Allow    | Deny    | Guest grant*   |
+//! | `ViewReports`            | Allow   | Allow    | Deny    | Guest grant*   |
+//! | `ViewFamilyWorkspace`    | Allow   | Allow    | Allow   | Allow          |
+//! | `ManageFamily`           | Allow   | Deny     | Deny    | Deny           |
+//! | `ManageAnyAccount`       | Allow   | Deny     | Deny    | Deny           |
+//! | `ManageLoans`            | Allow   | Allow    | Deny    | Deny           |
+//!
+//! \* **Guest grant**: granted to `Role::Guest` only when the matching [`GuestPermission`] flag is
+//! present in `family_members.permissions`. Predefined roles (`Owner`, `Member`, `Child`) ignore
+//! custom flags (Invariant 10).
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::errors::DomainError;
+use crate::{errors::DomainError, shared_kernel::ids::MemberId};
 
-/// Granular capability flags for family ledger, account, budget, loan, and reporting access.
+/// Capability flags an `Owner` may delegate to a [`Role::Guest`] member.
 ///
-/// Predefined roles (`Owner`, `Member`, `Child`) have fixed rules in [`action_policy`].
-/// For `Role::Guest` members, the Family `Owner` grants a subset of these flags
-/// at invite time (stored as JSONB in `family_members.permissions`).
-///
-/// Note: Family membership administration (`ManageFamily`) is intentionally **not** a
-/// `Permission` flag—it is strictly reserved for `Role::Owner`.
+/// Stored as JSONB in `family_members.permissions` and `invite_tokens.permissions`.
+/// Role-locked capabilities (`ManageFamily`, `ManageAnyAccount`, etc.) are intentionally absent
+/// so invalid Guest grants are unrepresentable at the type and wire levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Permission {
+pub enum GuestPermission {
     RecordOwnTransactions,
     RecordAnyTransaction,
     ViewAllTransactions,
@@ -56,46 +60,63 @@ pub enum Permission {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
-    /// Creator/administrator: all 8 ledger/view permissions plus exclusive `ManageFamily`.
+    /// Creator/administrator: all 8 ledger/view capabilities plus exclusive `ManageFamily` and `ManageAnyAccount`.
     Owner,
-    /// Adult household member: all 8 ledger/view permissions, no `ManageFamily`.
+    /// Adult household member: all 8 ledger/view capabilities, no `ManageFamily` or `ManageAnyAccount`.
     Member,
     /// Restricted member: own transactions and own accounts only; blocked from loans/budgets/reports.
     Child,
-    /// Guest or extended household participant: governed strictly by Owner-assigned `custom_permissions`.
+    /// Guest or extended household participant: workspace read plus Owner-assigned [`GuestPermission`] flags.
     Guest,
 }
 
-/// Unified domain action key evaluated against the central [`action_policy`] matrix.
+/// Atomic authorization right held by a family member within a Family Workspace.
+///
+/// Covers both the 8 Guest-delegatable capabilities (1:1 with [`GuestPermission`]) and
+/// role-locked capabilities that can never be delegated to a `Guest`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DomainAction {
-    /// Any of the 8 granular ledger/view [`Permission`] flags.
-    Permission(Permission),
+#[repr(u32)]
+pub enum FamilyMemberCapability {
+    // ── Delegatable to Role::Guest (1:1 with GuestPermission) ─────────────────
+    RecordOwnTransactions = 1 << 0,
+    RecordAnyTransaction = 1 << 1,
+    ViewAllTransactions = 1 << 2,
+    ViewAllAccounts = 1 << 3,
+    ManageOwnAccounts = 1 << 4,
+    ViewLoans = 1 << 5,
+    ViewBudget = 1 << 6,
+    ViewReports = 1 << 7,
+
+    // ── Role-fixed (never delegatable to Role::Guest) ─────────────────────────
     /// Reading family workspace profile and active member roster (any active member).
-    ViewFamilyWorkspace,
-    /// Family membership governance: inviting members, changing roles, and removing members.
-    ManageFamily,
-    /// Reading payment accounts or snapshots (`ViewAllAccounts` or `ManageOwnAccounts` for `Guest`).
-    AccessAccounts,
-    /// Reading categories or ledger transactions (`ViewAllTransactions`, `RecordOwnTransactions`, or `RecordAnyTransaction` for `Guest`).
-    AccessLedger,
-    /// Recording, amending, or deleting transactions (`RecordOwnTransactions` or `RecordAnyTransaction` for `Guest`).
-    RecordTransactions,
+    ViewFamilyWorkspace = 1 << 8,
+    /// Family membership governance: updating profile, inviting members, changing roles, removing members (`Owner` only).
+    ManageFamily = 1 << 9,
+    /// Registering, updating, or soft-deleting any family member's payment account (`Owner` only).
+    ManageAnyAccount = 1 << 10,
+    /// Creating, updating, or soft-deleting loans and custom loan kinds (`Owner` / `Member`). Recording/reversing payments uses `ViewLoans` plus account recording rights.
+    ManageLoans = 1 << 11,
 }
 
-/// Outcome of looking up a `(DomainAction, Role)` pair in [`action_policy`].
+/// Compact `Copy` bitset storing resolved [`FamilyMemberCapability`] flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct CapabilitySet(u32);
+
+/// Verified active family member acting within a Family Workspace.
+///
+/// Resolves effective [`FamilyMemberCapability`] flags once at construction, enforcing
+/// Invariant 10: `guest_permissions` apply strictly when `role == Role::Guest` and are
+/// ignored for predefined roles (`Owner`, `Member`, `Child`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AccessRule {
-    /// Action is unconditionally permitted for this role.
-    Allow,
-    /// Action is unconditionally forbidden for this role, regardless of `custom_permissions`.
-    Deny,
-    /// Action is permitted only if `custom_permissions` contains the target `Permission`.
-    Custom,
+pub struct FamilyActor {
+    member_id: MemberId,
+    role: Role,
+    capabilities: CapabilitySet,
 }
 
-impl Permission {
-    /// Returns all 8 defined ledger/view permission flags.
+impl GuestPermission {
+    /// Returns all 8 Guest-delegatable ledger/view permission flags.
+    #[must_use]
     pub const fn all() -> [Self; 8] {
         [
             Self::RecordOwnTransactions,
@@ -108,130 +129,251 @@ impl Permission {
             Self::ViewReports,
         ]
     }
+
+    /// Maps this delegatable permission flag into its corresponding [`FamilyMemberCapability`].
+    #[must_use]
+    pub const fn into_capability(self) -> FamilyMemberCapability {
+        match self {
+            Self::RecordOwnTransactions => FamilyMemberCapability::RecordOwnTransactions,
+            Self::RecordAnyTransaction => FamilyMemberCapability::RecordAnyTransaction,
+            Self::ViewAllTransactions => FamilyMemberCapability::ViewAllTransactions,
+            Self::ViewAllAccounts => FamilyMemberCapability::ViewAllAccounts,
+            Self::ManageOwnAccounts => FamilyMemberCapability::ManageOwnAccounts,
+            Self::ViewLoans => FamilyMemberCapability::ViewLoans,
+            Self::ViewBudget => FamilyMemberCapability::ViewBudget,
+            Self::ViewReports => FamilyMemberCapability::ViewReports,
+        }
+    }
 }
 
-impl Role {
-    /// Returns the fixed [`Permission`] set for predefined roles (`Owner`, `Member`, `Child`),
-    /// or an empty `Vec` for `Role::Guest` (which relies on per-member `custom_permissions`).
-    pub fn default_permissions(&self) -> Vec<Permission> {
-        Permission::all()
-            .into_iter()
-            .filter(|&perm| self.has_permission(&[], perm))
-            .collect()
+impl FamilyMemberCapability {
+    /// Returns all 12 defined atomic family member capabilities.
+    #[must_use]
+    pub const fn all() -> [Self; 12] {
+        [
+            Self::RecordOwnTransactions,
+            Self::RecordAnyTransaction,
+            Self::ViewAllTransactions,
+            Self::ViewAllAccounts,
+            Self::ManageOwnAccounts,
+            Self::ViewLoans,
+            Self::ViewBudget,
+            Self::ViewReports,
+            Self::ViewFamilyWorkspace,
+            Self::ManageFamily,
+            Self::ManageAnyAccount,
+            Self::ManageLoans,
+        ]
     }
+}
 
-    /// Evaluates whether this role and `custom_permissions` grant `perm`.
-    ///
-    /// For `Owner`, `Member`, and `Child`, `custom_permissions` is ignored and the fixed
-    /// matrix rules apply. For `Guest`, `custom_permissions` must contain `perm`.
-    pub fn has_permission(&self, custom_permissions: &[Permission], perm: Permission) -> bool {
-        self.can_perform(custom_permissions, DomainAction::Permission(perm))
-    }
-
-    /// Evaluates any [`DomainAction`] in O(1) against the exhaustive [`action_policy`] matrix.
-    pub fn can_perform(&self, custom_permissions: &[Permission], action: DomainAction) -> bool {
-        match (action_policy(action, *self), action) {
-            (AccessRule::Allow, _) => true,
-            (AccessRule::Deny, _) => false,
-            (AccessRule::Custom, DomainAction::Permission(perm)) => {
-                custom_permissions.contains(&perm)
+impl CapabilitySet {
+    const fn from_role(role: Role) -> Self {
+        let all = FamilyMemberCapability::all();
+        let mut bits = 0u32;
+        let mut i = 0;
+        while i < all.len() {
+            if role_grants_capability(all[i], role) {
+                bits |= all[i] as u32;
             }
-            (AccessRule::Custom, DomainAction::AccessAccounts) => has_any_permission(
-                custom_permissions,
-                &[Permission::ViewAllAccounts, Permission::ManageOwnAccounts],
-            ),
-            (AccessRule::Custom, DomainAction::AccessLedger) => has_any_permission(
-                custom_permissions,
-                &[
-                    Permission::ViewAllTransactions,
-                    Permission::RecordOwnTransactions,
-                    Permission::RecordAnyTransaction,
-                ],
-            ),
-            (AccessRule::Custom, DomainAction::RecordTransactions) => has_any_permission(
-                custom_permissions,
-                &[
-                    Permission::RecordOwnTransactions,
-                    Permission::RecordAnyTransaction,
-                ],
-            ),
-            // Non-permission governance/workspace actions cannot be delegated via custom flags.
-            (
-                AccessRule::Custom,
-                DomainAction::ManageFamily | DomainAction::ViewFamilyWorkspace,
-            ) => false,
+            i += 1;
+        }
+        Self(bits)
+    }
+
+    fn resolve(role: Role, guest_permissions: &[GuestPermission]) -> Self {
+        let mut set = Self::from_role(role);
+        if role == Role::Guest {
+            for &perm in guest_permissions {
+                set.0 |= perm.into_capability() as u32;
+            }
+        }
+        set
+    }
+
+    const fn contains(self, cap: FamilyMemberCapability) -> bool {
+        (self.0 & (cap as u32)) != 0
+    }
+
+    fn contains_any(self, caps: &[FamilyMemberCapability]) -> bool {
+        caps.iter().any(|&cap| self.contains(cap))
+    }
+
+    fn contains_all(self, caps: &[FamilyMemberCapability]) -> bool {
+        caps.iter().all(|&cap| self.contains(cap))
+    }
+}
+
+impl FamilyActor {
+    /// Builds a resolved actor for an active family member, applying `guest_permissions`
+    /// only when `role == Role::Guest` (Invariant 10).
+    #[must_use]
+    pub fn new(member_id: MemberId, role: Role, guest_permissions: &[GuestPermission]) -> Self {
+        Self {
+            member_id,
+            role,
+            capabilities: CapabilitySet::resolve(role, guest_permissions),
         }
     }
 
-    /// Asserts that this role and `custom_permissions` may perform `action`, returning
-    /// [`DomainError::InsufficientRole`] if denied.
-    pub fn assert_can_perform(
+    #[must_use]
+    pub const fn member_id(&self) -> MemberId {
+        self.member_id
+    }
+
+    #[must_use]
+    pub const fn role(&self) -> Role {
+        self.role
+    }
+
+    /// Returns `true` when this actor is the member identified by `member_id`.
+    #[must_use]
+    pub const fn is_member(&self, member_id: MemberId) -> bool {
+        self.member_id.as_uuid().as_u128() == member_id.as_uuid().as_u128()
+    }
+
+    /// Returns `true` if this actor holds `capability`.
+    #[must_use]
+    pub const fn can(&self, capability: FamilyMemberCapability) -> bool {
+        self.capabilities.contains(capability)
+    }
+
+    /// Returns `true` if this actor holds at least one capability in `capabilities`.
+    #[must_use]
+    pub fn can_any(&self, capabilities: &[FamilyMemberCapability]) -> bool {
+        self.capabilities.contains_any(capabilities)
+    }
+
+    /// Returns `true` if this actor holds every capability in `capabilities`.
+    #[must_use]
+    pub fn can_all(&self, capabilities: &[FamilyMemberCapability]) -> bool {
+        self.capabilities.contains_all(capabilities)
+    }
+
+    /// Asserts that this actor holds `capability`, returning [`DomainError::InsufficientRole`] if not.
+    pub fn require(&self, capability: FamilyMemberCapability) -> Result<(), DomainError> {
+        if self.can(capability) {
+            return Ok(());
+        }
+        Err(DomainError::InsufficientRole { role: self.role })
+    }
+
+    /// Asserts that this actor holds at least one capability in `capabilities`.
+    pub fn require_any(&self, capabilities: &[FamilyMemberCapability]) -> Result<(), DomainError> {
+        if self.can_any(capabilities) {
+            return Ok(());
+        }
+        Err(DomainError::InsufficientRole { role: self.role })
+    }
+
+    /// Asserts that this actor holds every capability in `capabilities`.
+    pub fn require_all(&self, capabilities: &[FamilyMemberCapability]) -> Result<(), DomainError> {
+        if self.can_all(capabilities) {
+            return Ok(());
+        }
+        Err(DomainError::InsufficientRole { role: self.role })
+    }
+}
+
+impl Role {
+    /// Returns the fixed [`GuestPermission`] set granted to predefined roles (`Owner`, `Member`, `Child`),
+    /// or an empty `Vec` for `Role::Guest` (which relies on per-member `guest_permissions`).
+    #[must_use]
+    pub fn default_permissions(&self) -> Vec<GuestPermission> {
+        GuestPermission::all()
+            .into_iter()
+            .filter(|&perm| role_grants_capability(perm.into_capability(), *self))
+            .collect()
+    }
+
+    /// Evaluates whether this role and `guest_permissions` grant `perm`.
+    ///
+    /// For `Owner`, `Member`, and `Child`, `guest_permissions` is ignored and fixed matrix rules
+    /// apply. For `Guest`, `guest_permissions` must contain `perm`.
+    #[must_use]
+    pub fn has_permission(
         &self,
-        custom_permissions: &[Permission],
-        action: DomainAction,
+        guest_permissions: &[GuestPermission],
+        perm: GuestPermission,
+    ) -> bool {
+        self.can(guest_permissions, perm.into_capability())
+    }
+
+    /// Evaluates whether this role and `guest_permissions` grant `capability`.
+    #[must_use]
+    pub fn can(
+        &self,
+        guest_permissions: &[GuestPermission],
+        capability: FamilyMemberCapability,
+    ) -> bool {
+        CapabilitySet::resolve(*self, guest_permissions).contains(capability)
+    }
+
+    /// Asserts that this role and `guest_permissions` hold `capability`, returning
+    /// [`DomainError::InsufficientRole`] if denied.
+    pub fn assert_can(
+        &self,
+        guest_permissions: &[GuestPermission],
+        capability: FamilyMemberCapability,
     ) -> Result<(), DomainError> {
-        if self.can_perform(custom_permissions, action) {
+        if self.can(guest_permissions, capability) {
             return Ok(());
         }
         Err(DomainError::InsufficientRole { role: *self })
     }
 
-    /// Returns `true` if this role and `custom_permissions` grant access to debt/loan features.
-    ///
-    /// For `Role::Guest`, requires [`Permission::ViewLoans`] in `custom_permissions`.
-    pub fn can_access_debt_features(&self, custom_permissions: &[Permission]) -> bool {
-        self.can_perform(
-            custom_permissions,
-            DomainAction::Permission(Permission::ViewLoans),
-        )
+    /// Returns `true` if this role and `guest_permissions` grant read access to debt/loan features.
+    #[must_use]
+    pub fn can_access_debt_features(&self, guest_permissions: &[GuestPermission]) -> bool {
+        self.can(guest_permissions, FamilyMemberCapability::ViewLoans)
     }
 
-    /// Asserts access to debt/loan features, checking [`Permission::ViewLoans`] for `Role::Guest`.
-    pub fn assert_debt_access(&self, custom_permissions: &[Permission]) -> Result<(), DomainError> {
-        self.assert_can_perform(
-            custom_permissions,
-            DomainAction::Permission(Permission::ViewLoans),
-        )
+    /// Asserts read access to debt/loan features, checking [`GuestPermission::ViewLoans`] for `Role::Guest`.
+    pub fn assert_debt_access(
+        &self,
+        guest_permissions: &[GuestPermission],
+    ) -> Result<(), DomainError> {
+        self.assert_can(guest_permissions, FamilyMemberCapability::ViewLoans)
     }
 
     /// Returns `true` if this role can manage family membership (`Role::Owner` only).
+    #[must_use]
     pub fn can_manage_family(&self) -> bool {
-        self.can_perform(&[], DomainAction::ManageFamily)
+        self.can(&[], FamilyMemberCapability::ManageFamily)
     }
 
     /// Asserts that this role can manage family membership (`Role::Owner` only).
     pub fn assert_family_management(&self) -> Result<(), DomainError> {
-        self.assert_can_perform(&[], DomainAction::ManageFamily)
+        self.assert_can(&[], FamilyMemberCapability::ManageFamily)
     }
 
     /// Returns `true` if this role can read the family workspace and active member roster.
+    #[must_use]
     pub fn can_view_family_workspace(&self) -> bool {
-        self.can_perform(&[], DomainAction::ViewFamilyWorkspace)
+        self.can(&[], FamilyMemberCapability::ViewFamilyWorkspace)
     }
 
     /// Asserts that this role can read the family workspace and active member roster.
     pub fn assert_view_family_workspace(&self) -> Result<(), DomainError> {
-        self.assert_can_perform(&[], DomainAction::ViewFamilyWorkspace)
+        self.assert_can(&[], FamilyMemberCapability::ViewFamilyWorkspace)
     }
 
-    /// Returns `true` if this role and `custom_permissions` allow viewing family reports.
-    ///
-    /// For `Role::Guest`, requires [`Permission::ViewReports`] in `custom_permissions`.
-    pub fn can_view_family_reports(&self, custom_permissions: &[Permission]) -> bool {
-        self.can_perform(
-            custom_permissions,
-            DomainAction::Permission(Permission::ViewReports),
-        )
+    /// Returns `true` if this role and `guest_permissions` allow viewing family reports.
+    #[must_use]
+    pub fn can_view_family_reports(&self, guest_permissions: &[GuestPermission]) -> bool {
+        self.can(guest_permissions, FamilyMemberCapability::ViewReports)
     }
 
-    /// Returns `true` if this role and `custom_permissions` allow managing own payment accounts.
-    ///
-    /// For `Role::Guest`, requires [`Permission::ManageOwnAccounts`] in `custom_permissions`.
-    pub fn can_manage_accounts(&self, custom_permissions: &[Permission]) -> bool {
-        self.can_perform(
-            custom_permissions,
-            DomainAction::Permission(Permission::ManageOwnAccounts),
-        )
+    /// Returns `true` if this role and `guest_permissions` allow managing own payment accounts.
+    #[must_use]
+    pub fn can_manage_accounts(&self, guest_permissions: &[GuestPermission]) -> bool {
+        self.can(guest_permissions, FamilyMemberCapability::ManageOwnAccounts)
+    }
+}
+
+impl From<GuestPermission> for FamilyMemberCapability {
+    fn from(perm: GuestPermission) -> Self {
+        perm.into_capability()
     }
 }
 
@@ -270,37 +412,27 @@ impl TryFrom<String> for Role {
     }
 }
 
-fn has_any_permission(granted: &[Permission], required_any: &[Permission]) -> bool {
-    required_any.iter().any(|perm| granted.contains(perm))
-}
-
-/// Central compile-time authorization table mapping every `(DomainAction, Role)` pair.
+/// Central compile-time capability table mapping every `(FamilyMemberCapability, Role)` pair.
 ///
-/// Exhaustive `match` ensures adding a new `Permission`, `DomainAction`, or `Role` variant
-/// triggers a compiler error until its policy row/column is explicitly specified here.
-const fn action_policy(action: DomainAction, role: Role) -> AccessRule {
-    use AccessRule::{Allow, Custom, Deny};
-    use DomainAction::{
-        AccessAccounts, AccessLedger, ManageFamily, Permission as P, RecordTransactions,
-        ViewFamilyWorkspace,
-    };
-    use Permission::*;
+/// Exhaustive `match` ensures adding a new `FamilyMemberCapability` or `Role` triggers a
+/// compiler error until its baseline policy for all four roles is explicitly specified here.
+const fn role_grants_capability(capability: FamilyMemberCapability, role: Role) -> bool {
+    use FamilyMemberCapability::*;
 
-    //                               Owner  Member Child  Guest
-    let (owner, member, child, guest) = match action {
-        P(RecordOwnTransactions) => (Allow, Allow, Allow, Custom),
-        P(ManageOwnAccounts) => (Allow, Allow, Allow, Custom),
-        P(RecordAnyTransaction) => (Allow, Allow, Deny, Custom),
-        P(ViewAllTransactions) => (Allow, Allow, Deny, Custom),
-        P(ViewAllAccounts) => (Allow, Allow, Deny, Custom),
-        P(ViewLoans) => (Allow, Allow, Deny, Custom),
-        P(ViewBudget) => (Allow, Allow, Deny, Custom),
-        P(ViewReports) => (Allow, Allow, Deny, Custom),
-        ViewFamilyWorkspace => (Allow, Allow, Allow, Allow),
-        ManageFamily => (Allow, Deny, Deny, Deny),
-        AccessAccounts => (Allow, Allow, Allow, Custom),
-        AccessLedger => (Allow, Allow, Allow, Custom),
-        RecordTransactions => (Allow, Allow, Allow, Custom),
+    //                               Owner  Member Child  Guest (base)
+    let (owner, member, child, guest) = match capability {
+        RecordOwnTransactions => (true, true, true, false),
+        ManageOwnAccounts => (true, true, true, false),
+        RecordAnyTransaction => (true, true, false, false),
+        ViewAllTransactions => (true, true, false, false),
+        ViewAllAccounts => (true, true, false, false),
+        ViewLoans => (true, true, false, false),
+        ViewBudget => (true, true, false, false),
+        ViewReports => (true, true, false, false),
+        ViewFamilyWorkspace => (true, true, true, true),
+        ManageFamily => (true, false, false, false),
+        ManageAnyAccount => (true, false, false, false),
+        ManageLoans => (true, true, false, false),
     };
 
     match role {
@@ -317,10 +449,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn capability_bits_are_unique_powers_of_two() {
+        let mut seen = 0u32;
+        for cap in FamilyMemberCapability::all() {
+            let bit = cap as u32;
+            assert!(bit.is_power_of_two());
+            assert_eq!(seen & bit, 0, "duplicate bit for {cap:?}");
+            seen |= bit;
+        }
+    }
+
+    #[test]
     fn child_cannot_access_debt_features() {
-        assert!(!Role::Child.can_access_debt_features(&[Permission::ViewLoans]));
+        assert!(!Role::Child.can_access_debt_features(&[GuestPermission::ViewLoans]));
         assert!(matches!(
-            Role::Child.assert_debt_access(&[Permission::ViewLoans]),
+            Role::Child.assert_debt_access(&[GuestPermission::ViewLoans]),
             Err(DomainError::InsufficientRole { role: Role::Child })
         ));
     }
@@ -329,14 +472,14 @@ mod tests {
     fn debt_access_enforces_view_loans_for_guest_role() {
         assert!(Role::Owner.can_access_debt_features(&[]));
         assert!(Role::Member.can_access_debt_features(&[]));
-        assert!(Role::Guest.can_access_debt_features(&[Permission::ViewLoans]));
+        assert!(Role::Guest.can_access_debt_features(&[GuestPermission::ViewLoans]));
         assert!(
             Role::Guest
-                .assert_debt_access(&[Permission::ViewLoans])
+                .assert_debt_access(&[GuestPermission::ViewLoans])
                 .is_ok()
         );
 
-        assert!(!Role::Guest.can_access_debt_features(&[Permission::ViewBudget]));
+        assert!(!Role::Guest.can_access_debt_features(&[GuestPermission::ViewBudget]));
         assert!(matches!(
             Role::Guest.assert_debt_access(&[]),
             Err(DomainError::InsufficientRole { role: Role::Guest })
@@ -344,12 +487,17 @@ mod tests {
     }
 
     #[test]
-    fn only_owner_manages_family() {
+    fn only_owner_manages_family_and_any_account() {
         assert!(Role::Owner.can_manage_family());
         assert!(Role::Owner.assert_family_management().is_ok());
-        assert!(!Role::Member.can_manage_family());
-        assert!(!Role::Child.can_manage_family());
-        assert!(!Role::Guest.can_manage_family());
+        assert!(Role::Owner.can(&[], FamilyMemberCapability::ManageAnyAccount));
+
+        let all = GuestPermission::all();
+        for role in [Role::Member, Role::Child, Role::Guest] {
+            assert!(!role.can_manage_family());
+            assert!(!role.can(&all, FamilyMemberCapability::ManageFamily));
+            assert!(!role.can(&all, FamilyMemberCapability::ManageAnyAccount));
+        }
     }
 
     #[test]
@@ -357,19 +505,47 @@ mod tests {
         assert!(Role::Member.can_view_family_reports(&[]));
         assert!(!Role::Child.can_view_family_reports(&[]));
         assert!(!Role::Guest.can_view_family_reports(&[]));
-        assert!(Role::Guest.can_view_family_reports(&[Permission::ViewReports]));
+        assert!(Role::Guest.can_view_family_reports(&[GuestPermission::ViewReports]));
 
         assert!(Role::Child.can_manage_accounts(&[]));
         assert!(!Role::Guest.can_manage_accounts(&[]));
-        assert!(Role::Guest.can_manage_accounts(&[Permission::ManageOwnAccounts]));
+        assert!(Role::Guest.can_manage_accounts(&[GuestPermission::ManageOwnAccounts]));
     }
 
     #[test]
-    fn manage_family_ignores_all_custom_permissions() {
-        let all = Permission::all();
-        assert!(!Role::Member.can_perform(&all, DomainAction::ManageFamily));
-        assert!(!Role::Child.can_perform(&all, DomainAction::ManageFamily));
-        assert!(!Role::Guest.can_perform(&all, DomainAction::ManageFamily));
+    fn family_actor_resolves_capabilities_and_enforces_invariant_10() {
+        let member_id = MemberId::new_v4();
+        let child = FamilyActor::new(member_id, Role::Child, &GuestPermission::all());
+        assert!(child.is_member(member_id));
+        assert!(child.can(FamilyMemberCapability::RecordOwnTransactions));
+        assert!(child.can(FamilyMemberCapability::ManageOwnAccounts));
+        assert!(child.can(FamilyMemberCapability::ViewFamilyWorkspace));
+        assert!(!child.can(FamilyMemberCapability::ViewLoans));
+        assert!(!child.can(FamilyMemberCapability::ManageAnyAccount));
+
+        let guest = FamilyActor::new(
+            member_id,
+            Role::Guest,
+            &[
+                GuestPermission::ViewAllAccounts,
+                GuestPermission::ViewBudget,
+            ],
+        );
+        assert!(guest.can(FamilyMemberCapability::ViewFamilyWorkspace));
+        assert!(guest.can(FamilyMemberCapability::ViewAllAccounts));
+        assert!(guest.can_any(&[
+            FamilyMemberCapability::ViewAllAccounts,
+            FamilyMemberCapability::ManageOwnAccounts,
+        ]));
+        assert!(guest.can_all(&[
+            FamilyMemberCapability::ViewAllAccounts,
+            FamilyMemberCapability::ViewBudget,
+        ]));
+        assert!(!guest.can(FamilyMemberCapability::ManageOwnAccounts));
+        assert!(matches!(
+            guest.require(FamilyMemberCapability::ManageFamily),
+            Err(DomainError::InsufficientRole { role: Role::Guest })
+        ));
     }
 
     #[test]
@@ -379,8 +555,8 @@ mod tests {
         assert_eq!(
             Role::Child.default_permissions(),
             vec![
-                Permission::RecordOwnTransactions,
-                Permission::ManageOwnAccounts
+                GuestPermission::RecordOwnTransactions,
+                GuestPermission::ManageOwnAccounts
             ]
         );
         assert!(Role::Guest.default_permissions().is_empty());
@@ -388,20 +564,52 @@ mod tests {
 
     #[test]
     fn has_permission_enforces_role_and_custom_flags() {
-        assert!(Role::Owner.has_permission(&[], Permission::ViewLoans));
-        assert!(Role::Member.has_permission(&[], Permission::ViewReports));
-        assert!(Role::Child.has_permission(&[], Permission::RecordOwnTransactions));
-        assert!(!Role::Child.has_permission(&[Permission::ViewLoans], Permission::ViewLoans));
+        assert!(Role::Owner.has_permission(&[], GuestPermission::ViewLoans));
+        assert!(Role::Member.has_permission(&[], GuestPermission::ViewReports));
+        assert!(Role::Child.has_permission(&[], GuestPermission::RecordOwnTransactions));
+        assert!(
+            !Role::Child.has_permission(&[GuestPermission::ViewLoans], GuestPermission::ViewLoans)
+        );
 
-        let custom = [Permission::ViewBudget, Permission::ViewAllTransactions];
-        assert!(Role::Guest.has_permission(&custom, Permission::ViewBudget));
-        assert!(!Role::Guest.has_permission(&custom, Permission::ViewLoans));
+        let custom = [
+            GuestPermission::ViewBudget,
+            GuestPermission::ViewAllTransactions,
+        ];
+        assert!(Role::Guest.has_permission(&custom, GuestPermission::ViewBudget));
+        assert!(!Role::Guest.has_permission(&custom, GuestPermission::ViewLoans));
     }
 
     #[test]
-    fn permission_serializes_snake_case() {
-        let json = serde_json::to_string(&Permission::RecordOwnTransactions).unwrap();
+    fn guest_permission_serializes_snake_case() {
+        let json = serde_json::to_string(&GuestPermission::RecordOwnTransactions).unwrap();
         assert_eq!(json, "\"record_own_transactions\"");
+    }
+
+    #[test]
+    fn manage_loans_is_owner_and_member_only_and_implies_view_loans() {
+        let member_id = MemberId::new_v4();
+        for role in [Role::Owner, Role::Member] {
+            let actor = FamilyActor::new(member_id, role, &[]);
+            assert!(actor.can(FamilyMemberCapability::ManageLoans));
+            assert!(actor.can(FamilyMemberCapability::ViewLoans));
+            assert!(actor.require(FamilyMemberCapability::ManageLoans).is_ok());
+        }
+
+        let child = FamilyActor::new(member_id, Role::Child, &GuestPermission::all());
+        assert!(!child.can(FamilyMemberCapability::ManageLoans));
+        assert!(!child.can(FamilyMemberCapability::ViewLoans));
+        assert!(matches!(
+            child.require(FamilyMemberCapability::ManageLoans),
+            Err(DomainError::InsufficientRole { role: Role::Child })
+        ));
+
+        let guest = FamilyActor::new(member_id, Role::Guest, &GuestPermission::all());
+        assert!(guest.can(FamilyMemberCapability::ViewLoans));
+        assert!(!guest.can(FamilyMemberCapability::ManageLoans));
+        assert!(matches!(
+            guest.require(FamilyMemberCapability::ManageLoans),
+            Err(DomainError::InsufficientRole { role: Role::Guest })
+        ));
     }
 
     #[test]

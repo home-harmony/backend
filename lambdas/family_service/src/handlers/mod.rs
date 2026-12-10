@@ -55,7 +55,7 @@ fn parse_path_member_id(raw_id: &str) -> Result<MemberId, Box<Response>> {
             ApiError::problem(
                 StatusCode::BAD_REQUEST,
                 "INVALID_MEMBER_ID",
-                "Invalid member ID path parameter; expected UUID",
+                "Invalid member ID path parameter; expected UUID v4",
             )
             .into_response(),
         )

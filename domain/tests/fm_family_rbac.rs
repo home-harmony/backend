@@ -1,4 +1,4 @@
-//! Blind static-table conformance tests for `backend/specs/domain/family-rbac.md` (`FM-01`..`FM-27`).
+//! Blind static-table conformance tests for `backend/specs/domain/family-rbac.md` (`FM-01`..`FM-34`).
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -8,11 +8,14 @@ use domain::family::{
     Family, FamilyMember, FamilyName, FamilyParams, InviteToken, InviteTtl, MemberDisplayName,
     Relationship,
 };
-use domain::shared_kernel::{CurrencyCode, InviteTokenId, MemberId, Permission, Role, UserId};
+use domain::shared_kernel::{
+    CurrencyCode, FamilyActor, FamilyMemberCapability, GuestPermission, InviteTokenId, MemberId,
+    Role, UserId,
+};
 
 #[derive(Clone, Copy)]
 enum RolePolicyAction {
-    HasPermission(Permission),
+    HasPermission(GuestPermission),
     AllEightPermissions,
     AllEightNoManageFamily,
     AssertDebtAccess,
@@ -29,7 +32,7 @@ enum RolePolicyExpected {
 struct RolePolicyCase {
     id: &'static str,
     role: Role,
-    permissions: &'static [Permission],
+    permissions: &'static [GuestPermission],
     action: RolePolicyAction,
     expected: RolePolicyExpected,
 }
@@ -98,7 +101,7 @@ enum FamilyRuleExpected {
 struct FamilyRuleCase {
     id: &'static str,
     given: FamilyGivenState,
-    permissions: &'static [Permission],
+    permissions: &'static [GuestPermission],
     action: FamilyRuleAction,
     expected: FamilyRuleExpected,
 }
@@ -112,15 +115,15 @@ struct FamilyFixture {
     invite: Option<InviteToken>,
 }
 
-const ALL_EIGHT_PERMS: &[Permission] = &[
-    Permission::RecordOwnTransactions,
-    Permission::RecordAnyTransaction,
-    Permission::ViewAllTransactions,
-    Permission::ViewAllAccounts,
-    Permission::ManageOwnAccounts,
-    Permission::ViewLoans,
-    Permission::ViewBudget,
-    Permission::ViewReports,
+const ALL_EIGHT_PERMS: &[GuestPermission] = &[
+    GuestPermission::RecordOwnTransactions,
+    GuestPermission::RecordAnyTransaction,
+    GuestPermission::ViewAllTransactions,
+    GuestPermission::ViewAllAccounts,
+    GuestPermission::ManageOwnAccounts,
+    GuestPermission::ViewLoans,
+    GuestPermission::ViewBudget,
+    GuestPermission::ViewReports,
 ];
 
 const ROLE_POLICY_TABLE: &[RolePolicyCase] = &[
@@ -141,35 +144,35 @@ const ROLE_POLICY_TABLE: &[RolePolicyCase] = &[
     RolePolicyCase {
         id: "FM-03",
         role: Role::Child,
-        permissions: &[Permission::ViewLoans],
-        action: RolePolicyAction::HasPermission(Permission::ViewLoans),
+        permissions: &[GuestPermission::ViewLoans],
+        action: RolePolicyAction::HasPermission(GuestPermission::ViewLoans),
         expected: RolePolicyExpected::Bool(false),
     },
     RolePolicyCase {
         id: "FM-04",
         role: Role::Child,
         permissions: &[],
-        action: RolePolicyAction::HasPermission(Permission::RecordOwnTransactions),
+        action: RolePolicyAction::HasPermission(GuestPermission::RecordOwnTransactions),
         expected: RolePolicyExpected::Bool(true),
     },
     RolePolicyCase {
         id: "FM-05",
         role: Role::Guest,
-        permissions: &[Permission::ViewLoans],
-        action: RolePolicyAction::HasPermission(Permission::ViewLoans),
+        permissions: &[GuestPermission::ViewLoans],
+        action: RolePolicyAction::HasPermission(GuestPermission::ViewLoans),
         expected: RolePolicyExpected::Bool(true),
     },
     RolePolicyCase {
         id: "FM-06",
         role: Role::Child,
-        permissions: &[Permission::ViewLoans],
+        permissions: &[GuestPermission::ViewLoans],
         action: RolePolicyAction::AssertDebtAccess,
         expected: RolePolicyExpected::InsufficientRole(Role::Child),
     },
     RolePolicyCase {
         id: "FM-07",
         role: Role::Guest,
-        permissions: &[Permission::ViewLoans],
+        permissions: &[GuestPermission::ViewLoans],
         action: RolePolicyAction::AssertDebtAccess,
         expected: RolePolicyExpected::Ok,
     },
@@ -190,8 +193,8 @@ const ROLE_POLICY_TABLE: &[RolePolicyCase] = &[
     RolePolicyCase {
         id: "FM-10",
         role: Role::Guest,
-        permissions: &[Permission::ViewLoans],
-        action: RolePolicyAction::HasPermission(Permission::ViewBudget),
+        permissions: &[GuestPermission::ViewLoans],
+        action: RolePolicyAction::HasPermission(GuestPermission::ViewBudget),
         expected: RolePolicyExpected::Bool(false),
     },
     RolePolicyCase {
@@ -233,7 +236,7 @@ const ROLE_POLICY_TABLE: &[RolePolicyCase] = &[
         id: "FM-14",
         role: Role::Child,
         permissions: &[],
-        action: RolePolicyAction::HasPermission(Permission::ManageOwnAccounts),
+        action: RolePolicyAction::HasPermission(GuestPermission::ManageOwnAccounts),
         expected: RolePolicyExpected::Bool(true),
     },
 ];
@@ -249,7 +252,7 @@ const FAMILY_RULE_TABLE: &[FamilyRuleCase] = &[
     FamilyRuleCase {
         id: "FM-16",
         given: FamilyGivenState::SoftDeletedMember,
-        permissions: &[Permission::ViewBudget],
+        permissions: &[GuestPermission::ViewBudget],
         action: FamilyRuleAction::AcceptInviteReactivate,
         expected: FamilyRuleExpected::ReactivatedPreservingMemberId,
     },
@@ -305,14 +308,14 @@ const FAMILY_RULE_TABLE: &[FamilyRuleCase] = &[
     FamilyRuleCase {
         id: "FM-20",
         given: FamilyGivenState::ActiveWithMember(Role::Member),
-        permissions: &[Permission::ViewBudget, Permission::ViewBudget],
+        permissions: &[GuestPermission::ViewBudget, GuestPermission::ViewBudget],
         action: FamilyRuleAction::ChangeRoleToGuestDuplicatePerms,
         expected: FamilyRuleExpected::DeduplicatedOtherPermissionsEvent,
     },
     FamilyRuleCase {
         id: "FM-21",
         given: FamilyGivenState::ActiveWithGuestMember,
-        permissions: &[Permission::ViewBudget],
+        permissions: &[GuestPermission::ViewBudget],
         action: FamilyRuleAction::ChangeRoleSameRoleSamePerms,
         expected: FamilyRuleExpected::NoOpZeroEvents,
     },
@@ -438,14 +441,14 @@ const FAMILY_RULE_TABLE: &[FamilyRuleCase] = &[
     FamilyRuleCase {
         id: "FM-26",
         given: FamilyGivenState::ActiveWithMember(Role::Member),
-        permissions: &[Permission::ViewBudget],
+        permissions: &[GuestPermission::ViewBudget],
         action: FamilyRuleAction::CreateInviteCustomPerms(Role::Member),
         expected: FamilyRuleExpected::ErrInvariantViolation,
     },
     FamilyRuleCase {
         id: "FM-26",
         given: FamilyGivenState::ActiveWithMember(Role::Member),
-        permissions: &[Permission::ViewBudget],
+        permissions: &[GuestPermission::ViewBudget],
         action: FamilyRuleAction::CreateInviteCustomPerms(Role::Child),
         expected: FamilyRuleExpected::ErrInvariantViolation,
     },
@@ -531,8 +534,8 @@ fn assert_role_policy_case(case: &RolePolicyCase) {
     }
 }
 
-fn assert_all_permissions(id: &str, role: Role, permissions: &[Permission], expected: bool) {
-    for perm in Permission::all() {
+fn assert_all_permissions(id: &str, role: Role, permissions: &[GuestPermission], expected: bool) {
+    for perm in GuestPermission::all() {
         assert_eq!(role.has_permission(permissions, perm), expected, "{id}");
     }
 }
@@ -555,7 +558,7 @@ fn build_fixture(given: FamilyGivenState) -> Result<FamilyFixture, DomainError> 
     let owner_user_id = UserId::new_v4();
     let (mut family, owner_member_id) = create_test_family(owner_user_id)?;
     let (member_role, member_perms) = match given {
-        FamilyGivenState::ActiveWithGuestMember => (Role::Guest, vec![Permission::ViewBudget]),
+        FamilyGivenState::ActiveWithGuestMember => (Role::Guest, vec![GuestPermission::ViewBudget]),
         FamilyGivenState::ActiveWithMember(role) => (role, Vec::new()),
         _ => (Role::Member, Vec::new()),
     };
@@ -597,18 +600,23 @@ fn create_test_family(owner_user_id: UserId) -> Result<(Family, MemberId), Domai
     Ok((family, owner_member_id))
 }
 
+/// The raw bearer secret of an invite created in this test (never absent for a fresh invite).
+fn raw_token(invite: &InviteToken) -> Result<InviteTokenId, DomainError> {
+    invite.token().ok_or(DomainError::InviteTokenNotFound)
+}
+
 fn add_fixture_member(
     family: &mut Family,
     owner_user_id: UserId,
     member_user_id: UserId,
     role: Role,
-    permissions: Vec<Permission>,
+    permissions: Vec<GuestPermission>,
 ) -> Result<(MemberId, InviteToken), DomainError> {
     let ttl = InviteTtl::from_days(7)?;
     let (token, _) =
         family.create_invite_at(owner_user_id, role, permissions, None, ttl, base_time())?;
     let (member, _) = family.accept_invite_at(
-        token.token(),
+        raw_token(&token)?,
         member_user_id,
         MemberDisplayName::try_new("Bob")?,
         base_time() + Duration::hours(1),
@@ -704,7 +712,7 @@ fn assert_existing_active_rejected(
     let name = MemberDisplayName::try_new("Dup")?;
     let err = fx
         .family
-        .accept_invite_at(token.token(), fx.member_user_id, name, now)
+        .accept_invite_at(raw_token(&token)?, fx.member_user_id, name, now)
         .err();
     let expected = Some(DomainError::MemberAlreadyExists {
         user_id: fx.member_user_id,
@@ -722,7 +730,7 @@ fn assert_existing_active_rejected(
 fn assert_reactivated(
     id: &str,
     fx: &mut FamilyFixture,
-    perms: &[Permission],
+    perms: &[GuestPermission],
     now: DateTime<Utc>,
 ) -> Result<(), DomainError> {
     let rel = Relationship::try_new("Grandma")?;
@@ -735,7 +743,7 @@ fn assert_reactivated(
         now,
     )?;
     let (member, events) = fx.family.accept_invite_at(
-        token.token(),
+        raw_token(&token)?,
         fx.member_user_id,
         MemberDisplayName::try_new("Grandma Alice")?,
         now + Duration::minutes(1),
@@ -754,7 +762,7 @@ fn assert_reactivated(
 fn assert_dedup_role_change(
     id: &str,
     fx: &mut FamilyFixture,
-    perms: &[Permission],
+    perms: &[GuestPermission],
     now: DateTime<Utc>,
 ) -> Result<(), DomainError> {
     let events = fx.family.change_member_role_at(
@@ -767,14 +775,14 @@ fn assert_dedup_role_change(
     let updated = fx.family.members().iter().find(|m| m.id() == fx.member_id);
     assert_eq!(
         updated.map(FamilyMember::permissions),
-        Some([Permission::ViewBudget].as_slice()),
+        Some([GuestPermission::ViewBudget].as_slice()),
         "{id}"
     );
     assert!(
         matches!(
             events.as_slice(),
             [DomainEvent::MemberRoleChanged { new_role: Role::Guest, permissions, .. }]
-                if permissions == &[Permission::ViewBudget]
+                if permissions == &[GuestPermission::ViewBudget]
         ),
         "{id}"
     );
@@ -1007,11 +1015,13 @@ fn accept_special_invite(
     now: DateTime<Utc>,
 ) -> Result<(), DomainError> {
     let (token_id, accept_at) = match (given, fx.invite.as_ref()) {
-        (FamilyGivenState::ExpiredInviteAtBoundary, Some(inv)) => (inv.token(), inv.expires_at()),
-        (FamilyGivenState::ExpiredInviteAfterBoundary, Some(inv)) => {
-            (inv.token(), inv.expires_at() + Duration::seconds(1))
+        (FamilyGivenState::ExpiredInviteAtBoundary, Some(inv)) => {
+            (raw_token(inv)?, inv.expires_at())
         }
-        (FamilyGivenState::UsedInvite, Some(inv)) => (inv.token(), now),
+        (FamilyGivenState::ExpiredInviteAfterBoundary, Some(inv)) => {
+            (raw_token(inv)?, inv.expires_at() + Duration::seconds(1))
+        }
+        (FamilyGivenState::UsedInvite, Some(inv)) => (raw_token(inv)?, now),
         _ => (InviteTokenId::new_v4(), now),
     };
     fx.family
@@ -1024,14 +1034,14 @@ fn fm_30_create_invite_populates_hash_and_emits_hashed_event() {
     let mut fx = build_fixture(FamilyGivenState::ActiveWithMember(Role::Member)).unwrap();
     let now = base_time() + Duration::hours(1);
     let ttl = InviteTtl::from_days(7).unwrap();
-    let perms = vec![Permission::ViewLoans];
+    let perms = vec![GuestPermission::ViewLoans];
 
     let (invite, events) = fx
         .family
         .create_invite_at(fx.owner_user_id, Role::Guest, perms.clone(), None, ttl, now)
         .unwrap();
 
-    let expected_hash = domain::family::InviteTokenHash::from_token_id(invite.token());
+    let expected_hash = domain::family::InviteTokenHash::from_token_id(invite.token().unwrap());
     assert_eq!(invite.token_hash(), &expected_hash);
     assert_eq!(events.len(), 1);
     match &events[0] {
@@ -1050,7 +1060,7 @@ fn fm_30_create_invite_populates_hash_and_emits_hashed_event() {
         other => panic!("FM-30: expected MemberInvited, got {other:?}"),
     }
     let event_json = serde_json::to_string(&events[0]).unwrap();
-    assert!(!event_json.contains(&invite.token().to_string()));
+    assert!(!event_json.contains(&invite.token().unwrap().to_string()));
 }
 
 #[test]
@@ -1063,7 +1073,7 @@ fn fm_31_reconstituted_hashed_invite_verifies_presented_token() {
         token_hash: domain::family::InviteTokenHash::from_token_id(presented),
         family_id: fx.family.id(),
         role: Role::Guest,
-        permissions: vec![Permission::ViewLoans],
+        permissions: vec![GuestPermission::ViewLoans],
         relationship: None,
         created_by: fx.owner_member_id,
         created_at: base_time(),
@@ -1108,9 +1118,9 @@ fn fm_32_guest_role_rename_and_guest_only_custom_permissions() {
     );
     assert!(serde_json::from_str::<Role>("\"other\"").is_err());
 
-    let loans_only = [Permission::ViewLoans];
-    assert!(Role::Guest.has_permission(&loans_only, Permission::ViewLoans));
-    assert!(!Role::Guest.has_permission(&loans_only, Permission::ViewBudget));
+    let loans_only = [GuestPermission::ViewLoans];
+    assert!(Role::Guest.has_permission(&loans_only, GuestPermission::ViewLoans));
+    assert!(!Role::Guest.has_permission(&loans_only, GuestPermission::ViewBudget));
 
     let mut fx = build_fixture(FamilyGivenState::ActiveWithMember(Role::Member)).unwrap();
     let now = base_time() + Duration::hours(1);
@@ -1118,7 +1128,7 @@ fn fm_32_guest_role_rename_and_guest_only_custom_permissions() {
     let res = fx.family.create_invite_at(
         fx.owner_user_id,
         Role::Member,
-        vec![Permission::ViewBudget],
+        vec![GuestPermission::ViewBudget],
         None,
         ttl,
         now,
@@ -1129,8 +1139,42 @@ fn fm_32_guest_role_rename_and_guest_only_custom_permissions() {
         fx.owner_user_id,
         fx.member_id,
         Role::Guest,
-        vec![Permission::ViewBudget],
+        vec![GuestPermission::ViewBudget],
         now,
     );
     assert!(ok.is_ok());
+}
+
+#[test]
+fn fm_33_manage_loans_is_owner_and_member_only() {
+    for role in [Role::Owner, Role::Member] {
+        assert!(role.can(&[], FamilyMemberCapability::ManageLoans));
+        let actor = FamilyActor::new(MemberId::new_v4(), role, &[]);
+        assert_eq!(actor.require(FamilyMemberCapability::ManageLoans), Ok(()));
+    }
+    for (role, perms) in [
+        (Role::Child, &[] as &[GuestPermission]),
+        (Role::Guest, ALL_EIGHT_PERMS),
+    ] {
+        assert!(!role.can(perms, FamilyMemberCapability::ManageLoans));
+        let actor = FamilyActor::new(MemberId::new_v4(), role, perms);
+        assert_eq!(
+            actor.require(FamilyMemberCapability::ManageLoans),
+            Err(DomainError::InsufficientRole { role })
+        );
+    }
+}
+
+#[test]
+fn fm_34_manage_loans_implies_debt_read_access_and_guest_view_loans_is_read_only() {
+    let view_only: &[GuestPermission] = &[GuestPermission::ViewLoans];
+    for role in [Role::Owner, Role::Member, Role::Child, Role::Guest] {
+        for perms in [&[] as &[GuestPermission], view_only, ALL_EIGHT_PERMS] {
+            if role.can(perms, FamilyMemberCapability::ManageLoans) {
+                assert!(role.can_access_debt_features(perms), "{role:?} {perms:?}");
+            }
+        }
+    }
+    assert!(Role::Guest.can_access_debt_features(view_only));
+    assert!(!Role::Guest.can(view_only, FamilyMemberCapability::ManageLoans));
 }

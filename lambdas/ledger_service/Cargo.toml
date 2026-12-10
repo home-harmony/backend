@@ -12,6 +12,10 @@ path = "src/lib.rs"
 name = "ledger_service"
 path = "src/main.rs"
 
+[[bin]]
+name = "ledger_events"
+path = "src/bin/ledger_events.rs"
+
 [dependencies]
 domain = { path = "../../domain" }
 infrastructure = { path = "../../infrastructure" }
@@ -19,7 +23,9 @@ api = { path = "../../api" }
 
 # ── HTTP / Lambda ──────────────────────────────────────────────────────────────
 axum = { workspace = true }
+aws_lambda_events = { workspace = true, features = ["sqs"] }
 lambda_http = { workspace = true }
+lambda_runtime = { workspace = true }
 tower = { workspace = true }
 
 # ── Async runtime ──────────────────────────────────────────────────────────────
@@ -42,6 +48,8 @@ tracing-subscriber = { workspace = true }
 infrastructure = { path = "../../infrastructure", features = ["test-utils"] }
 anyhow = { workspace = true }
 rust_decimal_macros = { workspace = true }
+sqlx = { workspace = true }
+testcontainers-modules = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 
 [lints]

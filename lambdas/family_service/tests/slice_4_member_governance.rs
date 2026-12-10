@@ -11,7 +11,7 @@ use serde_json::json;
 use domain::{
     events::DomainEvent,
     family::FamilyRepository,
-    shared_kernel::{FamilyId, MemberId, Permission, Role, UserId},
+    shared_kernel::{FamilyId, GuestPermission, MemberId, Role, UserId},
 };
 use family_service::{AppState, build_router};
 use infrastructure::events::SpyPublisher;
@@ -45,7 +45,7 @@ async fn patch_role_changes_member_to_other_deduplicating_permissions_and_emits_
     assert_eq!(body["permissions"], json!(["view_budget", "view_reports"]));
     assert!(body["joined_at"].as_str().is_some());
 
-    let expected_perms = [Permission::ViewBudget, Permission::ViewReports];
+    let expected_perms = [GuestPermission::ViewBudget, GuestPermission::ViewReports];
     assert_role_changed_event(
         &spy.events().await,
         family_id,
@@ -559,7 +559,7 @@ fn assert_role_changed_event(
     expected_member_id: MemberId,
     expected_changed_by: MemberId,
     expected_roles: (Role, Role),
-    expected_perms: &[Permission],
+    expected_perms: &[GuestPermission],
 ) -> Result<()> {
     anyhow::ensure!(events.len() == 1, "expected 1 event, got {}", events.len());
     let DomainEvent::MemberRoleChanged {

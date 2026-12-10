@@ -32,6 +32,8 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+chrono = { workspace = true }
+rust_decimal = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 

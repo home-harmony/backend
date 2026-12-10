@@ -1,313 +1,495 @@
-//! `Money` — the core monetary value object.
+//! Generic float-free currency-tagged money (`ADR-0005`, `ADR-0006`, `ADR-0008`).
 //!
-//! # Rules (non-negotiable per AGENTS.md & ADR-0005)
-//!
-//! - Amount is **always** `rust_decimal::Decimal` — never `f64` or `f32`
-//! - Currency safety: arithmetic between two `Money` values requires matching currencies
-//! - Amount must be strictly zero or positive (`>= 0`), enforced at construction,
-//!   deserialization, subtraction, and multiplication. Signed balances belong to
-//!   `SignedMoney` / `AccountBalanceSnapshot`, not `Money`.
-//!
-//! # Examples
-//!
-//! ```
-//! use domain::shared_kernel::{CurrencyCode, Money};
-//! use rust_decimal_macros::dec;
-//!
-//! let price = Money::new(dec!(42.50), CurrencyCode::try_new("USD").unwrap()).unwrap();
-//! let tax   = Money::new(dec!(3.80),  CurrencyCode::try_new("USD").unwrap()).unwrap();
-//!
-//! let total = price.add(&tax).unwrap();
-//! assert_eq!(total.amount(), dec!(46.30));
-//! ```
+//! [`Money<S>`] enforces sign invariants at compile time via sealed marker types:
+//! - [`AnySign`] ([`SignedMoney`]): negative, zero, and positive amounts (account balances, snapshots, FX spread).
+//! - [`NonNegative`] ([`NonNegativeMoney`]): `>= 0` amounts (loan balances, payment portions, extra budget).
+//! - [`Positive`] ([`PositiveMoney`]): `> 0` amounts (ledger transaction legs, credit limits, loan principals/payments).
 
 use std::fmt;
+use std::marker::PhantomData;
 
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{currency_code::CurrencyCode, positive_money::PositiveMoney};
+use super::currency_code::CurrencyCode;
 use crate::errors::DomainError;
 
-/// A monetary amount with an associated currency.
-///
-/// Arithmetic is currency-safe and checked against overflow and negative invariants:
-/// adding USD to EUR returns `DomainError::CurrencyMismatch`, and negative or
-/// deserialized negative amounts return `DomainError::NegativeAmount`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "RawMoney")]
-pub struct Money {
-    /// The decimal amount. Uses `Decimal` for exact representation (no float rounding).
+mod sealed {
+    use rust_decimal::Decimal;
+
+    use crate::errors::DomainError;
+
+    pub trait MoneyConstraint {
+        fn validate(amount: Decimal) -> Result<(), DomainError>;
+    }
+}
+
+/// Marker permitting negative, zero, and positive monetary amounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AnySign;
+
+/// Marker enforcing non-negative (`>= 0`) monetary amounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NonNegative;
+
+/// Marker enforcing strictly positive (`> 0`) monetary amounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Positive;
+
+/// Float-free currency-tagged monetary value parameterized by compile-time sign constraint `S`.
+pub struct Money<S = AnySign> {
     amount: Decimal,
-    /// ISO 4217 currency code.
     currency: CurrencyCode,
+    _sign: PhantomData<S>,
+}
+
+/// Signed monetary amount (`< 0 | 0 | > 0`) for derived balances, snapshots, and FX spread.
+pub type SignedMoney = Money<AnySign>;
+
+/// Non-negative monetary amount (`>= 0`) for loan balances, payment splits, and budgets.
+pub type NonNegativeMoney = Money<NonNegative>;
+
+/// Strictly positive monetary amount (`> 0`) for transaction legs, credit limits, and loan principals.
+pub type PositiveMoney = Money<Positive>;
+
+#[derive(Serialize)]
+struct MoneyWireRef<'a> {
+    amount: Decimal,
+    currency: &'a CurrencyCode,
 }
 
 #[derive(Deserialize)]
-struct RawMoney {
+struct MoneyWire {
     amount: Decimal,
     currency: CurrencyCode,
 }
 
-impl Money {
-    /// Creates a new `Money` value.
-    ///
-    /// # Errors
-    /// Returns [`DomainError::NegativeAmount`] if `amount` is negative.
-    pub fn new(amount: Decimal, currency: CurrencyCode) -> Result<Self, DomainError> {
+impl sealed::MoneyConstraint for AnySign {
+    fn validate(_amount: Decimal) -> Result<(), DomainError> {
+        Ok(())
+    }
+}
+
+impl sealed::MoneyConstraint for NonNegative {
+    fn validate(amount: Decimal) -> Result<(), DomainError> {
         if amount < Decimal::ZERO {
             return Err(DomainError::NegativeAmount { amount });
         }
-        Ok(Self { amount, currency })
+        Ok(())
     }
+}
 
-    /// Creates `Money` from a raw string amount and currency code string.
-    /// Convenience constructor for tests and migrations.
-    pub fn from_str_parts(amount: &str, currency: &str) -> Result<Self, DomainError> {
-        let amount: Decimal = amount
-            .parse()
-            .map_err(|_| DomainError::InvariantViolation {
-                message: "Invalid decimal amount format".to_string(),
-            })?;
-        let currency = CurrencyCode::try_new(currency)?;
-        Self::new(amount, currency)
+impl sealed::MoneyConstraint for Positive {
+    fn validate(amount: Decimal) -> Result<(), DomainError> {
+        if amount <= Decimal::ZERO {
+            return Err(DomainError::NonPositiveAmount { amount });
+        }
+        Ok(())
     }
+}
 
-    /// Returns a zero-value `Money` in the given currency.
-    pub fn zero(currency: CurrencyCode) -> Self {
+impl<S> Money<S> {
+    const fn from_parts(amount: Decimal, currency: CurrencyCode) -> Self {
         Self {
-            amount: Decimal::ZERO,
+            amount,
             currency,
+            _sign: PhantomData,
         }
     }
 
-    pub(crate) fn from_positive(positive: &PositiveMoney) -> Self {
-        Self {
-            amount: positive.amount(),
-            currency: positive.currency().clone(),
-        }
-    }
-
-    /// The decimal amount.
-    pub fn amount(&self) -> Decimal {
+    /// Returns the exact decimal amount.
+    #[must_use]
+    pub const fn amount(&self) -> Decimal {
         self.amount
     }
 
-    /// The ISO 4217 currency code.
-    pub fn currency(&self) -> &CurrencyCode {
+    /// Returns the ISO 4217 currency code.
+    #[must_use]
+    pub const fn currency(&self) -> &CurrencyCode {
         &self.currency
     }
 
-    /// Returns `true` if the amount is exactly zero.
+    /// Returns `true` when the amount equals zero.
+    #[must_use]
     pub fn is_zero(&self) -> bool {
         self.amount == Decimal::ZERO
     }
 
-    /// Adds two `Money` values. Currencies must match.
-    pub fn add(&self, other: &Self) -> Result<Self, DomainError> {
-        self.assert_same_currency(other)?;
-        let amount =
-            self.amount
-                .checked_add(other.amount)
-                .ok_or(DomainError::ArithmeticOverflow {
-                    operation: "money addition",
-                })?;
-        Ok(Self {
-            amount,
-            currency: self.currency.clone(),
-        })
+    /// Returns `true` when the amount is strictly negative.
+    #[must_use]
+    pub fn is_negative(&self) -> bool {
+        self.amount < Decimal::ZERO
     }
 
-    /// Subtracts `other` from `self`. Currencies must match.
-    ///
-    /// # Errors
-    /// Returns [`DomainError::CurrencyMismatch`] if currencies differ,
-    /// [`DomainError::ArithmeticOverflow`] on decimal overflow, or
-    /// [`DomainError::NegativeAmount`] if `self.amount < other.amount`.
+    /// Returns `true` when the amount is strictly positive.
+    #[must_use]
+    pub fn is_positive(&self) -> bool {
+        self.amount > Decimal::ZERO
+    }
+
+    fn assert_same_currency<R>(&self, other: &Money<R>) -> Result<(), DomainError> {
+        if self.currency != other.currency {
+            return Err(DomainError::CurrencyMismatch {
+                expected: self.currency.clone(),
+                actual: other.currency.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn checked_add_amount<R>(
+        &self,
+        other: &Money<R>,
+        operation: &'static str,
+    ) -> Result<Decimal, DomainError> {
+        self.assert_same_currency(other)?;
+        self.amount
+            .checked_add(other.amount)
+            .ok_or(DomainError::ArithmeticOverflow { operation })
+    }
+}
+
+impl Money<AnySign> {
+    /// Creates a signed monetary amount from any `Decimal` and currency.
+    #[must_use]
+    pub const fn new(amount: Decimal, currency: CurrencyCode) -> Self {
+        Self::from_parts(amount, currency)
+    }
+
+    /// Creates a zero-value `SignedMoney` in the given currency.
+    #[must_use]
+    pub const fn zero(currency: CurrencyCode) -> Self {
+        Self::from_parts(Decimal::ZERO, currency)
+    }
+
+    /// Adds two `SignedMoney` values, enforcing matching currencies and overflow checks.
+    pub fn add(&self, other: &Self) -> Result<Self, DomainError> {
+        let amount = self.checked_add_amount(other, "signed money addition")?;
+        Ok(Self::from_parts(amount, self.currency.clone()))
+    }
+
+    /// Subtracts `other` from `self`, enforcing matching currencies and overflow checks.
     pub fn sub(&self, other: &Self) -> Result<Self, DomainError> {
         self.assert_same_currency(other)?;
         let amount =
             self.amount
                 .checked_sub(other.amount)
                 .ok_or(DomainError::ArithmeticOverflow {
-                    operation: "money subtraction",
+                    operation: "signed money subtraction",
+                })?;
+        Ok(Self::from_parts(amount, self.currency.clone()))
+    }
+
+    /// Negates this `SignedMoney` amount (`-amount`).
+    pub fn negate(&self) -> Result<Self, DomainError> {
+        let amount = self.amount.checked_mul(Decimal::NEGATIVE_ONE).ok_or(
+            DomainError::ArithmeticOverflow {
+                operation: "signed money negation",
+            },
+        )?;
+        Ok(Self::from_parts(amount, self.currency.clone()))
+    }
+}
+
+impl Money<NonNegative> {
+    /// Creates a `NonNegativeMoney`, rejecting negative amounts.
+    pub fn new(amount: Decimal, currency: CurrencyCode) -> Result<Self, DomainError> {
+        <NonNegative as sealed::MoneyConstraint>::validate(amount)?;
+        Ok(Self::from_parts(amount, currency))
+    }
+
+    /// Creates a zero-value `NonNegativeMoney` in the given currency.
+    #[must_use]
+    pub const fn zero(currency: CurrencyCode) -> Self {
+        Self::from_parts(Decimal::ZERO, currency)
+    }
+
+    /// Adds two `NonNegativeMoney` values, enforcing matching currencies and overflow checks.
+    pub fn add(&self, other: &Self) -> Result<Self, DomainError> {
+        let amount = self.checked_add_amount(other, "non-negative money addition")?;
+        Ok(Self::from_parts(amount, self.currency.clone()))
+    }
+
+    /// Adds a `PositiveMoney` to this `NonNegativeMoney`, yielding a `PositiveMoney`.
+    pub fn add_positive(&self, other: &PositiveMoney) -> Result<PositiveMoney, DomainError> {
+        let amount = self.checked_add_amount(other, "non-negative money addition")?;
+        Ok(PositiveMoney::from_parts(amount, self.currency.clone()))
+    }
+
+    /// Subtracts `other` from `self`, rejecting currency mismatch, overflow, or negative result.
+    pub fn checked_sub(&self, other: &Self) -> Result<Self, DomainError> {
+        self.assert_same_currency(other)?;
+        let amount =
+            self.amount
+                .checked_sub(other.amount)
+                .ok_or(DomainError::ArithmeticOverflow {
+                    operation: "non-negative money subtraction",
                 })?;
         Self::new(amount, self.currency.clone())
     }
 
-    /// Multiplies the amount by a non-negative scalar factor (e.g., for interest calculations).
-    ///
-    /// # Errors
-    /// Returns [`DomainError::NegativeAmount`] if `factor < 0`, or
-    /// [`DomainError::ArithmeticOverflow`] on decimal overflow.
-    pub fn multiply(&self, factor: Decimal) -> Result<Self, DomainError> {
-        if factor < Decimal::ZERO {
-            return Err(DomainError::NegativeAmount { amount: factor });
-        }
-        let amount = self
-            .amount
-            .checked_mul(factor)
-            .ok_or(DomainError::ArithmeticOverflow {
-                operation: "money multiplication",
-            })?;
-        Self::new(amount, self.currency.clone())
-    }
-
-    fn assert_same_currency(&self, other: &Self) -> Result<(), DomainError> {
-        if self.currency != other.currency {
-            Err(DomainError::CurrencyMismatch {
-                expected: self.currency.clone(),
-                actual: other.currency.clone(),
-            })
-        } else {
-            Ok(())
-        }
+    /// Widens this `NonNegativeMoney` into `SignedMoney`.
+    #[must_use]
+    pub fn into_signed(self) -> SignedMoney {
+        SignedMoney::from_parts(self.amount, self.currency)
     }
 }
 
-impl TryFrom<RawMoney> for Money {
-    type Error = DomainError;
+impl Money<Positive> {
+    /// Creates a `PositiveMoney`, rejecting zero and negative amounts.
+    pub fn new(amount: Decimal, currency: CurrencyCode) -> Result<Self, DomainError> {
+        <Positive as sealed::MoneyConstraint>::validate(amount)?;
+        Ok(Self::from_parts(amount, currency))
+    }
 
-    fn try_from(raw: RawMoney) -> Result<Self, Self::Error> {
-        Self::new(raw.amount, raw.currency)
+    /// Adds two `PositiveMoney` values, enforcing matching currencies and overflow checks.
+    pub fn add(&self, other: &Self) -> Result<Self, DomainError> {
+        let amount = self.checked_add_amount(other, "positive money addition")?;
+        Ok(Self::from_parts(amount, self.currency.clone()))
+    }
+
+    /// Widens this `PositiveMoney` into `NonNegativeMoney`.
+    #[must_use]
+    pub fn into_non_negative(self) -> NonNegativeMoney {
+        NonNegativeMoney::from_parts(self.amount, self.currency)
+    }
+
+    /// Widens this `PositiveMoney` into `SignedMoney`.
+    #[must_use]
+    pub fn into_signed(self) -> SignedMoney {
+        SignedMoney::from_parts(self.amount, self.currency)
     }
 }
 
-impl fmt::Display for Money {
+impl<S> Clone for Money<S> {
+    fn clone(&self) -> Self {
+        Self::from_parts(self.amount, self.currency.clone())
+    }
+}
+
+impl<S> fmt::Debug for Money<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Money")
+            .field("amount", &self.amount)
+            .field("currency", &self.currency)
+            .finish()
+    }
+}
+
+impl<S> fmt::Display for Money<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {}", self.amount, self.currency)
+    }
+}
+
+impl<L, R> PartialEq<Money<R>> for Money<L> {
+    fn eq(&self, other: &Money<R>) -> bool {
+        self.amount == other.amount && self.currency == other.currency
+    }
+}
+
+impl<S> Eq for Money<S> {}
+
+impl<S> Serialize for Money<S> {
+    fn serialize<Ser: Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
+        MoneyWireRef {
+            amount: self.amount,
+            currency: &self.currency,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de, S: sealed::MoneyConstraint> Deserialize<'de> for Money<S> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = MoneyWire::deserialize(deserializer)?;
+        S::validate(wire.amount).map_err(serde::de::Error::custom)?;
+        Ok(Self::from_parts(wire.amount, wire.currency))
+    }
+}
+
+impl From<PositiveMoney> for NonNegativeMoney {
+    fn from(value: PositiveMoney) -> Self {
+        value.into_non_negative()
+    }
+}
+
+impl From<PositiveMoney> for SignedMoney {
+    fn from(value: PositiveMoney) -> Self {
+        value.into_signed()
+    }
+}
+
+impl From<NonNegativeMoney> for SignedMoney {
+    fn from(value: NonNegativeMoney) -> Self {
+        value.into_signed()
+    }
+}
+
+impl TryFrom<SignedMoney> for NonNegativeMoney {
+    type Error = DomainError;
+
+    fn try_from(value: SignedMoney) -> Result<Self, Self::Error> {
+        Self::new(value.amount, value.currency)
+    }
+}
+
+impl TryFrom<SignedMoney> for PositiveMoney {
+    type Error = DomainError;
+
+    fn try_from(value: SignedMoney) -> Result<Self, Self::Error> {
+        Self::new(value.amount, value.currency)
+    }
+}
+
+impl TryFrom<NonNegativeMoney> for PositiveMoney {
+    type Error = DomainError;
+
+    fn try_from(value: NonNegativeMoney) -> Result<Self, Self::Error> {
+        Self::new(value.amount, value.currency)
     }
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
 #[cfg(test)]
 mod tests {
-    use super::*;
     use rust_decimal_macros::dec;
 
-    #[test]
-    fn test_money_creation_valid() {
-        let usd = CurrencyCode::try_new("USD").unwrap();
-        let money = Money::new(dec!(100.50), usd.clone()).unwrap();
-        assert_eq!(money.amount(), dec!(100.50));
-        assert_eq!(money.currency(), &usd);
+    use super::*;
+
+    fn eur() -> CurrencyCode {
+        CurrencyCode::try_new("EUR").unwrap()
+    }
+
+    fn usd() -> CurrencyCode {
+        CurrencyCode::try_new("USD").unwrap()
     }
 
     #[test]
-    fn test_money_creation_negative_fails() {
-        let usd = CurrencyCode::try_new("USD").unwrap();
-        let err = Money::new(dec!(-10.00), usd).unwrap_err();
-        assert!(matches!(err, DomainError::NegativeAmount { .. }));
-    }
+    fn non_negative_money_accepts_zero_and_positive_and_rejects_negative() {
+        let zero = NonNegativeMoney::zero(eur());
+        assert!(zero.is_zero());
+        assert!(!zero.is_negative());
+        assert!(!zero.is_positive());
 
-    #[test]
-    fn test_money_add_same_currency() {
-        let usd = CurrencyCode::try_new("USD").unwrap();
-        let a = Money::new(dec!(10.00), usd.clone()).unwrap();
-        let b = Money::new(dec!(20.50), usd).unwrap();
-        let sum = a.add(&b).unwrap();
-        assert_eq!(sum.amount(), dec!(30.50));
-    }
+        let exact_zero = NonNegativeMoney::new(dec!(0.00), eur()).unwrap();
+        assert_eq!(exact_zero, zero);
 
-    #[test]
-    fn test_money_add_different_currency_fails() {
-        let usd = CurrencyCode::try_new("USD").unwrap();
-        let eur = CurrencyCode::try_new("EUR").unwrap();
-        let a = Money::new(dec!(10.00), usd).unwrap();
-        let b = Money::new(dec!(20.50), eur).unwrap();
-        let err = a.add(&b).unwrap_err();
-        assert!(matches!(err, DomainError::CurrencyMismatch { .. }));
-    }
+        let pos = NonNegativeMoney::new(dec!(125.50), eur()).unwrap();
+        assert!(pos.is_positive());
+        assert_eq!(pos.amount(), dec!(125.50));
+        assert_eq!(pos.currency(), &eur());
 
-    #[test]
-    fn zero_is_allowed() {
-        let usd = CurrencyCode::try_new("USD").unwrap();
-        let m = Money::new(dec!(0), usd).unwrap();
-        assert!(m.is_zero());
-    }
-
-    #[test]
-    fn subtraction_valid_and_below_zero_returns_negative_amount_error() {
-        let usd = CurrencyCode::try_new("USD").unwrap();
-        let high = Money::new(dec!(50.00), usd.clone()).unwrap();
-        let low = Money::new(dec!(20.00), usd.clone()).unwrap();
-        assert_eq!(high.sub(&low).unwrap().amount(), dec!(30.00));
-
-        let balance = Money::new(dec!(5.00), usd.clone()).unwrap();
-        let charge = Money::new(dec!(10.00), usd).unwrap();
-        let err = balance.sub(&charge).unwrap_err();
-        assert!(matches!(err, DomainError::NegativeAmount { .. }));
-    }
-
-    #[test]
-    fn multiply_by_scalar_enforces_non_negative_factor() {
-        let usd = CurrencyCode::try_new("USD").unwrap();
-        let principal = Money::new(dec!(1000.00), usd.clone()).unwrap();
-        let with_interest = principal.multiply(dec!(1.05)).unwrap();
-        assert_eq!(with_interest.amount(), dec!(1050.00));
-
-        let zero_scaled = Money::zero(usd).multiply(dec!(-1)).unwrap_err();
-        assert!(matches!(zero_scaled, DomainError::NegativeAmount { .. }));
-
-        let neg_scaled = principal.multiply(dec!(-0.5)).unwrap_err();
-        assert!(matches!(neg_scaled, DomainError::NegativeAmount { .. }));
-    }
-
-    #[test]
-    fn arithmetic_overflow_returns_domain_error() {
-        let usd = CurrencyCode::try_new("USD").unwrap();
-        let max_money = Money::new(Decimal::MAX, usd.clone()).unwrap();
-        let one = Money::new(dec!(1), usd).unwrap();
-
-        let add_err = max_money.add(&one).unwrap_err();
-        assert!(matches!(
-            add_err,
-            DomainError::ArithmeticOverflow {
-                operation: "money addition"
+        let err = NonNegativeMoney::new(dec!(-0.01), eur()).unwrap_err();
+        assert_eq!(
+            err,
+            DomainError::NegativeAmount {
+                amount: dec!(-0.01)
             }
+        );
+    }
+
+    #[test]
+    fn non_negative_money_checked_arithmetic_enforces_currency_bounds_and_overflow() {
+        let a = NonNegativeMoney::new(dec!(100.00), eur()).unwrap();
+        let b = NonNegativeMoney::new(dec!(40.00), eur()).unwrap();
+        let p = PositiveMoney::new(dec!(10.00), eur()).unwrap();
+
+        assert_eq!(
+            a.add(&b).unwrap(),
+            NonNegativeMoney::new(dec!(140.00), eur()).unwrap()
+        );
+        assert_eq!(
+            a.add_positive(&p).unwrap(),
+            PositiveMoney::new(dec!(110.00), eur()).unwrap()
+        );
+        assert_eq!(
+            a.checked_sub(&b).unwrap(),
+            NonNegativeMoney::new(dec!(60.00), eur()).unwrap()
+        );
+        assert_eq!(a.checked_sub(&a).unwrap(), NonNegativeMoney::zero(eur()));
+
+        assert_eq!(
+            b.checked_sub(&a),
+            Err(DomainError::NegativeAmount {
+                amount: dec!(-60.00)
+            })
+        );
+        assert!(matches!(
+            a.add(&NonNegativeMoney::new(dec!(1.00), usd()).unwrap()),
+            Err(DomainError::CurrencyMismatch { .. })
         ));
-
-        let mul_err = max_money.multiply(dec!(2)).unwrap_err();
         assert!(matches!(
-            mul_err,
-            DomainError::ArithmeticOverflow {
-                operation: "money multiplication"
-            }
+            a.checked_sub(&NonNegativeMoney::new(dec!(1.00), usd()).unwrap()),
+            Err(DomainError::CurrencyMismatch { .. })
+        ));
+        assert!(matches!(
+            NonNegativeMoney::new(Decimal::MAX, eur())
+                .unwrap()
+                .add(&NonNegativeMoney::new(dec!(1), eur()).unwrap()),
+            Err(DomainError::ArithmeticOverflow { .. })
         ));
     }
 
     #[test]
-    fn serde_round_trips_and_rejects_negative_or_invalid_currency() {
-        let usd = CurrencyCode::try_new("USD").unwrap();
-        let money = Money::new(dec!(42.50), usd).unwrap();
-        let json = serde_json::to_string(&money).unwrap();
-        assert_eq!(json, r#"{"amount":"42.50","currency":"USD"}"#);
+    fn widening_narrowing_and_cross_sign_equality_preserve_values() {
+        let pos = PositiveMoney::new(dec!(10.00), usd()).unwrap();
+        let non_neg = NonNegativeMoney::from(pos.clone());
+        let signed = SignedMoney::from(non_neg.clone());
 
-        let parsed: Money = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, money);
+        assert_eq!(pos, non_neg);
+        assert_eq!(non_neg, signed);
+        assert_eq!(pos, signed);
+        assert_eq!(SignedMoney::from(pos.clone()), signed);
 
-        assert!(serde_json::from_str::<Money>(r#"{"amount":"-10.00","currency":"USD"}"#).is_err());
-        assert!(serde_json::from_str::<Money>(r#"{"amount":"10.00","currency":"usd"}"#).is_err());
+        assert_eq!(NonNegativeMoney::try_from(signed.clone()).unwrap(), non_neg);
+        assert_eq!(PositiveMoney::try_from(non_neg).unwrap(), pos);
+        assert_eq!(PositiveMoney::try_from(signed).unwrap(), pos);
+
+        let zero = NonNegativeMoney::zero(usd());
+        assert_eq!(
+            PositiveMoney::try_from(zero),
+            Err(DomainError::NonPositiveAmount {
+                amount: Decimal::ZERO
+            })
+        );
+
+        let neg = SignedMoney::new(dec!(-5.00), usd());
+        assert_eq!(
+            NonNegativeMoney::try_from(neg.clone()),
+            Err(DomainError::NegativeAmount {
+                amount: dec!(-5.00)
+            })
+        );
+        assert_eq!(
+            PositiveMoney::try_from(neg),
+            Err(DomainError::NonPositiveAmount {
+                amount: dec!(-5.00)
+            })
+        );
     }
 
     #[test]
-    fn display_format() {
-        let usd = CurrencyCode::try_new("USD").unwrap();
-        let m = Money::new(dec!(42.50), usd).unwrap();
-        assert_eq!(m.to_string(), "42.50 USD");
-    }
+    fn serde_wire_format_is_unchanged_and_validates_sign_constraint() {
+        let non_neg = NonNegativeMoney::new(dec!(0.00), eur()).unwrap();
+        let json = serde_json::to_value(&non_neg).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "amount": "0.00", "currency": "EUR" })
+        );
 
-    #[test]
-    fn from_str_parts() {
-        let m = Money::from_str_parts("123.45", "MDL").unwrap();
-        assert_eq!(m.amount(), dec!(123.45));
-        assert_eq!(m.currency().as_str(), "MDL");
-    }
+        let round_tripped: NonNegativeMoney = serde_json::from_value(json).unwrap();
+        assert_eq!(round_tripped, non_neg);
 
-    #[test]
-    fn zero_constructor() {
-        let m = Money::zero(CurrencyCode::try_new("EUR").unwrap());
-        assert!(m.is_zero());
-        assert_eq!(m.currency().as_str(), "EUR");
+        assert!(
+            serde_json::from_str::<NonNegativeMoney>(r#"{"amount":"-1.00","currency":"EUR"}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<PositiveMoney>(r#"{"amount":"0.00","currency":"EUR"}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<SignedMoney>(r#"{"amount":"-1.00","currency":"EUR"}"#).is_ok()
+        );
     }
 }

@@ -4,23 +4,31 @@
 //! of the `domain` crate (module moves, per-context event enums) cannot change what is published.
 //! Not a behaviour spec: it carries no `AC-`/`LD-` rule IDs on purpose.
 
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use domain::{
     accounts::AccountKind,
+    debt::{LoanKindName, LoanName},
     events::DomainEvent,
     family::{FamilyName, InviteTokenHash},
     ledger::TransactionKind,
     shared_kernel::{
-        AccountId, CategoryId, CurrencyCode, FamilyId, InviteId, InviteTokenId, MemberId,
-        PositiveMoney, Role, SignedMoney, SnapshotId, TransactionId, UserId, YearMonth,
+        AccountId, CategoryId, CurrencyCode, FamilyId, InviteId, InviteTokenId, LoanId, LoanKindId,
+        LoanPaymentId, MemberId, NonNegativeMoney, PositiveMoney, Role, SignedMoney, SnapshotId,
+        TransactionId, UserId, YearMonth,
     },
 };
 
-fn id(n: u128) -> Uuid {
-    Uuid::from_u128(n)
+/// Fixture UUID carrying version 4 (and the RFC 9562 variant), so it survives checked parsing.
+fn v4(n: u128) -> Uuid {
+    Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 | n)
+}
+
+/// Fixture UUID carrying version 7 (and the RFC 9562 variant), so it survives checked parsing.
+fn v7(n: u128) -> Uuid {
+    Uuid::from_u128(0x0000_0000_0000_7000_8000_0000_0000_0000 | n)
 }
 
 fn at() -> DateTime<Utc> {
@@ -38,18 +46,24 @@ fn money(whole: i64) -> PositiveMoney {
         .unwrap_or_else(|_| panic!("money"))
 }
 
+fn non_neg(whole: i64) -> NonNegativeMoney {
+    NonNegativeMoney::new(rust_decimal::Decimal::new(whole * 100, 2), usd())
+        .unwrap_or_else(|_| panic!("non_neg"))
+}
+
 fn family() -> FamilyId {
-    FamilyId::from_uuid(id(1))
+    FamilyId::from_uuid_unchecked(v4(1))
 }
 
 fn member() -> MemberId {
-    MemberId::from_uuid(id(2))
+    MemberId::from_uuid_unchecked(v4(2))
 }
 
 fn samples() -> Vec<(&'static str, DomainEvent)> {
     let mut all = family_events();
     all.extend(account_events());
     all.extend(ledger_events());
+    all.extend(debt_events());
     all
 }
 
@@ -68,8 +82,12 @@ fn family_events() -> Vec<(&'static str, DomainEvent)> {
             "MemberInvited",
             DomainEvent::MemberInvited {
                 family_id: family(),
-                invite_id: InviteId::from_uuid(id(3)),
-                invite_token_hash: InviteTokenHash::from_token_id(InviteTokenId::from_uuid(id(4))),
+                invite_id: InviteId::from_uuid_unchecked(v4(3)),
+                // Only the hash is on the wire, so the token keeps the value the pinned hash
+                // was computed from.
+                invite_token_hash: InviteTokenHash::from_token_id(
+                    InviteTokenId::from_uuid_unchecked(Uuid::from_u128(4)),
+                ),
                 role: Role::Member,
                 permissions: vec![],
                 created_by: member(),
@@ -81,7 +99,7 @@ fn family_events() -> Vec<(&'static str, DomainEvent)> {
             DomainEvent::MemberJoined {
                 family_id: family(),
                 member_id: member(),
-                user_id: UserId::from_uuid(id(5)),
+                user_id: UserId::from_uuid_unchecked(v4(5)),
                 role: Role::Member,
                 occurred_at: at(),
             },
@@ -116,7 +134,7 @@ fn account_events() -> Vec<(&'static str, DomainEvent)> {
             "AccountRegistered",
             DomainEvent::AccountRegistered {
                 family_id: family(),
-                account_id: AccountId::from_uuid(id(6)),
+                account_id: AccountId::from_uuid_unchecked(v4(6)),
                 owner_member_id: member(),
                 kind: AccountKind::BankAccount,
                 currency: usd(),
@@ -127,8 +145,8 @@ fn account_events() -> Vec<(&'static str, DomainEvent)> {
             "AccountBalanceSnapshotted",
             DomainEvent::AccountBalanceSnapshotted {
                 family_id: family(),
-                account_id: AccountId::from_uuid(id(6)),
-                snapshot_id: SnapshotId::from_uuid(id(7)),
+                account_id: AccountId::from_uuid_unchecked(v4(6)),
+                snapshot_id: SnapshotId::from_uuid_unchecked(v7(7)),
                 year_month: YearMonth::from_ym(2026, 10).unwrap_or_else(|_| panic!("ym")),
                 closing_balance: SignedMoney::zero(usd()),
                 as_of: at(),
@@ -144,14 +162,14 @@ fn ledger_events() -> Vec<(&'static str, DomainEvent)> {
             "TransactionRecorded",
             DomainEvent::TransactionRecorded {
                 family_id: family(),
-                transaction_id: TransactionId::from_uuid(id(8)),
+                transaction_id: TransactionId::from_uuid_unchecked(v7(8)),
                 recorded_by: member(),
                 kind: TransactionKind::Expense,
                 amount: money(25),
                 destination_amount: None,
-                source_account_id: Some(AccountId::from_uuid(id(6))),
+                source_account_id: Some(AccountId::from_uuid_unchecked(v4(6))),
                 destination_account_id: None,
-                category_id: Some(CategoryId::from_uuid(id(9))),
+                category_id: Some(CategoryId::from_uuid_unchecked(v4(9))),
                 amendment_of_id: None,
                 occurred_at: at(),
             },
@@ -160,13 +178,13 @@ fn ledger_events() -> Vec<(&'static str, DomainEvent)> {
             "TransactionReversed",
             DomainEvent::TransactionReversed {
                 family_id: family(),
-                reversal_transaction_id: TransactionId::from_uuid(id(10)),
-                corrected_transaction_id: TransactionId::from_uuid(id(11)),
-                amendment_of_id: TransactionId::from_uuid(id(8)),
+                reversal_transaction_id: TransactionId::from_uuid_unchecked(v7(10)),
+                corrected_transaction_id: TransactionId::from_uuid_unchecked(v7(11)),
+                amendment_of_id: TransactionId::from_uuid_unchecked(v7(8)),
                 original_kind: TransactionKind::Expense,
                 category_id: None,
                 source_account_id: None,
-                destination_account_id: Some(AccountId::from_uuid(id(6))),
+                destination_account_id: Some(AccountId::from_uuid_unchecked(v4(6))),
                 amount: money(25),
                 destination_amount: None,
                 original_occurred_at: at(),
@@ -179,12 +197,12 @@ fn ledger_events() -> Vec<(&'static str, DomainEvent)> {
             "TransactionDeleted",
             DomainEvent::TransactionDeleted {
                 family_id: family(),
-                transaction_id: TransactionId::from_uuid(id(8)),
+                transaction_id: TransactionId::from_uuid_unchecked(v7(8)),
                 kind: TransactionKind::Expense,
                 amount: money(25),
                 destination_amount: None,
                 category_id: None,
-                source_account_id: Some(AccountId::from_uuid(id(6))),
+                source_account_id: Some(AccountId::from_uuid_unchecked(v4(6))),
                 destination_account_id: None,
                 original_occurred_at: at(),
                 deleted_by: member(),
@@ -194,10 +212,105 @@ fn ledger_events() -> Vec<(&'static str, DomainEvent)> {
     ]
 }
 
-const F: &str = "00000000-0000-0000-0000-000000000001";
-const M: &str = "00000000-0000-0000-0000-000000000002";
-const A: &str = "00000000-0000-0000-0000-000000000006";
-const T8: &str = "00000000-0000-0000-0000-000000000008";
+fn debt_events() -> Vec<(&'static str, DomainEvent)> {
+    let loan_kind_id = LoanKindId::from_uuid_unchecked(v4(12));
+    let loan_id = LoanId::from_uuid_unchecked(v4(13));
+    let payment_id = LoanPaymentId::from_uuid_unchecked(v7(14));
+    let account_id = AccountId::from_uuid_unchecked(v4(6));
+    let loan_name = LoanName::try_new("Mortgage").unwrap_or_else(|_| panic!("loan_name"));
+    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap_or_else(|| panic!("paid_at"));
+    vec![
+        (
+            "LoanKindCreated",
+            DomainEvent::LoanKindCreated {
+                family_id: family(),
+                loan_kind_id,
+                code: "custom_0123456789ab".to_owned(),
+                name: LoanKindName::try_new("Credit Prima Casa").unwrap_or_else(|_| panic!("kind")),
+                occurred_at: at(),
+            },
+        ),
+        (
+            "LoanRegistered",
+            DomainEvent::LoanRegistered {
+                family_id: family(),
+                loan_id,
+                name: loan_name.clone(),
+                loan_kind_id,
+                principal: money(10000),
+                occurred_at: at(),
+            },
+        ),
+        (
+            "LoanPaymentRecorded",
+            DomainEvent::LoanPaymentRecorded {
+                family_id: family(),
+                loan_id,
+                loan_name,
+                payment_id,
+                recorded_by: member(),
+                source_account_id: account_id,
+                destination_account_id: None,
+                paid_at,
+                amount: money(250),
+                principal_portion: non_neg(200),
+                interest_portion: non_neg(50),
+                remaining_balance: non_neg(9800),
+                occurred_at: at(),
+            },
+        ),
+        (
+            "LoanPaymentLedgerized",
+            DomainEvent::LoanPaymentLedgerized {
+                family_id: family(),
+                payment_id,
+                transaction_id: TransactionId::from_uuid_unchecked(v7(8)),
+                occurred_at: at(),
+            },
+        ),
+        (
+            "LoanPaidOff",
+            DomainEvent::LoanPaidOff {
+                family_id: family(),
+                loan_id,
+                occurred_at: at(),
+            },
+        ),
+        (
+            "LoanPaymentReversed",
+            DomainEvent::LoanPaymentReversed {
+                family_id: family(),
+                loan_id,
+                payment_id,
+                source_account_id: account_id,
+                amount: money(250),
+                principal_portion: non_neg(200),
+                reversed_by: member(),
+                occurred_at: at(),
+            },
+        ),
+        (
+            "LoanPaymentReversalLedgerized",
+            DomainEvent::LoanPaymentReversalLedgerized {
+                family_id: family(),
+                payment_id,
+                reversal_transaction_id: TransactionId::from_uuid_unchecked(v7(15)),
+                amendment_of_id: TransactionId::from_uuid_unchecked(v7(8)),
+                source_account_id: None,
+                destination_account_id: Some(account_id),
+                amount: money(250),
+                original_occurred_at: at(),
+                reversed_by: member(),
+                occurred_at: at(),
+            },
+        ),
+    ]
+}
+
+const F: &str = "00000000-0000-4000-8000-000000000001";
+const M: &str = "00000000-0000-4000-8000-000000000002";
+const A: &str = "00000000-0000-4000-8000-000000000006";
+const T8: &str = "00000000-0000-7000-8000-000000000008";
 const AT: &str = "2026-11-05T10:30:00Z";
 
 fn golden_family(name: &str) -> Option<Value> {
@@ -208,13 +321,13 @@ fn golden_family(name: &str) -> Option<Value> {
         }),
         "MemberInvited" => json!({
             "event_type": "member_invited", "family_id": F, "created_by": M,
-            "invite_id": "00000000-0000-0000-0000-000000000003",
+            "invite_id": "00000000-0000-4000-8000-000000000003",
             "invite_token_hash": "ca55ceea2bd0618bfde6675690a3dc40b6b9311064e2772f89b60492ca0ee60c",
             "role": "member", "permissions": [], "occurred_at": AT,
         }),
         "MemberJoined" => json!({
             "event_type": "member_joined", "family_id": F, "member_id": M,
-            "user_id": "00000000-0000-0000-0000-000000000005", "role": "member", "occurred_at": AT,
+            "user_id": "00000000-0000-4000-8000-000000000005", "role": "member", "occurred_at": AT,
         }),
         "MemberRoleChanged" => json!({
             "event_type": "member_role_changed", "family_id": F, "member_id": M,
@@ -237,7 +350,7 @@ fn golden_accounts(name: &str) -> Option<Value> {
         }),
         "AccountBalanceSnapshotted" => json!({
             "event_type": "account_balance_snapshotted", "family_id": F, "account_id": A,
-            "snapshot_id": "00000000-0000-0000-0000-000000000007", "year_month": "2026-10",
+            "snapshot_id": "00000000-0000-7000-8000-000000000007", "year_month": "2026-10",
             "closing_balance": { "amount": "0", "currency": "USD" },
             "as_of": AT, "occurred_at": AT,
         }),
@@ -252,13 +365,13 @@ fn golden_ledger(name: &str) -> Option<Value> {
             "event_type": "transaction_recorded", "family_id": F, "transaction_id": T8,
             "recorded_by": M, "kind": "expense", "amount": amount, "destination_amount": null,
             "source_account_id": A, "destination_account_id": null,
-            "category_id": "00000000-0000-0000-0000-000000000009",
+            "category_id": "00000000-0000-4000-8000-000000000009",
             "amendment_of_id": null, "occurred_at": AT,
         }),
         "TransactionReversed" => json!({
             "event_type": "transaction_reversed", "family_id": F,
-            "reversal_transaction_id": "00000000-0000-0000-0000-00000000000a",
-            "corrected_transaction_id": "00000000-0000-0000-0000-00000000000b",
+            "reversal_transaction_id": "00000000-0000-7000-8000-00000000000a",
+            "corrected_transaction_id": "00000000-0000-7000-8000-00000000000b",
             "amendment_of_id": T8, "original_kind": "expense", "category_id": null,
             "source_account_id": null, "destination_account_id": A,
             "amount": amount, "destination_amount": null,
@@ -275,10 +388,60 @@ fn golden_ledger(name: &str) -> Option<Value> {
     })
 }
 
+fn golden_debt(name: &str) -> Option<Value> {
+    let lk = "00000000-0000-4000-8000-00000000000c";
+    let l = "00000000-0000-4000-8000-00000000000d";
+    let p = "00000000-0000-7000-8000-00000000000e";
+    let r = "00000000-0000-7000-8000-00000000000f";
+    let amt250 = json!({ "amount": "250.00", "currency": "USD" });
+    Some(match name {
+        "LoanKindCreated" => json!({
+            "event_type": "loan_kind_created", "family_id": F, "loan_kind_id": lk,
+            "code": "custom_0123456789ab", "name": "Credit Prima Casa", "occurred_at": AT,
+        }),
+        "LoanRegistered" => json!({
+            "event_type": "loan_registered", "family_id": F, "loan_id": l,
+            "name": "Mortgage", "loan_kind_id": lk,
+            "principal": { "amount": "10000.00", "currency": "USD" }, "occurred_at": AT,
+        }),
+        "LoanPaymentRecorded" => json!({
+            "event_type": "loan_payment_recorded", "family_id": F, "loan_id": l,
+            "loan_name": "Mortgage", "payment_id": p, "recorded_by": M,
+            "source_account_id": A, "destination_account_id": null, "paid_at": "2026-12-10",
+            "amount": amt250,
+            "principal_portion": { "amount": "200.00", "currency": "USD" },
+            "interest_portion": { "amount": "50.00", "currency": "USD" },
+            "remaining_balance": { "amount": "9800.00", "currency": "USD" },
+            "occurred_at": AT,
+        }),
+        "LoanPaymentLedgerized" => json!({
+            "event_type": "loan_payment_ledgerized", "family_id": F, "payment_id": p,
+            "transaction_id": T8, "occurred_at": AT,
+        }),
+        "LoanPaidOff" => json!({
+            "event_type": "loan_paid_off", "family_id": F, "loan_id": l, "occurred_at": AT,
+        }),
+        "LoanPaymentReversed" => json!({
+            "event_type": "loan_payment_reversed", "family_id": F, "loan_id": l,
+            "payment_id": p, "source_account_id": A, "amount": amt250,
+            "principal_portion": { "amount": "200.00", "currency": "USD" },
+            "reversed_by": M, "occurred_at": AT,
+        }),
+        "LoanPaymentReversalLedgerized" => json!({
+            "event_type": "loan_payment_reversal_ledgerized", "family_id": F, "payment_id": p,
+            "reversal_transaction_id": r, "amendment_of_id": T8,
+            "source_account_id": null, "destination_account_id": A, "amount": amt250,
+            "original_occurred_at": AT, "reversed_by": M, "occurred_at": AT,
+        }),
+        _ => return None,
+    })
+}
+
 fn golden(name: &str) -> Value {
     golden_family(name)
         .or_else(|| golden_accounts(name))
         .or_else(|| golden_ledger(name))
+        .or_else(|| golden_debt(name))
         .unwrap_or_else(|| panic!("no golden JSON for {name}"))
 }
 
@@ -304,7 +467,7 @@ fn detail_type_matches_the_published_event_name() {
     let samples = samples();
     assert_eq!(
         samples.len(),
-        10,
+        17,
         "a new DomainEvent variant needs a golden entry"
     );
     for (name, event) in samples {

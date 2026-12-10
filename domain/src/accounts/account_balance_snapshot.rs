@@ -24,7 +24,7 @@ use crate::{
     shared_kernel::{
         currency_code::CurrencyCode,
         ids::{AccountId, FamilyId, SnapshotId},
-        signed_money::SignedMoney,
+        money::SignedMoney,
         year_month::YearMonth,
     },
 };
@@ -336,7 +336,7 @@ mod tests {
             payment_account::PaymentAccountParams,
             value_objects::{AccountKind, AccountName},
         },
-        shared_kernel::{ids::MemberId, positive_money::PositiveMoney},
+        shared_kernel::{ids::MemberId, money::PositiveMoney},
     };
 
     fn currency(code: &str) -> CurrencyCode {

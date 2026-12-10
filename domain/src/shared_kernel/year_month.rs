@@ -57,11 +57,7 @@ impl YearMonth {
     /// Returns the exact last microsecond of this calendar month in UTC (`YYYY-MM-DDT23:59:59.999999Z`).
     #[must_use]
     pub fn end_of_month_utc(&self) -> DateTime<Utc> {
-        let (next_year, next_month) = if self.month == 12 {
-            (self.year + 1, 1)
-        } else {
-            (self.year, self.month + 1)
-        };
+        let (next_year, next_month) = self.next_ym();
         NaiveDate::from_ymd_opt(next_year, next_month, 1)
             .and_then(|d| d.and_hms_opt(0, 0, 0))
             .map(|dt| dt.and_utc() - Duration::microseconds(1))
@@ -77,12 +73,16 @@ impl YearMonth {
     /// Returns the following calendar month, or `None` after `9999-12`.
     #[must_use]
     pub fn next(self) -> Option<Self> {
-        let (year, month) = if self.month == 12 {
+        let (year, month) = self.next_ym();
+        Self::from_ym(year, month).ok()
+    }
+
+    fn next_ym(&self) -> (i32, u32) {
+        if self.month == 12 {
             (self.year + 1, 1)
         } else {
             (self.year, self.month + 1)
-        };
-        Self::from_ym(year, month).ok()
+        }
     }
 }
 

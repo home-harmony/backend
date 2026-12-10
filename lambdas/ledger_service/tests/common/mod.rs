@@ -37,12 +37,14 @@ use domain::{
         AccountAccess, AmendOutcome, AmendedPair, Category, CategoryIcon, CategoryKind,
         CategoryName, CategoryParams, CategoryRepository, CreateCategoryParams, ExchangeRateReader,
         FamilyCurrencyReader, ListedTransaction, MutationTargetState, RecordOutcome,
-        RecordTransactionContext, Transaction, TransactionIdempotencyPayload, TransactionKind,
-        TransactionListFilter, TransactionRepository, derive_reversal_idempotency_key,
+        RecordTransactionContext, ReverseLoanPaymentOutcome, Transaction,
+        TransactionIdempotencyPayload, TransactionKind, TransactionListFilter,
+        TransactionRepository, derive_loan_payment_idempotency_key,
+        derive_reversal_idempotency_key,
     },
     shared_kernel::{
-        AccountId, CategoryId, CurrencyCode, FamilyId, HexColor, MemberId, Permission, Role,
-        TransactionId, Updated, UserId,
+        AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, GuestPermission, HexColor,
+        LoanPaymentId, MemberId, Role, TransactionId, Updated, UserId,
     },
 };
 use infrastructure::events::SpyPublisher;
@@ -61,7 +63,7 @@ pub struct TestActor {
     pub user_id: UserId,
     pub member_id: MemberId,
     pub role: Role,
-    pub permissions: Vec<Permission>,
+    pub permissions: Vec<GuestPermission>,
 }
 
 /// Complete 7-actor RBAC matrix fixture for one family workspace.
@@ -586,6 +588,42 @@ impl TransactionRepository for InMemoryTransactionRepo {
         guard[idx] = working;
         Ok(events)
     }
+
+    async fn reverse_loan_payment<F>(
+        &self,
+        family_id: FamilyId,
+        payment_id: LoanPaymentId,
+        build: F,
+    ) -> Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(&Transaction, bool) -> Result<(Transaction, Vec<DomainEvent>), DomainError>
+            + Send
+            + Sync,
+    {
+        self.check_fail_all()?;
+        let reversal_key = derive_reversal_idempotency_key(family_id, payment_id.into_inner());
+        let mut guard = self.transactions.lock().await;
+        if let Some(existing) = guard
+            .iter()
+            .find(|t| t.family_id() == family_id && t.idempotency_key() == reversal_key)
+            .cloned()
+        {
+            return Ok((ReverseLoanPaymentOutcome::Replayed(existing), Vec::new()));
+        }
+        let original_key = derive_loan_payment_idempotency_key(family_id, payment_id);
+        let Some(original) = guard
+            .iter()
+            .find(|t| t.family_id() == family_id && t.idempotency_key() == original_key)
+            .cloned()
+        else {
+            return Ok((ReverseLoanPaymentOutcome::OriginalNotLedgerized, Vec::new()));
+        };
+        let is_already_amended = has_active_amendment(&guard, &original);
+        let (reversal, events) = build(&original, is_already_amended)?;
+        self.check_fail_write()?;
+        guard.push(reversal.clone());
+        Ok((ReverseLoanPaymentOutcome::Created(reversal), events))
+    }
 }
 
 impl InMemoryMembershipReader {
@@ -753,9 +791,9 @@ impl RoleMatrixFixture {
             member: actor(Role::Member, vec![]),
             child: actor(Role::Child, vec![]),
             guest_none: actor(Role::Guest, vec![]),
-            guest_view: actor(Role::Guest, vec![Permission::ViewAllTransactions]),
-            guest_record_own: actor(Role::Guest, vec![Permission::RecordOwnTransactions]),
-            guest_record_any: actor(Role::Guest, vec![Permission::RecordAnyTransaction]),
+            guest_view: actor(Role::Guest, vec![GuestPermission::ViewAllTransactions]),
+            guest_record_own: actor(Role::Guest, vec![GuestPermission::RecordOwnTransactions]),
+            guest_record_any: actor(Role::Guest, vec![GuestPermission::RecordAnyTransaction]),
             removed_member: actor(Role::Member, vec![]),
             outsider_user_id: UserId::new_v4(),
         }
@@ -817,8 +855,7 @@ pub fn seed_custom_category(
 ) -> Result<Category> {
     Ok(Category::create_custom(CreateCategoryParams {
         family_id,
-        caller_role: owner.role,
-        caller_permissions: owner.permissions.clone(),
+        actor: FamilyActor::new(owner.member_id, owner.role, &owner.permissions),
         name: CategoryName::try_new(name)?,
         kind,
         icon: Some(CategoryIcon::try_new("tag")?),
@@ -827,7 +864,11 @@ pub fn seed_custom_category(
 }
 
 pub fn soft_delete_category_seed(category: &mut Category, owner: &TestActor) -> Result<()> {
-    category.soft_delete(owner.role, &owner.permissions)?;
+    category.soft_delete(FamilyActor::new(
+        owner.member_id,
+        owner.role,
+        &owner.permissions,
+    ))?;
     Ok(())
 }
 
@@ -1051,7 +1092,7 @@ fn is_visible_category(category: &Category, family_id: FamilyId) -> bool {
     category.family_id().is_none() || category.family_id() == Some(family_id)
 }
 
-fn actor(role: Role, permissions: Vec<Permission>) -> TestActor {
+fn actor(role: Role, permissions: Vec<GuestPermission>) -> TestActor {
     TestActor {
         user_id: UserId::new_v4(),
         member_id: MemberId::new_v4(),

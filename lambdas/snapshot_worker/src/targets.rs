@@ -13,6 +13,8 @@ use domain::{
 /// `(family_id, account_id)` — the unit a snapshot rebuild works on.
 pub type AccountKey = (FamilyId, AccountId);
 
+type LedgerFacts = (FamilyId, [Option<AccountId>; 2], DateTime<Utc>);
+
 /// Returns every account `event` touches with the business month of the affected rows.
 ///
 /// - `TransactionRecorded`: the row's `occurred_at` (also covers an amendment's Corrected row).
@@ -44,21 +46,26 @@ pub fn merge_earliest(
         .or_insert(month);
 }
 
-type LedgerFacts = (FamilyId, [Option<AccountId>; 2], DateTime<Utc>);
-
 fn ledger_facts(event: &DomainEvent) -> Option<LedgerFacts> {
-    match event {
-        DomainEvent::TransactionRecorded {
-            family_id,
-            source_account_id,
-            destination_account_id,
-            occurred_at,
-            ..
-        } => Some((
+    if let DomainEvent::TransactionRecorded {
+        family_id,
+        source_account_id,
+        destination_account_id,
+        occurred_at,
+        ..
+    } = event
+    {
+        return Some((
             *family_id,
             [*source_account_id, *destination_account_id],
             *occurred_at,
-        )),
+        ));
+    }
+    reversal_or_delete_facts(event)
+}
+
+fn reversal_or_delete_facts(event: &DomainEvent) -> Option<LedgerFacts> {
+    match event {
         DomainEvent::TransactionReversed {
             family_id,
             source_account_id,
@@ -67,6 +74,13 @@ fn ledger_facts(event: &DomainEvent) -> Option<LedgerFacts> {
             ..
         }
         | DomainEvent::TransactionDeleted {
+            family_id,
+            source_account_id,
+            destination_account_id,
+            original_occurred_at,
+            ..
+        }
+        | DomainEvent::LoanPaymentReversalLedgerized {
             family_id,
             source_account_id,
             destination_account_id,

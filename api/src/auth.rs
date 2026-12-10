@@ -29,7 +29,9 @@ use uuid::Uuid;
 
 use domain::{
     family::{Email, MemberAccess, MembershipReader},
-    shared_kernel::{DomainAction, FamilyId, MemberId, Permission, Role, UserId},
+    shared_kernel::{
+        FamilyActor, FamilyId, FamilyMemberCapability, GuestPermission, MemberId, Role, UserId,
+    },
 };
 
 use crate::errors::{ApiError, domain_error_response};
@@ -52,16 +54,35 @@ pub struct AuthClaims {
     pub family_id: FamilyId,
     pub member_id: MemberId,
     pub role: Role,
-    pub permissions: Vec<Permission>,
+    pub permissions: Vec<GuestPermission>,
     #[serde(default)]
     pub email: Option<Email>,
 }
 
-/// Scope and authorization requirement for a route in [`FAMILY_ROUTE_POLICIES`].
+/// Declarative capability gate enforced by [`family_auth_middleware`] for a family-scoped route.
+///
+/// Composite route-entry rules (`AnyOf` / `AllOf`) live here at the HTTP boundary rather than
+/// polluting `domain::shared_kernel::authz`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteAccessPolicy {
+    /// Caller must hold this exact capability.
+    Require(FamilyMemberCapability),
+    /// Caller must hold at least one of these capabilities (handler/domain narrows scope).
+    AnyOf(&'static [FamilyMemberCapability]),
+    /// Caller must hold every listed capability.
+    AllOf(&'static [FamilyMemberCapability]),
+    /// Caller must hold `required` AND at least one capability from `any_of`.
+    RequireAndAnyOf {
+        required: FamilyMemberCapability,
+        any_of: &'static [FamilyMemberCapability],
+    },
+}
+
+/// Scope and authorization requirement for a route in `*_ROUTE_POLICIES`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteScope {
     IdentityOnly,
-    FamilyScoped { required_action: DomainAction },
+    FamilyScoped { policy: RouteAccessPolicy },
 }
 
 /// Declarative route policy row binding HTTP `(method, path)` to [`RouteScope`].
@@ -71,6 +92,36 @@ pub struct RoutePolicy {
     pub path: &'static str,
     pub scope: RouteScope,
 }
+
+/// Route entry policy allowing callers who can view all accounts or manage their own.
+pub const ACCESS_ACCOUNTS_POLICY: RouteAccessPolicy = RouteAccessPolicy::AnyOf(&[
+    FamilyMemberCapability::ViewAllAccounts,
+    FamilyMemberCapability::ManageOwnAccounts,
+]);
+
+/// Route entry policy allowing callers with any ledger read or recording capability.
+pub const ACCESS_LEDGER_POLICY: RouteAccessPolicy = RouteAccessPolicy::AnyOf(&[
+    FamilyMemberCapability::ViewAllTransactions,
+    FamilyMemberCapability::RecordOwnTransactions,
+    FamilyMemberCapability::RecordAnyTransaction,
+]);
+
+/// Route entry policy allowing callers who can record own or any transactions.
+pub const RECORD_TRANSACTIONS_POLICY: RouteAccessPolicy = RouteAccessPolicy::AnyOf(&[
+    FamilyMemberCapability::RecordOwnTransactions,
+    FamilyMemberCapability::RecordAnyTransaction,
+]);
+
+/// Route entry policy for recording or reversing a loan payment:
+/// requires `ViewLoans` plus at least one ledger recording right (payer-account ownership
+/// is enforced in the domain via `ledger::authorize_account_recording`).
+pub const RECORD_LOAN_PAYMENT_POLICY: RouteAccessPolicy = RouteAccessPolicy::RequireAndAnyOf {
+    required: FamilyMemberCapability::ViewLoans,
+    any_of: &[
+        FamilyMemberCapability::RecordOwnTransactions,
+        FamilyMemberCapability::RecordAnyTransaction,
+    ],
+};
 
 /// Static policy table governing all Identity & Family routes (`AU-01`..`AU-08`).
 pub const FAMILY_ROUTE_POLICIES: &[RoutePolicy] = &[
@@ -93,42 +144,42 @@ pub const FAMILY_ROUTE_POLICIES: &[RoutePolicy] = &[
         method: "GET",
         path: "/families/{id}",
         scope: RouteScope::FamilyScoped {
-            required_action: DomainAction::ViewFamilyWorkspace,
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ViewFamilyWorkspace),
         },
     },
     RoutePolicy {
         method: "GET",
         path: "/families/{id}/members",
         scope: RouteScope::FamilyScoped {
-            required_action: DomainAction::ViewFamilyWorkspace,
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ViewFamilyWorkspace),
         },
     },
     RoutePolicy {
         method: "PUT",
         path: "/families/{id}",
         scope: RouteScope::FamilyScoped {
-            required_action: DomainAction::ManageFamily,
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageFamily),
         },
     },
     RoutePolicy {
         method: "POST",
         path: "/families/{id}/invites",
         scope: RouteScope::FamilyScoped {
-            required_action: DomainAction::ManageFamily,
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageFamily),
         },
     },
     RoutePolicy {
         method: "PATCH",
         path: "/families/{id}/members/{mid}/role",
         scope: RouteScope::FamilyScoped {
-            required_action: DomainAction::ManageFamily,
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageFamily),
         },
     },
     RoutePolicy {
         method: "DELETE",
         path: "/families/{id}/members/{mid}",
         scope: RouteScope::FamilyScoped {
-            required_action: DomainAction::ManageFamily,
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageFamily),
         },
     },
 ];
@@ -139,42 +190,42 @@ pub const ACCOUNTS_ROUTE_POLICIES: &[RoutePolicy] = &[
         method: "GET",
         path: "/accounts",
         scope: RouteScope::FamilyScoped {
-            required_action: DomainAction::AccessAccounts,
+            policy: ACCESS_ACCOUNTS_POLICY,
         },
     },
     RoutePolicy {
         method: "POST",
         path: "/accounts",
         scope: RouteScope::FamilyScoped {
-            required_action: DomainAction::Permission(Permission::ManageOwnAccounts),
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageOwnAccounts),
         },
     },
     RoutePolicy {
         method: "GET",
         path: "/accounts/{id}",
         scope: RouteScope::FamilyScoped {
-            required_action: DomainAction::AccessAccounts,
+            policy: ACCESS_ACCOUNTS_POLICY,
         },
     },
     RoutePolicy {
         method: "PUT",
         path: "/accounts/{id}",
         scope: RouteScope::FamilyScoped {
-            required_action: DomainAction::Permission(Permission::ManageOwnAccounts),
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageOwnAccounts),
         },
     },
     RoutePolicy {
         method: "DELETE",
         path: "/accounts/{id}",
         scope: RouteScope::FamilyScoped {
-            required_action: DomainAction::Permission(Permission::ManageOwnAccounts),
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageOwnAccounts),
         },
     },
     RoutePolicy {
         method: "GET",
         path: "/accounts/{id}/snapshots",
         scope: RouteScope::FamilyScoped {
-            required_action: DomainAction::AccessAccounts,
+            policy: ACCESS_ACCOUNTS_POLICY,
         },
     },
 ];
@@ -185,56 +236,151 @@ pub const LEDGER_ROUTE_POLICIES: &[RoutePolicy] = &[
         method: "GET",
         path: "/categories",
         scope: RouteScope::FamilyScoped {
-            required_action: DomainAction::AccessLedger,
+            policy: ACCESS_LEDGER_POLICY,
         },
     },
     RoutePolicy {
         method: "POST",
         path: "/categories",
         scope: RouteScope::FamilyScoped {
-            required_action: DomainAction::Permission(Permission::RecordAnyTransaction),
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::RecordAnyTransaction),
         },
     },
     RoutePolicy {
         method: "PUT",
         path: "/categories/{id}",
         scope: RouteScope::FamilyScoped {
-            required_action: DomainAction::Permission(Permission::RecordAnyTransaction),
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::RecordAnyTransaction),
         },
     },
     RoutePolicy {
         method: "DELETE",
         path: "/categories/{id}",
         scope: RouteScope::FamilyScoped {
-            required_action: DomainAction::Permission(Permission::RecordAnyTransaction),
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::RecordAnyTransaction),
         },
     },
     RoutePolicy {
         method: "GET",
         path: "/transactions",
         scope: RouteScope::FamilyScoped {
-            required_action: DomainAction::AccessLedger,
+            policy: ACCESS_LEDGER_POLICY,
         },
     },
     RoutePolicy {
         method: "POST",
         path: "/transactions",
         scope: RouteScope::FamilyScoped {
-            required_action: DomainAction::RecordTransactions,
+            policy: RECORD_TRANSACTIONS_POLICY,
         },
     },
     RoutePolicy {
         method: "POST",
         path: "/transactions/{id}/amend",
         scope: RouteScope::FamilyScoped {
-            required_action: DomainAction::RecordTransactions,
+            policy: RECORD_TRANSACTIONS_POLICY,
         },
     },
     RoutePolicy {
         method: "DELETE",
         path: "/transactions/{id}",
         scope: RouteScope::FamilyScoped {
-            required_action: DomainAction::RecordTransactions,
+            policy: RECORD_TRANSACTIONS_POLICY,
+        },
+    },
+];
+
+/// Static policy table governing all Debt Planner routes (`debt_planner_service`, `S4-P0-6`).
+pub const DEBT_ROUTE_POLICIES: &[RoutePolicy] = &[
+    RoutePolicy {
+        method: "GET",
+        path: "/loan-kinds",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ViewLoans),
+        },
+    },
+    RoutePolicy {
+        method: "POST",
+        path: "/loan-kinds",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
+        },
+    },
+    RoutePolicy {
+        method: "PUT",
+        path: "/loan-kinds/{id}",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
+        },
+    },
+    RoutePolicy {
+        method: "DELETE",
+        path: "/loan-kinds/{id}",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
+        },
+    },
+    RoutePolicy {
+        method: "GET",
+        path: "/loans",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ViewLoans),
+        },
+    },
+    RoutePolicy {
+        method: "POST",
+        path: "/loans",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
+        },
+    },
+    RoutePolicy {
+        method: "POST",
+        path: "/loans/repayment-plan/generate",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ViewLoans),
+        },
+    },
+    RoutePolicy {
+        method: "GET",
+        path: "/loans/{id}",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ViewLoans),
+        },
+    },
+    RoutePolicy {
+        method: "PUT",
+        path: "/loans/{id}",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
+        },
+    },
+    RoutePolicy {
+        method: "DELETE",
+        path: "/loans/{id}",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
+        },
+    },
+    RoutePolicy {
+        method: "POST",
+        path: "/loans/{id}/payments",
+        scope: RouteScope::FamilyScoped {
+            policy: RECORD_LOAN_PAYMENT_POLICY,
+        },
+    },
+    RoutePolicy {
+        method: "GET",
+        path: "/loans/{id}/payments",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ViewLoans),
+        },
+    },
+    RoutePolicy {
+        method: "POST",
+        path: "/loans/{id}/payments/{payment_id}/reverse",
+        scope: RouteScope::FamilyScoped {
+            policy: RECORD_LOAN_PAYMENT_POLICY,
         },
     },
 ];
@@ -250,7 +396,7 @@ pub enum FamilyHeaderState {
 /// State injected into [`family_auth_middleware`].
 pub struct FamilyAuthState<R> {
     pub membership_reader: Arc<R>,
-    pub required_action: DomainAction,
+    pub policy: RouteAccessPolicy,
 }
 
 /// Local / integration-test JWT verifier (`Authorization: Bearer <jwt>`).
@@ -298,6 +444,29 @@ pub enum AuthError {
 
     #[error("Role '{0}' is not permitted to perform this action")]
     InsufficientRole(Role),
+}
+
+impl AuthClaims {
+    /// Builds the resolved [`FamilyActor`] for this authenticated request, enforcing Invariant 10.
+    #[must_use]
+    pub fn actor(&self) -> FamilyActor {
+        FamilyActor::new(self.member_id, self.role, &self.permissions)
+    }
+}
+
+impl RouteAccessPolicy {
+    /// Evaluates whether `actor` satisfies this route's entry policy.
+    #[must_use]
+    pub fn is_satisfied_by(self, actor: FamilyActor) -> bool {
+        match self {
+            Self::Require(cap) => actor.can(cap),
+            Self::AnyOf(caps) => actor.can_any(caps),
+            Self::AllOf(caps) => actor.can_all(caps),
+            Self::RequireAndAnyOf { required, any_of } => {
+                actor.can(required) && actor.can_any(any_of)
+            }
+        }
+    }
 }
 
 impl UserIdentity {
@@ -378,7 +547,7 @@ impl<R> Clone for FamilyAuthState<R> {
     fn clone(&self) -> Self {
         Self {
             membership_reader: Arc::clone(&self.membership_reader),
-            required_action: self.required_action,
+            policy: self.policy,
         }
     }
 }
@@ -469,8 +638,9 @@ pub fn parse_family_id_header(headers: &HeaderMap) -> FamilyHeaderState {
     if trimmed.is_empty() {
         return FamilyHeaderState::Missing;
     }
-    match Uuid::parse_str(trimmed) {
-        Ok(id) => FamilyHeaderState::Valid(FamilyId::from_uuid(id)),
+    // Version-checked: a non-v4 UUID is as malformed as a non-UUID.
+    match trimmed.parse::<FamilyId>() {
+        Ok(id) => FamilyHeaderState::Valid(id),
         Err(_) => FamilyHeaderState::Malformed,
     }
 }
@@ -479,7 +649,7 @@ pub fn parse_family_id_header(headers: &HeaderMap) -> FamilyHeaderState {
 pub fn extract_path_family_id(path: &str) -> Option<FamilyId> {
     let rest = path.strip_prefix("/families/")?;
     let raw_id = rest.split('/').next()?;
-    Uuid::parse_str(raw_id).ok().map(FamilyId::from_uuid)
+    raw_id.parse::<FamilyId>().ok()
 }
 
 /// Pure authorization decision table for family-scoped requests (`AU-01`..`AU-08`).
@@ -488,7 +658,7 @@ pub fn evaluate_family_access(
     header: FamilyHeaderState,
     membership: Option<&MemberAccess>,
     path_family_id: Option<FamilyId>,
-    required_action: DomainAction,
+    policy: RouteAccessPolicy,
 ) -> Result<AuthClaims, AuthError> {
     let Some(identity) = identity else {
         return Err(AuthError::MissingClaims);
@@ -504,10 +674,7 @@ pub fn evaluate_family_access(
     if path_family_id.is_some_and(|path_id| path_id != family_id) {
         return Err(AuthError::FamilyIdMismatch);
     }
-    if !access
-        .role
-        .can_perform(&access.permissions, required_action)
-    {
+    if !policy.is_satisfied_by(access.to_actor()) {
         return Err(AuthError::InsufficientRole(access.role));
     }
     Ok(AuthClaims {
@@ -542,7 +709,7 @@ where
         header,
         membership.as_ref(),
         path_family_id,
-        state.required_action,
+        state.policy,
     ) {
         Ok(claims) => {
             req.extensions_mut().insert(claims);
@@ -587,7 +754,7 @@ fn parse_sub_claim(raw_sub: &str) -> Result<UserId, AuthError> {
         ));
     }
     Uuid::parse_str(raw_sub)
-        .map(UserId::from_uuid)
+        .map(UserId::from_uuid_unchecked)
         .map_err(|err| AuthError::InvalidClaims(format!("Invalid JWT 'sub' UUID: {err}")))
 }
 
@@ -1115,5 +1282,65 @@ mod tests {
         req.extensions_mut()
             .insert(RequestContext::ApiGatewayV2(v2));
         Ok(req)
+    }
+
+    #[test]
+    fn debt_route_policies_cover_all_13_routes_with_expected_role_gates() {
+        assert_eq!(DEBT_ROUTE_POLICIES.len(), 13);
+        let member_id = MemberId::new_v4();
+        let owner = FamilyActor::new(member_id, Role::Owner, &[]);
+        let member = FamilyActor::new(member_id, Role::Member, &[]);
+        let child = FamilyActor::new(member_id, Role::Child, &GuestPermission::all());
+        let guest_view = FamilyActor::new(member_id, Role::Guest, &[GuestPermission::ViewLoans]);
+        let guest_view_rec_any = FamilyActor::new(
+            member_id,
+            Role::Guest,
+            &[
+                GuestPermission::ViewLoans,
+                GuestPermission::RecordAnyTransaction,
+            ],
+        );
+        let guest_view_rec_own = FamilyActor::new(
+            member_id,
+            Role::Guest,
+            &[
+                GuestPermission::ViewLoans,
+                GuestPermission::RecordOwnTransactions,
+            ],
+        );
+        let guest_rec_any_only = FamilyActor::new(
+            member_id,
+            Role::Guest,
+            &[GuestPermission::RecordAnyTransaction],
+        );
+        let guest_none = FamilyActor::new(member_id, Role::Guest, &[]);
+
+        for row in DEBT_ROUTE_POLICIES {
+            let RouteScope::FamilyScoped { policy } = row.scope else {
+                panic!(
+                    "debt route {} {} must be family-scoped",
+                    row.method, row.path
+                );
+            };
+            assert!(policy.is_satisfied_by(owner));
+            assert!(policy.is_satisfied_by(member));
+            assert!(!policy.is_satisfied_by(child));
+            assert!(!policy.is_satisfied_by(guest_none));
+            assert!(!policy.is_satisfied_by(guest_rec_any_only));
+
+            let is_read = row.method == "GET" || row.path == "/loans/repayment-plan/generate";
+            let is_payment_write = row.method == "POST"
+                && (row.path == "/loans/{id}/payments"
+                    || row.path == "/loans/{id}/payments/{payment_id}/reverse");
+            assert_eq!(policy.is_satisfied_by(guest_view), is_read);
+            assert_eq!(
+                policy.is_satisfied_by(guest_view_rec_any),
+                is_read || is_payment_write
+            );
+            assert_eq!(
+                policy.is_satisfied_by(guest_view_rec_own),
+                is_read || is_payment_write
+            );
+        }
     }
 }

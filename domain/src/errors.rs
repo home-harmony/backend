@@ -1,5 +1,6 @@
 //! Domain errors — strongly-typed error variants for all domain invariant violations.
 
+use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use thiserror::Error;
 use uuid::Uuid;
@@ -7,6 +8,10 @@ use uuid::Uuid;
 use crate::accounts::value_objects::{
     AccountKind,
     account_fields::{AccountNameError, BankNameError, LastFourError},
+};
+use crate::debt::value_objects::{
+    LoanStatus,
+    loan_fields::{LenderNameError, LoanKindNameError, LoanNameError},
 };
 use crate::family::value_objects::{
     email::EmailError, family_name::FamilyNameError, invite_ttl::InviteTtlError,
@@ -19,7 +24,10 @@ use crate::shared_kernel::{
     CurrencyCode, Role, YearMonth,
     currency_code::CurrencyCodeError,
     hex_color::HexColorError,
-    ids::{AccountId, CategoryId, FamilyId, MemberId, TransactionId, UserId},
+    ids::{
+        AccountId, CategoryId, FamilyId, LoanId, LoanKindId, LoanPaymentId, MemberId,
+        TransactionId, UserId,
+    },
 };
 
 /// Errors that can occur within the domain layer.
@@ -33,11 +41,11 @@ pub enum DomainError {
         actual: CurrencyCode,
     },
 
-    #[error("Amount cannot be negative: {amount}")]
-    NegativeAmount { amount: Decimal },
-
     #[error("Amount must be strictly positive: {amount}")]
     NonPositiveAmount { amount: Decimal },
+
+    #[error("Amount cannot be negative: {amount}")]
+    NegativeAmount { amount: Decimal },
 
     #[error("Arithmetic overflow during {operation}")]
     ArithmeticOverflow { operation: &'static str },
@@ -180,7 +188,49 @@ pub enum DomainError {
     #[error("Idempotency key already used with a different payload: {idempotency_key}")]
     IdempotencyConflict { idempotency_key: Uuid },
 
-    // ── Debt & Loans (ADR-0008) ──────────────────────────────────────────────────
+    // ── Debt & Loans (ADR-0007, ADR-0008, ADR-0009) ──────────────────────────────
+    #[error("Invalid loan name: {reason}")]
+    InvalidLoanName { reason: String },
+
+    #[error("Invalid lender name: {reason}")]
+    InvalidLenderName { reason: String },
+
+    #[error("Invalid loan kind name: {reason}")]
+    InvalidLoanKindName { reason: String },
+
+    #[error("Invalid annual interest rate: {reason}")]
+    InvalidInterestRate { reason: String },
+
+    #[error("Loan kind not found: {loan_kind_id}")]
+    LoanKindNotFound { loan_kind_id: LoanKindId },
+
+    #[error("Loan kind has been deleted: {loan_kind_id}")]
+    LoanKindDeleted { loan_kind_id: LoanKindId },
+
+    #[error("Cannot modify or delete system loan kind: {loan_kind_id}")]
+    CannotModifySystemLoanKind { loan_kind_id: LoanKindId },
+
+    #[error("Loan not found: {loan_id}")]
+    LoanNotFound { loan_id: LoanId },
+
+    #[error("Loan has been deleted: {loan_id}")]
+    LoanDeleted { loan_id: LoanId },
+
+    #[error("Loan payment not found: {payment_id}")]
+    LoanPaymentNotFound { payment_id: LoanPaymentId },
+
+    #[error("Loan {loan_id} is not active (current status: {status})")]
+    LoanNotActive { loan_id: LoanId, status: LoanStatus },
+
+    #[error("Invalid loan status transition from '{from}' to '{to}'")]
+    InvalidStatusTransition { from: LoanStatus, to: LoanStatus },
+
+    #[error("Loan principal portion ({principal}) exceeds current balance ({balance})")]
+    LoanOverpayment {
+        principal: Decimal,
+        balance: Decimal,
+    },
+
     #[error(
         "Invalid payment split: principal ({principal}) + interest ({interest}) != total payment ({total})"
     )]
@@ -189,6 +239,31 @@ pub enum DomainError {
         interest: Decimal,
         total: Decimal,
     },
+
+    #[error("Only the latest non-reversed payment can be reversed (requested: {payment_id})")]
+    PaymentNotLatest { payment_id: LoanPaymentId },
+
+    #[error("Loan payment has already been reversed: {payment_id}")]
+    PaymentAlreadyReversed { payment_id: LoanPaymentId },
+
+    #[error(
+        "Invalid payment due day {payment_due_day} for next payment date {next_payment_date}: \
+         expected 1..=31 and next_payment_date.day() == min(payment_due_day, last day of month)"
+    )]
+    InvalidPaymentDueDay {
+        payment_due_day: u8,
+        next_payment_date: NaiveDate,
+    },
+
+    #[error("Invalid payment date {paid_at}: must be between {earliest} and {latest}")]
+    InvalidPaymentDate {
+        paid_at: NaiveDate,
+        earliest: NaiveDate,
+        latest: NaiveDate,
+    },
+
+    #[error("Exchange rate unavailable for currency pairs: {missing_pairs:?}")]
+    ExchangeRateUnavailable { missing_pairs: Vec<String> },
 
     // ── Authorization ────────────────────────────────────────────────────────────
     #[error("Role '{role}' is not permitted to perform this action")]
@@ -310,6 +385,30 @@ impl From<TagError> for DomainError {
 impl From<TransactionDescriptionError> for DomainError {
     fn from(err: TransactionDescriptionError) -> Self {
         Self::InvalidDescription {
+            reason: err.to_string(),
+        }
+    }
+}
+
+impl From<LoanNameError> for DomainError {
+    fn from(err: LoanNameError) -> Self {
+        Self::InvalidLoanName {
+            reason: err.to_string(),
+        }
+    }
+}
+
+impl From<LenderNameError> for DomainError {
+    fn from(err: LenderNameError) -> Self {
+        Self::InvalidLenderName {
+            reason: err.to_string(),
+        }
+    }
+}
+
+impl From<LoanKindNameError> for DomainError {
+    fn from(err: LoanKindNameError) -> Self {
+        Self::InvalidLoanKindName {
             reason: err.to_string(),
         }
     }

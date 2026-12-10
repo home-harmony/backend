@@ -8,13 +8,16 @@ use axum::{
 };
 
 use api::{
-    auth::{FamilyAuthState, family_auth_middleware, lambda_identity_middleware},
+    auth::{
+        ACCESS_ACCOUNTS_POLICY, FamilyAuthState, RouteAccessPolicy, family_auth_middleware,
+        lambda_identity_middleware,
+    },
     response::{no_store_cache_layer, nosniff_layer},
 };
 use domain::{
     accounts::{AccountSnapshotRepository, PaymentAccountRepository},
     family::MembershipReader,
-    shared_kernel::{DomainAction, EventPublisher, Permission},
+    shared_kernel::{EventPublisher, FamilyMemberCapability},
 };
 
 use crate::{app_state::AppState, handlers};
@@ -51,7 +54,7 @@ where
             "/accounts",
             with_family_auth(
                 state,
-                DomainAction::AccessAccounts,
+                ACCESS_ACCOUNTS_POLICY,
                 get(handlers::get_accounts::<R, S, M, P>),
             ),
         )
@@ -59,7 +62,7 @@ where
             "/accounts",
             with_family_auth(
                 state,
-                DomainAction::Permission(Permission::ManageOwnAccounts),
+                RouteAccessPolicy::Require(FamilyMemberCapability::ManageOwnAccounts),
                 post(handlers::post_accounts::<R, S, M, P>),
             ),
         )
@@ -77,17 +80,17 @@ where
 {
     let get_route = with_family_auth(
         state,
-        DomainAction::AccessAccounts,
+        ACCESS_ACCOUNTS_POLICY,
         get(handlers::get_account::<R, S, M, P>),
     );
     let put_route = with_family_auth(
         state,
-        DomainAction::Permission(Permission::ManageOwnAccounts),
+        RouteAccessPolicy::Require(FamilyMemberCapability::ManageOwnAccounts),
         put(handlers::put_account::<R, S, M, P>),
     );
     let delete_route = with_family_auth(
         state,
-        DomainAction::Permission(Permission::ManageOwnAccounts),
+        RouteAccessPolicy::Require(FamilyMemberCapability::ManageOwnAccounts),
         delete(handlers::delete_account::<R, S, M, P>),
     );
     router
@@ -110,7 +113,7 @@ where
         "/accounts/{id}/snapshots",
         with_family_auth(
             state,
-            DomainAction::AccessAccounts,
+            ACCESS_ACCOUNTS_POLICY,
             get(handlers::get_account_snapshots::<R, S, M, P>),
         ),
     )
@@ -118,7 +121,7 @@ where
 
 fn with_family_auth<R, S, M, P>(
     state: &AppState<R, S, M, P>,
-    required_action: DomainAction,
+    policy: RouteAccessPolicy,
     method_router: MethodRouter<AppState<R, S, M, P>>,
 ) -> MethodRouter<AppState<R, S, M, P>>
 where
@@ -129,7 +132,7 @@ where
 {
     let auth_state = FamilyAuthState {
         membership_reader: Arc::clone(&state.membership_reader),
-        required_action,
+        policy,
     };
     method_router.route_layer(middleware::from_fn_with_state(
         auth_state,

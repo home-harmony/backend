@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 
 use infrastructure::db::migrations::{dsql_migrator, postgres_migrator, validate_dsql_invariants};
 
-const EXPECTED_MIGRATION_COUNT: usize = 47;
+const EXPECTED_MIGRATION_COUNT: usize = 44;
 
 const EXPECTED_TABLES: [&str; 18] = [
     "family_families",
@@ -31,7 +31,7 @@ const EXPECTED_TABLES: [&str; 18] = [
     "exchange_rates",
 ];
 
-const EXPECTED_INDEXES: [(usize, &str); 24] = [
+const EXPECTED_INDEXES: [(usize, &str); 26] = [
     (18, "idx_members_family"),
     (19, "idx_accounts_family"),
     (20, "idx_balance_snapshots_account"),
@@ -50,12 +50,14 @@ const EXPECTED_INDEXES: [(usize, &str); 24] = [
     (33, "idx_exchange_rates"),
     (34, "idx_members_user"),
     (35, "idx_invite_tokens_family"),
-    (41, "idx_categories_family"),
-    (42, "idx_tx_amendment_of"),
-    (43, "idx_tx_src_created"),
-    (44, "idx_tx_dst_created"),
-    (45, "idx_tx_src_deleted"),
-    (46, "idx_tx_dst_deleted"),
+    (36, "idx_categories_family"),
+    (37, "idx_tx_amendment_of"),
+    (38, "idx_tx_src_created"),
+    (39, "idx_tx_dst_created"),
+    (40, "idx_tx_src_deleted"),
+    (41, "idx_tx_dst_deleted"),
+    (42, "idx_loan_payments_pending_ledger"),
+    (43, "idx_loan_payments_pending_reversal"),
 ];
 
 const BANNED_SQL_TOKENS: [&str; 7] = [
@@ -78,8 +80,9 @@ fn embedded_dsql_migrator_has_ordered_non_transactional_migrations() -> Result<(
     let mut expected: Vec<i64> = (20260616000001..=20260616000034).collect();
     expected.push(20261124000001);
     expected.push(20261124000002);
-    expected.extend(20261127000001..=20261127000007);
+    expected.extend(20261127000006..=20261127000007);
     expected.extend(20261204000001..=20261204000004);
+    expected.extend(20261209000001..=20261209000002);
     assert_eq!(versions, expected);
     Ok(())
 }
@@ -110,9 +113,19 @@ fn table_migrations_match_schema_catalog_and_invite_check() {
         );
     }
 
+    let members_sql = migrations[1].sql.as_str();
+    assert!(
+        members_sql.contains(
+            "CONSTRAINT family_members_role_check CHECK (role IN ('owner','member','child','guest'))"
+        ),
+        "family_members must declare the guest-era role check inline"
+    );
+
     let invite_sql = migrations[2].sql.as_str();
     assert!(
-        invite_sql.contains("CHECK (role IN ('member','child','other'))"),
+        invite_sql.contains(
+            "CONSTRAINT family_invite_tokens_role_check CHECK (role IN ('member','child','guest'))"
+        ),
         "family_invite_tokens must reject 'owner' invites"
     );
     assert!(
@@ -152,6 +165,42 @@ fn table_migrations_match_schema_catalog_and_invite_check() {
         ),
         "budget_envelopes must enforce same-tenant composite FK to budget_monthly_budgets"
     );
+
+    let loan_payments_sql = migrations[9].sql.as_str();
+    let loans_sql = migrations[8].sql.as_str();
+    assert!(
+        loans_sql.contains("CONSTRAINT debt_loans_same_currency"),
+        "debt_loans must enforce same currency across principal, balance, and monthly_payment"
+    );
+    for col in [
+        "source_account_id",
+        "recorded_by",
+        "prev_next_payment_date",
+        "reversed_at",
+        "reversed_by",
+        "reversal_transaction_id",
+        "purpose                 VARCHAR(16)   NOT NULL CHECK (purpose IN ('installment','extra'))",
+        "prev_payment_due_day    SMALLINT      NOT NULL CHECK (prev_payment_due_day BETWEEN 1 AND 31)",
+        "ledger_attempts         SMALLINT      NOT NULL DEFAULT 0 CHECK (ledger_attempts >= 0)",
+        "last_republished_at     TIMESTAMPTZ",
+        "ledger_failed_at        TIMESTAMPTZ",
+    ] {
+        assert!(
+            loan_payments_sql.contains(col),
+            "debt_loan_payments must declare `{col}`"
+        );
+    }
+    for fk in [
+        "FOREIGN KEY (family_id, source_account_id) REFERENCES payment_accounts(family_id, id)",
+        "FOREIGN KEY (family_id, recorded_by) REFERENCES family_members(family_id, id)",
+        "FOREIGN KEY (family_id, reversed_by) REFERENCES family_members(family_id, id)",
+        "FOREIGN KEY (family_id, reversal_transaction_id) REFERENCES ledger_transactions(family_id, id)",
+    ] {
+        assert!(
+            loan_payments_sql.contains(fk),
+            "debt_loan_payments missing expected composite FK: {fk}"
+        );
+    }
 }
 
 #[test]
@@ -175,22 +224,42 @@ fn index_migrations_use_async_and_rewrite_cleanly_for_postgres() {
     }
 
     assert!(
-        migrations[37]
+        migrations[26]
             .sql
             .as_str()
-            .contains("CHECK (role IN ('owner','member','child','guest')) NOT VALID")
+            .contains("ON debt_loan_payments (family_id, loan_id, paid_at, id)"),
+        "idx_loan_payments must keyset-index (family_id, loan_id, paid_at, id)"
+    );
+    for (idx, columns) in [
+        (
+            42,
+            "(linked_transaction_id, ledger_failed_at, last_republished_at, created_at, id)",
+        ),
+        (
+            43,
+            "(reversal_transaction_id, ledger_failed_at, last_republished_at, created_at, id)",
+        ),
+    ] {
+        assert!(
+            migrations[idx]
+                .sql
+                .as_str()
+                .contains(&format!("ON debt_loan_payments {columns}")),
+            "LN-51 sweep index {idx} must cover {columns}"
+        );
+    }
+    assert!(
+        migrations[3]
+            .sql
+            .as_str()
+            .contains("opening_balance     NUMERIC(19,4) NOT NULL DEFAULT 0"),
+        "payment_accounts must declare opening_balance in CREATE TABLE"
     );
     assert!(
-        migrations[39]
-            .sql
-            .as_str()
-            .contains("CHECK (role IN ('member','child','guest')) NOT VALID")
-    );
-    assert!(
-        migrations[40]
-            .sql
-            .as_str()
-            .contains("ADD COLUMN IF NOT EXISTS opening_balance NUMERIC(19,4) NOT NULL DEFAULT 0")
+        migrations
+            .iter()
+            .all(|m| !m.sql.as_str().contains("ALTER TABLE")),
+        "fresh baseline: schema changes belong in CREATE TABLE, not ALTER TABLE migrations"
     );
 
     let pg_migrator = postgres_migrator();

@@ -8,12 +8,14 @@ use axum::{
 };
 
 use api::{
-    auth::{FamilyAuthState, family_auth_middleware, lambda_identity_middleware},
+    auth::{
+        FamilyAuthState, RouteAccessPolicy, family_auth_middleware, lambda_identity_middleware,
+    },
     response::{no_store_cache_layer, nosniff_layer},
 };
 use domain::{
     family::{FamilyRepository, MembershipReader},
-    shared_kernel::{DomainAction, EventPublisher},
+    shared_kernel::{EventPublisher, FamilyMemberCapability},
 };
 
 use crate::{app_state::AppState, handlers};
@@ -34,7 +36,7 @@ where
             "/families/{id}",
             with_family_auth(
                 &state,
-                DomainAction::ViewFamilyWorkspace,
+                RouteAccessPolicy::Require(FamilyMemberCapability::ViewFamilyWorkspace),
                 get(handlers::get_family::<R, P>),
             ),
         )
@@ -42,7 +44,7 @@ where
             "/families/{id}",
             with_family_auth(
                 &state,
-                DomainAction::ManageFamily,
+                RouteAccessPolicy::Require(FamilyMemberCapability::ManageFamily),
                 put(handlers::put_family::<R, P>),
             ),
         );
@@ -68,7 +70,7 @@ where
             "/families/{id}/invites",
             with_family_auth(
                 state,
-                DomainAction::ManageFamily,
+                RouteAccessPolicy::Require(FamilyMemberCapability::ManageFamily),
                 post(handlers::post_family_invite::<R, P>),
             ),
         )
@@ -80,7 +82,7 @@ where
             "/families/{id}/members",
             with_family_auth(
                 state,
-                DomainAction::ViewFamilyWorkspace,
+                RouteAccessPolicy::Require(FamilyMemberCapability::ViewFamilyWorkspace),
                 get(handlers::get_family_members::<R, P>),
             ),
         )
@@ -99,7 +101,7 @@ where
             "/families/{id}/members/{mid}/role",
             with_family_auth(
                 state,
-                DomainAction::ManageFamily,
+                RouteAccessPolicy::Require(FamilyMemberCapability::ManageFamily),
                 patch(handlers::patch_member_role::<R, P>),
             ),
         )
@@ -107,7 +109,7 @@ where
             "/families/{id}/members/{mid}",
             with_family_auth(
                 state,
-                DomainAction::ManageFamily,
+                RouteAccessPolicy::Require(FamilyMemberCapability::ManageFamily),
                 delete(handlers::delete_member::<R, P>),
             ),
         )
@@ -115,7 +117,7 @@ where
 
 fn with_family_auth<R, P>(
     state: &AppState<R, P>,
-    required_action: DomainAction,
+    policy: RouteAccessPolicy,
     method_router: MethodRouter<AppState<R, P>>,
 ) -> MethodRouter<AppState<R, P>>
 where
@@ -124,7 +126,7 @@ where
 {
     let auth_state = FamilyAuthState {
         membership_reader: Arc::clone(&state.repo),
-        required_action,
+        policy,
     };
     method_router.route_layer(middleware::from_fn_with_state(
         auth_state,

@@ -188,7 +188,7 @@ where
     let updated = state
         .category_repo
         .update(claims.family_id, category_id, |category| {
-            let events = category.soft_delete(claims.role, &claims.permissions)?;
+            let events = category.soft_delete(claims.actor())?;
             Ok(((), events))
         })
         .await?;
@@ -202,8 +202,7 @@ fn build_create_params(
 ) -> Result<CreateCategoryParams, DomainError> {
     Ok(CreateCategoryParams {
         family_id: claims.family_id,
-        caller_role: claims.role,
-        caller_permissions: claims.permissions.clone(),
+        actor: claims.actor(),
         name: CategoryName::try_new(req.name)?,
         kind: req.kind,
         icon: req.icon.map(CategoryIcon::try_new).transpose()?,
@@ -226,8 +225,7 @@ fn apply_category_update(
 ) -> Result<(CategoryResponse, Vec<DomainEvent>), DomainError> {
     // Cloned per attempt because OCC retries may re-execute this closure.
     let params = UpdateCategoryParams {
-        caller_role: claims.role,
-        caller_permissions: claims.permissions.clone(),
+        actor: claims.actor(),
         name: fields.name.clone(),
         icon: fields.icon.clone(),
         color: fields.color.clone(),

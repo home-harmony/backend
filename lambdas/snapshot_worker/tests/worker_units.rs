@@ -129,6 +129,23 @@ fn affected_accounts_uses_original_business_month_for_deletes_and_both_legs_for_
         ])
     );
 
+    let reversal_ledgerized = DomainEvent::LoanPaymentReversalLedgerized {
+        family_id,
+        payment_id: domain::shared_kernel::LoanPaymentId::now_v7(),
+        reversal_transaction_id: TransactionId::now_v7(),
+        amendment_of_id: TransactionId::now_v7(),
+        source_account_id: None,
+        destination_account_id: Some(a),
+        amount: usd(25_000),
+        original_occurred_at: utc(2026, 9, 10),
+        reversed_by: MemberId::new_v4(),
+        occurred_at: utc(2026, 12, 3),
+    };
+    assert_eq!(
+        affected_accounts(&reversal_ledgerized).ok(),
+        Some(vec![((family_id, a), ym("2026-09"))])
+    );
+
     let unrelated = DomainEvent::MemberRemoved {
         family_id,
         member_id: MemberId::new_v4(),

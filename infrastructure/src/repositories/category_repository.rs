@@ -182,8 +182,8 @@ pub(super) fn reconstitute_category(row: CategoryRow) -> Result<Category, Domain
     let color = parse_optional_color(row.color)?;
 
     Ok(Category::reconstitute(CategoryParams {
-        id: CategoryId::from_uuid(row.id),
-        family_id: row.family_id.map(FamilyId::from_uuid),
+        id: CategoryId::from_uuid_unchecked(row.id),
+        family_id: row.family_id.map(FamilyId::from_uuid_unchecked),
         name,
         kind,
         icon,

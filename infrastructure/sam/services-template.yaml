@@ -277,6 +277,102 @@ Resources:
             Path: /transactions/{id}
             Method: DELETE
 
+  # ─── Debt Planner & Repayment Optimizer Microservice Lambda ─────────────────
+  FamilyLedgerDebtPlannerServiceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "familyledger-debt-planner-service-${Environment}"
+      Description: "Debt Planner bounded context API (loan kinds, loans, payments, reversals, payoff plans)"
+      CodeUri: ../../target/lambda/debt_planner_service/
+      Handler: bootstrap
+      Role:
+        Fn::ImportValue: !Sub "${DataStackName}-ServiceRoleArn"
+      Environment:
+        Variables:
+          DSQL_ENDPOINT: !Sub "${DsqlClusterIdentifier}.dsql.${AWS::Region}.on.aws"
+          DSQL_USER: !Ref DsqlUser
+          EVENT_BUS_NAME:
+            Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
+      Events:
+        ListLoanKinds:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loan-kinds
+            Method: GET
+        CreateLoanKind:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loan-kinds
+            Method: POST
+        UpdateLoanKind:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loan-kinds/{id}
+            Method: PUT
+        DeleteLoanKind:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loan-kinds/{id}
+            Method: DELETE
+        ListLoans:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans
+            Method: GET
+        CreateLoan:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans
+            Method: POST
+        GenerateRepaymentPlan:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans/repayment-plan/generate
+            Method: POST
+        GetLoan:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans/{id}
+            Method: GET
+        UpdateLoan:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans/{id}
+            Method: PUT
+        DeleteLoan:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans/{id}
+            Method: DELETE
+        RecordLoanPayment:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans/{id}/payments
+            Method: POST
+        ListLoanPayments:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans/{id}/payments
+            Method: GET
+        ReverseLoanPayment:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans/{id}/payments/{payment_id}/reverse
+            Method: POST
+
   # ─── Snapshot Worker (ADR-0006 §A6) ─────────────────────────────────────────
   # Keeps watermarked AccountBalanceSnapshots close to the ledger. Balances are exact without
   # it (the read adds the watermark delta); the worker only shrinks that delta.
@@ -306,8 +402,8 @@ Resources:
       EventBusName:
         Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
       EventPattern:
-        source: [familyledger.ledger_service]
-        detail-type: [TransactionRecorded, TransactionReversed, TransactionDeleted]
+        source: [familyledger.ledger_service, familyledger.ledger_events]
+        detail-type: [TransactionRecorded, TransactionReversed, TransactionDeleted, LoanPaymentReversalLedgerized]
       Targets:
         - Id: SnapshotEventsQueue
           Arn: !GetAtt SnapshotEventsQueue.Arn
@@ -414,6 +510,278 @@ Resources:
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
 
+  # ─── Loan Payment Choreography: ledger_events & debt_events (ADR-0009, B4) ───
+  LedgerEventsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "familyledger-ledger-events-dlq-${Environment}"
+      MessageRetentionPeriod: 1209600 # 14 days
+      SqsManagedSseEnabled: true
+
+  LedgerEventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "familyledger-ledger-events-${Environment}"
+      VisibilityTimeout: 180 # 6 x consumer timeout (30 s)
+      MessageRetentionPeriod: 345600 # 4 days
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt LedgerEventsDeadLetterQueue.Arn
+        maxReceiveCount: 5
+
+  LedgerLoanPaymentEventsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "familyledger-ledger-loan-payment-events-${Environment}"
+      Description: "Routes LoanPaymentRecorded and LoanPaymentReversed events to ledger_events"
+      EventBusName:
+        Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
+      EventPattern:
+        source: [familyledger.debt_planner_service, familyledger.debt_events]
+        detail-type: [LoanPaymentRecorded, LoanPaymentReversed]
+      Targets:
+        - Id: LedgerEventsQueue
+          Arn: !GetAtt LedgerEventsQueue.Arn
+
+  LedgerEventsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref LedgerEventsQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowLedgerLoanPaymentEventsRule
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt LedgerEventsQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt LedgerLoanPaymentEventsRule.Arn
+
+  LedgerEventsQueueConsumePolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub "familyledger-ledger-events-sqs-${Environment}"
+      Roles:
+        - !Sub "familyledger-service-role-${Environment}"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowLedgerEventsQueueConsume
+            Effect: Allow
+            Action:
+              - sqs:ReceiveMessage
+              - sqs:DeleteMessage
+              - sqs:GetQueueAttributes
+              - sqs:ChangeMessageVisibility
+            Resource: !GetAtt LedgerEventsQueue.Arn
+
+  FamilyLedgerLedgerEventsFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: LedgerEventsQueueConsumePolicy
+    Properties:
+      FunctionName: !Sub "familyledger-ledger-events-${Environment}"
+      Description: "Ledgerizes LoanPaymentRecorded and LoanPaymentReversed events into immutable ledger transactions"
+      CodeUri: ../../target/lambda/ledger_events/
+      Handler: bootstrap
+      Timeout: 30
+      Role:
+        Fn::ImportValue: !Sub "${DataStackName}-ServiceRoleArn"
+      Environment:
+        Variables:
+          DSQL_ENDPOINT: !Sub "${DsqlClusterIdentifier}.dsql.${AWS::Region}.on.aws"
+          DSQL_USER: !Ref DsqlUser
+          EVENT_BUS_NAME:
+            Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
+      Events:
+        LoanPaymentEvents:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt LedgerEventsQueue.Arn
+            BatchSize: 10
+            MaximumBatchingWindowInSeconds: 5
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            ScalingConfig:
+              MaximumConcurrency: 2
+
+  LedgerEventsDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "familyledger-ledger-events-dlq-${Environment}"
+      AlarmDescription: "ledger_events messages reached the DLQ; investigate before reconciliation window expires"
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt LedgerEventsDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  DebtEventsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "familyledger-debt-events-dlq-${Environment}"
+      MessageRetentionPeriod: 1209600 # 14 days
+      SqsManagedSseEnabled: true
+
+  DebtEventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "familyledger-debt-events-${Environment}"
+      VisibilityTimeout: 360 # 6 x consumer timeout (60 s)
+      MessageRetentionPeriod: 345600 # 4 days
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DebtEventsDeadLetterQueue.Arn
+        maxReceiveCount: 5
+
+  DebtLedgerEventsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "familyledger-debt-ledger-events-${Environment}"
+      Description: "Routes LoanPaymentLedgerized and LoanPaymentReversalLedgerized events back to debt_events"
+      EventBusName:
+        Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
+      EventPattern:
+        source: [familyledger.ledger_events]
+        detail-type: [LoanPaymentLedgerized, LoanPaymentReversalLedgerized]
+      Targets:
+        - Id: DebtEventsQueue
+          Arn: !GetAtt DebtEventsQueue.Arn
+
+  DebtEventsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref DebtEventsQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowDebtLedgerEventsRule
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt DebtEventsQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt DebtLedgerEventsRule.Arn
+
+  DebtEventsQueueConsumePolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub "familyledger-debt-events-sqs-${Environment}"
+      Roles:
+        - !Sub "familyledger-service-role-${Environment}"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowDebtEventsQueueConsume
+            Effect: Allow
+            Action:
+              - sqs:ReceiveMessage
+              - sqs:DeleteMessage
+              - sqs:GetQueueAttributes
+              - sqs:ChangeMessageVisibility
+            Resource: !GetAtt DebtEventsQueue.Arn
+
+  FamilyLedgerDebtEventsFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: DebtEventsQueueConsumePolicy
+    Properties:
+      FunctionName: !Sub "familyledger-debt-events-${Environment}"
+      Description: "Links LoanPaymentLedgerized and LoanPaymentReversalLedgerized transactions and runs 15-min reconciliation sweeps"
+      CodeUri: ../../target/lambda/debt_events/
+      Handler: bootstrap
+      Timeout: 60
+      Role:
+        Fn::ImportValue: !Sub "${DataStackName}-ServiceRoleArn"
+      Environment:
+        Variables:
+          DSQL_ENDPOINT: !Sub "${DsqlClusterIdentifier}.dsql.${AWS::Region}.on.aws"
+          DSQL_USER: !Ref DsqlUser
+          EVENT_BUS_NAME:
+            Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
+      Events:
+        LedgerEvents:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt DebtEventsQueue.Arn
+            BatchSize: 10
+            MaximumBatchingWindowInSeconds: 5
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            ScalingConfig:
+              MaximumConcurrency: 2
+        ReconciliationSweep:
+          Type: ScheduleV2
+          Properties:
+            Name: !Sub "familyledger-debt-sweep-${Environment}"
+            Description: "Republishes pending LoanPaymentRecorded and LoanPaymentReversed events (>= 10 min)"
+            ScheduleExpression: "rate(15 minutes)"
+            ScheduleExpressionTimezone: UTC
+            Input: '{"job":"reconciliation_sweep"}'
+            RetryPolicy:
+              MaximumRetryAttempts: 2
+
+  DebtEventsDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "familyledger-debt-events-dlq-${Environment}"
+      AlarmDescription: "debt_events messages reached the DLQ; investigate loan payment linking failures"
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt DebtEventsDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  DebtStalePendingPaymentsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "familyledger-debt-stale-pending-payments-${Environment}"
+      AlarmDescription: "One or more loan payments stayed pending ledgerization > 1 hour"
+      Namespace: FamilyLedger/Debt
+      MetricName: StalePendingLoanPayments
+      Dimensions:
+        - Name: Environment
+          Value: !Ref Environment
+      Statistic: Maximum
+      # Two 15-minute sweep runs per period, so one late run never leaves an empty period.
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      # A sweep that stops emitting (Lambda/Scheduler down) must surface as INSUFFICIENT_DATA.
+      TreatMissingData: missing
+
+  DebtFailedLoanPaymentLedgerizationsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "familyledger-debt-failed-ledgerizations-${Environment}"
+      AlarmDescription: "A loan payment exhausted its ledger republishes (ledger_failed_at set); follow runbook §4.8"
+      Namespace: FamilyLedger/Debt
+      MetricName: FailedLoanPaymentLedgerizations
+      Dimensions:
+        - Name: Environment
+          Value: !Ref Environment
+      Statistic: Sum
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      # Each failed payment is counted once (the run that marks it); no data is not an incident.
+      TreatMissingData: notBreaching
+
 Outputs:
   ApiGatewayUrl:
     Value: !Sub "https://${FamilyLedgerApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}"
@@ -431,6 +799,10 @@ Outputs:
     Value: !Ref FamilyLedgerLedgerServiceFunction
   LedgerServiceFunctionArn:
     Value: !GetAtt FamilyLedgerLedgerServiceFunction.Arn
+  DebtPlannerServiceFunctionName:
+    Value: !Ref FamilyLedgerDebtPlannerServiceFunction
+  DebtPlannerServiceFunctionArn:
+    Value: !GetAtt FamilyLedgerDebtPlannerServiceFunction.Arn
   SnapshotWorkerFunctionName:
     Value: !Ref FamilyLedgerSnapshotWorkerFunction
   SnapshotWorkerFunctionArn:
@@ -439,3 +811,19 @@ Outputs:
     Value: !Ref SnapshotEventsQueue
   SnapshotEventsDeadLetterQueueUrl:
     Value: !Ref SnapshotEventsDeadLetterQueue
+  LedgerEventsFunctionName:
+    Value: !Ref FamilyLedgerLedgerEventsFunction
+  LedgerEventsFunctionArn:
+    Value: !GetAtt FamilyLedgerLedgerEventsFunction.Arn
+  LedgerEventsQueueUrl:
+    Value: !Ref LedgerEventsQueue
+  LedgerEventsDeadLetterQueueUrl:
+    Value: !Ref LedgerEventsDeadLetterQueue
+  DebtEventsFunctionName:
+    Value: !Ref FamilyLedgerDebtEventsFunction
+  DebtEventsFunctionArn:
+    Value: !GetAtt FamilyLedgerDebtEventsFunction.Arn
+  DebtEventsQueueUrl:
+    Value: !Ref DebtEventsQueue
+  DebtEventsDeadLetterQueueUrl:
+    Value: !Ref DebtEventsDeadLetterQueue

@@ -280,23 +280,26 @@ async fn post_accounts_enforces_numeric_19_4_bounds_and_validation_errors() {
         .unwrap();
     }
 
-    let neg_limit =
-        json!({"name": "CC", "kind": "credit_card", "currency": "USD", "credit_limit": "-1.00"});
-    let req = post_req(
-        "/accounts",
-        fx.owner.user_id,
-        &fx.family_header(),
-        &neg_limit.to_string(),
-    )
-    .unwrap();
-    assert_problem(
-        app.clone(),
-        req,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "NEGATIVE_AMOUNT",
-    )
-    .await
-    .unwrap();
+    // Zero and negative limits are both rejected: "no limit" is an absent field.
+    for limit in ["0.00", "-1.00"] {
+        let non_positive_limit =
+            json!({"name": "CC", "kind": "credit_card", "currency": "USD", "credit_limit": limit});
+        let req = post_req(
+            "/accounts",
+            fx.owner.user_id,
+            &fx.family_header(),
+            &non_positive_limit.to_string(),
+        )
+        .unwrap();
+        assert_problem(
+            app.clone(),
+            req,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "NON_POSITIVE_AMOUNT",
+        )
+        .await
+        .unwrap();
+    }
 
     let bad_json = post_req(
         "/accounts",
@@ -890,7 +893,7 @@ async fn put_account_validates_credit_limit_and_handles_400_404_410() {
         app.clone(),
         req,
         StatusCode::UNPROCESSABLE_ENTITY,
-        "NEGATIVE_AMOUNT",
+        "NON_POSITIVE_AMOUNT",
     )
     .await
     .unwrap();

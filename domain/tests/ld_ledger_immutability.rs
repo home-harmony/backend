@@ -1,9 +1,9 @@
 //! Blind spec-backed conformance tests for `backend/specs/domain/ledger-immutability.md`
-//! (`LD-01`..`LD-27`).
+//! (`LD-01`..`LD-28`).
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, SubsecRound, Utc};
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
@@ -13,19 +13,26 @@ use domain::events::DomainEvent;
 use domain::ledger::{
     AccountAccess, AmendTransactionParams, AmendedPair, Category, CategoryIcon, CategoryKind,
     CategoryName, CategoryParams, CreateCategoryParams, RecordCashWithdrawalParams,
-    RecordExpenseParams, RecordIncomeParams, RecordTransferParams, Tag, Transaction,
-    TransactionCapabilities, TransactionDescription, TransactionIdempotencyPayload,
-    TransactionKind, TransactionParams, UpdateCategoryParams, derive_reversal_idempotency_key,
+    RecordExpenseParams, RecordIncomeParams, RecordLoanPaymentTxParams, RecordTransferParams, Tag,
+    Transaction, TransactionCapabilities, TransactionDescription, TransactionIdempotencyPayload,
+    TransactionKind, TransactionParams, UpdateCategoryParams, derive_loan_payment_idempotency_key,
+    derive_reversal_idempotency_key, loan_payment_occurred_at,
 };
 use domain::shared_kernel::{
-    AccountId, CategoryId, CurrencyCode, FamilyId, HexColor, MemberId, Permission, PositiveMoney,
-    Role, SignedMoney, TransactionId,
+    AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, GuestPermission, HexColor,
+    LoanPaymentId, MemberId, PositiveMoney, Role, SignedMoney, TransactionId,
 };
 
 #[derive(Debug)]
 struct CallerSpec {
     role: Role,
-    permissions: &'static [Permission],
+    permissions: &'static [GuestPermission],
+}
+
+impl CallerSpec {
+    fn actor(&self, member_id: MemberId) -> FamilyActor {
+        FamilyActor::new(member_id, self.role, self.permissions)
+    }
 }
 
 const MEMBER_CALLER: CallerSpec = CallerSpec {
@@ -40,7 +47,7 @@ const OWNER_CALLER: CallerSpec = CallerSpec {
 
 const VIEW_ALL_GUEST_CALLER: CallerSpec = CallerSpec {
     role: Role::Guest,
-    permissions: &[Permission::ViewAllTransactions],
+    permissions: &[GuestPermission::ViewAllTransactions],
 };
 
 /// Caller matrix of `LD-26`: Owner, Member, Child, Guest with `RecordOwn` / `RecordAny` /
@@ -60,15 +67,15 @@ const LD_26_CALLERS: &[CallerSpec] = &[
     },
     CallerSpec {
         role: Role::Guest,
-        permissions: &[Permission::RecordOwnTransactions],
+        permissions: &[GuestPermission::RecordOwnTransactions],
     },
     CallerSpec {
         role: Role::Guest,
-        permissions: &[Permission::RecordAnyTransaction],
+        permissions: &[GuestPermission::RecordAnyTransaction],
     },
     CallerSpec {
         role: Role::Guest,
-        permissions: &[Permission::ViewAllTransactions],
+        permissions: &[GuestPermission::ViewAllTransactions],
     },
     CallerSpec {
         role: Role::Guest,
@@ -151,7 +158,7 @@ const ALL_CATEGORY_CALLERS: &[CallerSpec] = &[
     },
     CallerSpec {
         role: Role::Guest,
-        permissions: &[Permission::RecordAnyTransaction],
+        permissions: &[GuestPermission::RecordAnyTransaction],
     },
     CallerSpec {
         role: Role::Child,
@@ -159,7 +166,7 @@ const ALL_CATEGORY_CALLERS: &[CallerSpec] = &[
     },
     CallerSpec {
         role: Role::Guest,
-        permissions: &[Permission::RecordOwnTransactions],
+        permissions: &[GuestPermission::RecordOwnTransactions],
     },
     CallerSpec {
         role: Role::Guest,
@@ -178,13 +185,13 @@ const RECORD_ANY_CALLERS: &[CallerSpec] = &[
     },
     CallerSpec {
         role: Role::Guest,
-        permissions: &[Permission::RecordAnyTransaction],
+        permissions: &[GuestPermission::RecordAnyTransaction],
     },
     CallerSpec {
         role: Role::Guest,
         permissions: &[
-            Permission::RecordAnyTransaction,
-            Permission::RecordOwnTransactions,
+            GuestPermission::RecordAnyTransaction,
+            GuestPermission::RecordOwnTransactions,
         ],
     },
 ];
@@ -196,7 +203,7 @@ const LACKS_RECORD_ANY_CALLERS: &[CallerSpec] = &[
     },
     CallerSpec {
         role: Role::Child,
-        permissions: &[Permission::RecordAnyTransaction],
+        permissions: &[GuestPermission::RecordAnyTransaction],
     },
     CallerSpec {
         role: Role::Guest,
@@ -204,15 +211,18 @@ const LACKS_RECORD_ANY_CALLERS: &[CallerSpec] = &[
     },
     CallerSpec {
         role: Role::Guest,
-        permissions: &[Permission::RecordOwnTransactions],
+        permissions: &[GuestPermission::RecordOwnTransactions],
     },
     CallerSpec {
         role: Role::Guest,
-        permissions: &[Permission::ViewAllTransactions],
+        permissions: &[GuestPermission::ViewAllTransactions],
     },
     CallerSpec {
         role: Role::Guest,
-        permissions: &[Permission::ViewBudget, Permission::ManageOwnAccounts],
+        permissions: &[
+            GuestPermission::ViewBudget,
+            GuestPermission::ManageOwnAccounts,
+        ],
     },
 ];
 
@@ -223,17 +233,17 @@ const RECORD_OWN_ONLY_CALLERS: &[CallerSpec] = &[
     },
     CallerSpec {
         role: Role::Child,
-        permissions: &[Permission::RecordAnyTransaction],
+        permissions: &[GuestPermission::RecordAnyTransaction],
     },
     CallerSpec {
         role: Role::Guest,
-        permissions: &[Permission::RecordOwnTransactions],
+        permissions: &[GuestPermission::RecordOwnTransactions],
     },
     CallerSpec {
         role: Role::Guest,
         permissions: &[
-            Permission::RecordOwnTransactions,
-            Permission::ViewAllTransactions,
+            GuestPermission::RecordOwnTransactions,
+            GuestPermission::ViewAllTransactions,
         ],
     },
 ];
@@ -245,19 +255,19 @@ const NO_RECORD_PERMISSION_CALLERS: &[CallerSpec] = &[
     },
     CallerSpec {
         role: Role::Guest,
-        permissions: &[Permission::ViewAllTransactions],
+        permissions: &[GuestPermission::ViewAllTransactions],
     },
     CallerSpec {
         role: Role::Guest,
-        permissions: &[Permission::ViewAllAccounts],
+        permissions: &[GuestPermission::ViewAllAccounts],
     },
     CallerSpec {
         role: Role::Guest,
-        permissions: &[Permission::ManageOwnAccounts],
+        permissions: &[GuestPermission::ManageOwnAccounts],
     },
     CallerSpec {
         role: Role::Guest,
-        permissions: &[Permission::ViewBudget, Permission::ViewReports],
+        permissions: &[GuestPermission::ViewBudget, GuestPermission::ViewReports],
     },
 ];
 
@@ -620,10 +630,10 @@ fn assert_ld_01_system_category_immutable(caller: &CallerSpec) -> Result<(), Dom
         category_id: cat.id(),
     });
 
+    let actor = caller.actor(MemberId::new_v4());
     assert!(cat.is_system() && cat.family_id().is_none(), "LD-01");
     let update_res = cat.update(UpdateCategoryParams {
-        caller_role: caller.role,
-        caller_permissions: caller.permissions.to_vec(),
+        actor,
         name: CategoryName::try_new("Renamed System")?,
         icon: None,
         color: None,
@@ -631,10 +641,10 @@ fn assert_ld_01_system_category_immutable(caller: &CallerSpec) -> Result<(), Dom
     assert_eq!(update_res, expected, "LD-01: update by {:?}", caller.role);
     assert_eq!(cat, before, "LD-01: rejected update must not mutate state");
 
-    let del_res = cat.soft_delete(caller.role, caller.permissions);
+    let del_res = cat.soft_delete(actor);
     assert_eq!(del_res, expected, "LD-01: soft_delete by {:?}", caller.role);
 
-    let del_at_res = cat.soft_delete_at(caller.role, caller.permissions, base_time());
+    let del_at_res = cat.soft_delete_at(actor, base_time());
     assert_eq!(
         del_at_res, expected,
         "LD-01: soft_delete_at by {:?}",
@@ -649,10 +659,10 @@ fn assert_ld_02_authorized_category_lifecycle(
     kind: CategoryKind,
 ) -> Result<(), DomainError> {
     let family_id = FamilyId::new_v4();
+    let actor = caller.actor(MemberId::new_v4());
     let mut cat = Category::create_custom(CreateCategoryParams {
         family_id,
-        caller_role: caller.role,
-        caller_permissions: caller.permissions.to_vec(),
+        actor,
         name: CategoryName::try_new("Side Hustle")?,
         kind,
         icon: Some(CategoryIcon::try_new("briefcase")?),
@@ -664,8 +674,7 @@ fn assert_ld_02_authorized_category_lifecycle(
 
     let new_name = CategoryName::try_new("Updated Category")?;
     let update_events = cat.update(UpdateCategoryParams {
-        caller_role: caller.role,
-        caller_permissions: caller.permissions.to_vec(),
+        actor,
         name: new_name.clone(),
         icon: None,
         color: Some(HexColor::try_new("#112233")?),
@@ -675,7 +684,7 @@ fn assert_ld_02_authorized_category_lifecycle(
     assert!(cat.icon().is_none(), "LD-02");
 
     let deleted_ts = base_time() + Duration::hours(1);
-    let del_events = cat.soft_delete_at(caller.role, caller.permissions, deleted_ts)?;
+    let del_events = cat.soft_delete_at(actor, deleted_ts)?;
     assert!(del_events.is_empty(), "LD-02");
     assert!(
         cat.is_deleted() && cat.deleted_at() == Some(deleted_ts),
@@ -688,7 +697,7 @@ fn assert_ld_02_authorized_soft_delete_default_clock(
     caller: &CallerSpec,
 ) -> Result<(), DomainError> {
     let mut cat = custom_category(FamilyId::new_v4(), CategoryKind::Expense, "Temp", None)?;
-    let events = cat.soft_delete(caller.role, caller.permissions)?;
+    let events = cat.soft_delete(caller.actor(MemberId::new_v4()))?;
     assert!(events.is_empty(), "LD-02");
     assert!(cat.is_deleted() && cat.deleted_at().is_some(), "LD-02");
     Ok(())
@@ -699,8 +708,7 @@ fn assert_ld_02_unauthorized_category_create_rejected(
 ) -> Result<(), DomainError> {
     let create_res = Category::create_custom(CreateCategoryParams {
         family_id: FamilyId::new_v4(),
-        caller_role: caller.role,
-        caller_permissions: caller.permissions.to_vec(),
+        actor: caller.actor(MemberId::new_v4()),
         name: CategoryName::try_new("Blocked")?,
         kind: CategoryKind::Expense,
         icon: None,
@@ -721,9 +729,9 @@ fn assert_ld_02_unauthorized_category_mutate_rejected(
     let before = cat.clone();
     let expected = Err(DomainError::InsufficientRole { role: caller.role });
 
+    let actor = caller.actor(MemberId::new_v4());
     let upd_res = cat.update(UpdateCategoryParams {
-        caller_role: caller.role,
-        caller_permissions: caller.permissions.to_vec(),
+        actor,
         name: CategoryName::try_new("Edited")?,
         icon: None,
         color: None,
@@ -731,11 +739,7 @@ fn assert_ld_02_unauthorized_category_mutate_rejected(
     assert_eq!(upd_res, expected, "LD-02: update");
     assert_eq!(cat, before, "LD-02: rejected update must not mutate state");
 
-    assert_eq!(
-        cat.soft_delete(caller.role, caller.permissions),
-        expected,
-        "LD-02: soft_delete"
-    );
+    assert_eq!(cat.soft_delete(actor), expected, "LD-02: soft_delete");
     assert!(!cat.is_deleted(), "LD-02");
     Ok(())
 }
@@ -750,9 +754,7 @@ fn assert_ld_03_income_with_category(use_system: bool) -> Result<(), DomainError
     let key = Uuid::new_v4();
     let params = RecordIncomeParams {
         family_id,
-        caller_member_id: member_id,
-        caller_role: Role::Member,
-        caller_permissions: &[],
+        actor: FamilyActor::new(member_id, Role::Member, &[]),
         destination_account: &dest,
         category: Some(&cat),
         amount: positive_usd(250_000)?,
@@ -832,9 +834,7 @@ fn assert_ld_04_expense_with_category(use_system: bool) -> Result<(), DomainErro
     let (tx, events) = Transaction::record_expense_at(
         RecordExpenseParams {
             family_id,
-            caller_member_id: member_id,
-            caller_role: Role::Member,
-            caller_permissions: &[],
+            actor: FamilyActor::new(member_id, Role::Member, &[]),
             source_account: &src,
             category: Some(&cat),
             amount: amount.clone(),
@@ -1418,7 +1418,7 @@ fn assert_ld_11_deleted_refs_on_expense() -> Result<(), DomainError> {
     let active_src = account_access(member_id, AccountKind::DebitCard, false)?;
     let active_cat = system_category(CategoryKind::Expense, "Food")?;
     let mut deleted_cat = custom_category(family_id, CategoryKind::Expense, "Snacks", None)?;
-    deleted_cat.soft_delete_at(Role::Member, &[], base_time())?;
+    deleted_cat.soft_delete_at(FamilyActor::new(member_id, Role::Member, &[]), base_time())?;
 
     assert_eq!(
         record_expense_for(member_id, &caller, &deleted_src, Some(&active_cat)),
@@ -1765,9 +1765,7 @@ fn sample_expense_tx(occurred_at: DateTime<Utc>, key: Uuid) -> Result<Transactio
     let (tx, _) = Transaction::record_expense_at(
         RecordExpenseParams {
             family_id: FamilyId::new_v4(),
-            caller_member_id: member_id,
-            caller_role: Role::Member,
-            caller_permissions: &[],
+            actor: FamilyActor::new(member_id, Role::Member, &[]),
             source_account: &src,
             category: Some(&cat),
             amount: positive_usd(5_000)?,
@@ -1814,16 +1812,14 @@ fn transfer_params<'a>(
     family_id: FamilyId,
     caller_member_id: MemberId,
     caller_role: Role,
-    caller_permissions: &'a [Permission],
+    caller_permissions: &'a [GuestPermission],
     source_account: &'a AccountAccess,
     destination_account: &'a AccountAccess,
     category: Option<&'a Category>,
 ) -> Result<RecordTransferParams<'a>, DomainError> {
     Ok(RecordTransferParams {
         family_id,
-        caller_member_id,
-        caller_role,
-        caller_permissions,
+        actor: FamilyActor::new(caller_member_id, caller_role, caller_permissions),
         source_account,
         destination_account,
         category,
@@ -1844,9 +1840,7 @@ fn record_income_for(
 ) -> Result<(Transaction, Vec<DomainEvent>), DomainError> {
     Transaction::record_income(RecordIncomeParams {
         family_id: FamilyId::new_v4(),
-        caller_member_id,
-        caller_role: caller.role,
-        caller_permissions: caller.permissions,
+        actor: caller.actor(caller_member_id),
         destination_account: dest,
         category: cat,
         amount: positive_usd(5_000)?,
@@ -1865,9 +1859,7 @@ fn record_expense_for(
 ) -> Result<(Transaction, Vec<DomainEvent>), DomainError> {
     Transaction::record_expense(RecordExpenseParams {
         family_id: FamilyId::new_v4(),
-        caller_member_id,
-        caller_role: caller.role,
-        caller_permissions: caller.permissions,
+        actor: caller.actor(caller_member_id),
         source_account: src,
         category: cat,
         amount: positive_usd(2_000)?,
@@ -1922,9 +1914,7 @@ fn transfer_params_with_amounts<'a>(
 ) -> RecordTransferParams<'a> {
     RecordTransferParams {
         family_id: FamilyId::new_v4(),
-        caller_member_id,
-        caller_role: Role::Member,
-        caller_permissions: &[],
+        actor: FamilyActor::new(caller_member_id, Role::Member, &[]),
         source_account,
         destination_account,
         category: None,
@@ -2111,9 +2101,7 @@ fn assert_ld_13_amend_income_reverses_destination_to_source() -> Result<(), Doma
             original: &original,
             is_already_amended: false,
             original_accounts: std::slice::from_ref(&dest),
-            caller_member_id: member_id,
-            caller_role: Role::Member,
-            caller_permissions: &[],
+            actor: FamilyActor::new(member_id, Role::Member, &[]),
             corrected_kind: TransactionKind::Income,
             source_account: None,
             destination_account: Some(&dest),
@@ -2226,9 +2214,7 @@ fn assert_ld_14_cross_currency_amend(as_withdrawal: bool) -> Result<(), DomainEr
             original: &original,
             is_already_amended: false,
             original_accounts: &[src.clone(), dst.clone()],
-            caller_member_id: member_id,
-            caller_role: Role::Member,
-            caller_permissions: &[],
+            actor: FamilyActor::new(member_id, Role::Member, &[]),
             corrected_kind: kind,
             source_account: Some(&src),
             destination_account: Some(&dst),
@@ -2387,9 +2373,7 @@ fn assert_ld_15_rejects_already_amended_target() -> Result<(), DomainError> {
 fn assert_ld_15_rejects_soft_deleted_target() -> Result<(), DomainError> {
     let (member_id, src, cat, mut original) = fixture_expense(5_000)?;
     original.soft_delete_at(
-        member_id,
-        Role::Member,
-        &[],
+        FamilyActor::new(member_id, Role::Member, &[]),
         false,
         std::slice::from_ref(&src),
         base_time(),
@@ -2433,7 +2417,12 @@ fn assert_ld_16_soft_delete_active_variants() -> Result<(), DomainError> {
 
     let touched = [bank.clone(), cash.clone()];
     for mut tx in txs {
-        let events = tx.soft_delete_at(member_id, Role::Member, &[], false, &touched, delete_ts)?;
+        let events = tx.soft_delete_at(
+            FamilyActor::new(member_id, Role::Member, &[]),
+            false,
+            &touched,
+            delete_ts,
+        )?;
         assert_eq!(tx.deleted_at(), Some(delete_ts), "LD-16");
         assert!(tx.is_deleted(), "LD-16");
         assert_deleted_event(&tx, member_id, delete_ts, &events, "LD-16");
@@ -2444,9 +2433,7 @@ fn assert_ld_16_soft_delete_active_variants() -> Result<(), DomainError> {
 fn assert_ld_16_soft_delete_default_clock() -> Result<(), DomainError> {
     let (member_id, src, _, mut tx) = fixture_expense(5_000)?;
     let events = tx.soft_delete(
-        member_id,
-        Role::Owner,
-        &[],
+        FamilyActor::new(member_id, Role::Owner, &[]),
         false,
         std::slice::from_ref(&src),
     )?;
@@ -2477,13 +2464,14 @@ fn assert_ld_16_soft_delete_rejects_invalid_states() -> Result<(), DomainError> 
     let ts = base_time() + Duration::minutes(10);
     let touched = std::slice::from_ref(&src);
 
+    let owner_actor = FamilyActor::new(member_id, Role::Owner, &[]);
     let rev_res = pair
         .reversal
-        .soft_delete_at(member_id, Role::Owner, &[], false, touched, ts);
+        .soft_delete_at(owner_actor, false, touched, ts);
     assert_eq!(rev_res, Err(DomainError::CannotAmendReversal), "LD-16");
     assert!(pair.reversal.deleted_at().is_none(), "LD-16");
 
-    let amended_res = original.soft_delete_at(member_id, Role::Owner, &[], true, touched, ts);
+    let amended_res = original.soft_delete_at(owner_actor, true, touched, ts);
     assert_eq!(
         amended_res,
         Err(DomainError::TransactionAlreadyAmended {
@@ -2501,15 +2489,9 @@ fn assert_ld_16_rejects_second_delete(
     touched: &[AccountAccess],
     first_ts: DateTime<Utc>,
 ) -> Result<(), DomainError> {
-    tx.soft_delete_at(member_id, Role::Owner, &[], false, touched, first_ts)?;
-    let second = tx.soft_delete_at(
-        member_id,
-        Role::Owner,
-        &[],
-        false,
-        touched,
-        first_ts + Duration::minutes(5),
-    );
+    let owner_actor = FamilyActor::new(member_id, Role::Owner, &[]);
+    tx.soft_delete_at(owner_actor, false, touched, first_ts)?;
+    let second = tx.soft_delete_at(owner_actor, false, touched, first_ts + Duration::minutes(5));
     assert_eq!(
         second,
         Err(DomainError::TransactionDeleted {
@@ -2550,7 +2532,7 @@ fn assert_ld_17_other_member_rejected(caller: &CallerSpec) -> Result<(), DomainE
     }
 
     let del_res = original
-        .soft_delete_at(m2, caller.role, caller.permissions, false, touched, now)
+        .soft_delete_at(caller.actor(m2), false, touched, now)
         .map(|_| ());
     assert_eq!(del_res, expected, "LD-17: M2 soft_delete rejected");
     assert!(original.deleted_at().is_none(), "LD-17: no mutation");
@@ -2593,8 +2575,7 @@ fn assert_ld_17_own_recorder_succeeds(caller: &CallerSpec) -> Result<(), DomainE
         Err(DomainError::InsufficientRole { role: caller.role }),
         "LD-17: own recorder cannot amend onto M2's account"
     );
-    let del_events =
-        original.soft_delete_at(m1, caller.role, caller.permissions, false, touched, now)?;
+    let del_events = original.soft_delete_at(caller.actor(m1), false, touched, now)?;
     assert_eq!(original.deleted_at(), Some(now), "LD-17: own soft_delete");
     assert_deleted_event(&original, m1, now, &del_events, "LD-17");
     Ok(())
@@ -2626,7 +2607,7 @@ fn assert_ld_17_no_permission_own_recorder_rejected(
     );
 
     let del_res = original
-        .soft_delete_at(m1, caller.role, caller.permissions, false, touched, now)
+        .soft_delete_at(caller.actor(m1), false, touched, now)
         .map(|_| ());
     assert_eq!(del_res, expected, "LD-17: no-perm own soft_delete rejected");
     assert!(original.deleted_at().is_none(), "LD-17");
@@ -2657,8 +2638,7 @@ fn assert_ld_17_record_any_succeeds_for_other_member(
     assert_eq!(pair.corrected.recorded_by(), m2, "LD-17");
     assert_amend_events(&original, &pair, m2, &events, "LD-17");
 
-    let del_events =
-        original.soft_delete_at(m2, caller.role, caller.permissions, false, touched, now)?;
+    let del_events = original.soft_delete_at(caller.actor(m2), false, touched, now)?;
     assert_eq!(
         original.deleted_at(),
         Some(now),
@@ -2686,9 +2666,7 @@ fn fixture_expense_at(
     let (tx, _) = Transaction::record_expense_at(
         RecordExpenseParams {
             family_id,
-            caller_member_id: member_id,
-            caller_role: Role::Member,
-            caller_permissions: &[],
+            actor: FamilyActor::new(member_id, Role::Member, &[]),
             source_account: &src,
             category: Some(&cat),
             amount: positive_usd(cents)?,
@@ -2739,9 +2717,7 @@ fn amend_expense_params<'a>(
         original,
         is_already_amended,
         original_accounts,
-        caller_member_id,
-        caller_role: caller.role,
-        caller_permissions: caller.permissions,
+        actor: caller.actor(caller_member_id),
         corrected_kind: TransactionKind::Expense,
         source_account: Some(source_account),
         destination_account: None,
@@ -2977,9 +2953,7 @@ fn assert_ld_23_deleted_event_payload() -> Result<(), DomainError> {
     let (member_id, src, cat, mut tx) = fixture_expense_at(10_000, original_at, original_at)?;
 
     let events = tx.soft_delete_at(
-        member_id,
-        Role::Member,
-        &[],
+        FamilyActor::new(member_id, Role::Member, &[]),
         false,
         std::slice::from_ref(&src),
         now,
@@ -3074,7 +3048,12 @@ fn assert_ld_24_amend_created_at() -> Result<(), DomainError> {
 fn assert_ld_24_soft_delete_deleted_at() -> Result<(), DomainError> {
     let (raw, truncated) = ld_24_now()?;
     let (member_id, src, _, mut tx) = fixture_expense(5_000)?;
-    tx.soft_delete_at(member_id, Role::Member, &[], false, &[src], raw)?;
+    tx.soft_delete_at(
+        FamilyActor::new(member_id, Role::Member, &[]),
+        false,
+        &[src],
+        raw,
+    )?;
     assert_eq!(tx.deleted_at(), Some(truncated), "LD-24: deleted_at");
     Ok(())
 }
@@ -3287,7 +3266,12 @@ fn assert_ld_25_b_soft_deleted_row() -> Result<(), DomainError> {
     let accounts = two_accounts(m1)?;
     let touched = row_touched(RowKind::Expense, &accounts);
     let mut row = build_row(RowKind::Expense, m1, &accounts)?;
-    row.soft_delete_at(m1, Role::Owner, &[], false, &touched, base_time())?;
+    row.soft_delete_at(
+        FamilyActor::new(m1, Role::Owner, &[]),
+        false,
+        &touched,
+        base_time(),
+    )?;
     assert!(row.is_deleted(), "LD-25 (b): fixture");
     assert_ld_25_flags_for_all_permitted_callers("(b)", &row, false, &touched, NO_CAPABILITIES);
     Ok(())
@@ -3717,13 +3701,7 @@ fn capabilities(
     touched: &[AccountAccess],
     actor: Actor<'_>,
 ) -> TransactionCapabilities {
-    tx.capabilities_for(
-        is_already_amended,
-        touched,
-        actor.id,
-        actor.spec.role,
-        actor.spec.permissions,
-    )
+    tx.capabilities_for(is_already_amended, touched, actor.spec.actor(actor.id))
 }
 
 /// Amends `original` with a corrected `Expense` payload valid for the caller: a fresh active
@@ -3761,9 +3739,7 @@ fn try_soft_delete(
     let mut clone = original.clone();
     let res = clone
         .soft_delete_at(
-            actor.id,
-            actor.spec.role,
-            actor.spec.permissions,
+            actor.spec.actor(actor.id),
             is_already_amended,
             touched,
             mutation_now(),
@@ -3797,7 +3773,7 @@ fn assert_mutations_rejected(
 
     let mut default_clock = original.clone();
     let res = default_clock
-        .soft_delete(actor.id, caller.role, caller.permissions, false, touched)
+        .soft_delete(caller.actor(actor.id), false, touched)
         .map(|_| ());
     assert_eq!(
         res.as_ref().err(),
@@ -3846,5 +3822,253 @@ fn assert_mutations_succeed(
         Some(mutation_now()),
         "{rule}: deleted_at"
     );
+    Ok(())
+}
+
+// ─── LD-28: LoanPayment ledgerization ────────────────────────────────────────
+
+#[test]
+fn ld_28_record_loan_payment_builds_transaction_and_ordered_events() -> Result<(), DomainError> {
+    let family_id = FamilyId::new_v4();
+    let payment_id = LoanPaymentId::now_v7();
+    let recorded_by = MemberId::new_v4();
+    let source_account = account_with_currency(recorded_by, AccountKind::BankAccount, "EUR")?;
+    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+    let amount = PositiveMoney::new(Decimal::new(25_000, 2), currency("EUR")?)?;
+    let description = Some(TransactionDescription::try_new("Mortgage")?);
+    let now = Utc::now().trunc_subsecs(6);
+
+    let (tx, events) = Transaction::record_loan_payment_at(
+        RecordLoanPaymentTxParams {
+            family_id,
+            payment_id,
+            recorded_by,
+            source_account: &source_account,
+            paid_at,
+            amount: amount.clone(),
+            description: description.clone(),
+        },
+        now,
+    )?;
+
+    assert_eq!(tx.kind(), TransactionKind::LoanPayment);
+    assert_eq!(tx.id().as_uuid().get_version_num(), 7);
+    assert_eq!(tx.family_id(), family_id);
+    assert_eq!(tx.source_account_id(), Some(source_account.account_id));
+    assert_eq!(tx.destination_account_id(), None);
+    assert_eq!(tx.destination_amount(), None);
+    assert_eq!(tx.category_id(), None);
+    assert_eq!(tx.description(), description.as_ref());
+    assert_eq!(tx.amount(), &amount);
+    // Revised 2026-12-09: derived, domain-separated key (not the raw payment id).
+    let derived = derive_loan_payment_idempotency_key(family_id, payment_id);
+    assert_eq!(tx.idempotency_key(), derived);
+    assert_eq!(
+        derived,
+        derive_loan_payment_idempotency_key(family_id, payment_id)
+    );
+    assert_eq!(derived.get_version_num(), 8);
+    assert_ne!(derived, payment_id.into_inner());
+    assert_ne!(
+        derived,
+        derive_reversal_idempotency_key(family_id, payment_id.into_inner())
+    );
+    assert_ne!(
+        derived,
+        derive_loan_payment_idempotency_key(FamilyId::new_v4(), payment_id)
+    );
+    assert_eq!(tx.occurred_at(), loan_payment_occurred_at(paid_at));
+    assert_eq!(
+        tx.occurred_at(),
+        "2026-12-10T12:00:00Z"
+            .parse::<DateTime<Utc>>()
+            .expect("valid RFC3339 timestamp")
+    );
+    assert_eq!(tx.recorded_by(), recorded_by);
+    assert_eq!(tx.created_at(), now);
+
+    assert_eq!(events.len(), 2);
+    assert!(matches!(
+        &events[0],
+        DomainEvent::TransactionRecorded {
+            family_id: ev_fid,
+            transaction_id: ev_tx_id,
+            kind: TransactionKind::LoanPayment,
+            source_account_id: Some(ev_src),
+            destination_account_id: None,
+            ..
+        } if *ev_fid == family_id && *ev_tx_id == tx.id() && *ev_src == source_account.account_id
+    ));
+    assert_eq!(
+        events[1],
+        DomainEvent::LoanPaymentLedgerized {
+            family_id,
+            payment_id,
+            transaction_id: tx.id(),
+            occurred_at: now,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn ld_28_record_loan_payment_rejects_deleted_payer_and_currency_mismatch() -> Result<(), DomainError>
+{
+    let family_id = FamilyId::new_v4();
+    let recorded_by = MemberId::new_v4();
+    let deleted_account = account_access(recorded_by, AccountKind::BankAccount, true)?;
+    let usd_amount = PositiveMoney::new(Decimal::new(25_000, 2), currency("USD")?)?;
+    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+
+    let deleted_res = Transaction::record_loan_payment_at(
+        RecordLoanPaymentTxParams {
+            family_id,
+            payment_id: LoanPaymentId::now_v7(),
+            recorded_by,
+            source_account: &deleted_account,
+            paid_at,
+            amount: usd_amount.clone(),
+            description: None,
+        },
+        Utc::now(),
+    );
+    assert_eq!(
+        deleted_res,
+        Err(DomainError::AccountDeleted {
+            account_id: deleted_account.account_id,
+        })
+    );
+
+    let eur_account = account_with_currency(recorded_by, AccountKind::BankAccount, "EUR")?;
+    let mismatch_res = Transaction::record_loan_payment_at(
+        RecordLoanPaymentTxParams {
+            family_id,
+            payment_id: LoanPaymentId::now_v7(),
+            recorded_by,
+            source_account: &eur_account,
+            paid_at,
+            amount: usd_amount,
+            description: None,
+        },
+        Utc::now(),
+    );
+    assert_eq!(
+        mismatch_res,
+        Err(DomainError::CurrencyMismatch {
+            expected: currency("EUR")?,
+            actual: currency("USD")?,
+        })
+    );
+    Ok(())
+}
+
+// ─── LD-31 & LD-32: Standalone LoanPayment reversal ──────────────────────────
+
+#[test]
+fn ld_31_reverse_loan_payment_creates_standalone_reversal_and_emits_reversal_ledgerized()
+-> Result<(), DomainError> {
+    let family_id = FamilyId::new_v4();
+    let payment_id = LoanPaymentId::now_v7();
+    let recorded_by = MemberId::new_v4();
+    let reversed_by = MemberId::new_v4();
+    let source_account = account_with_currency(recorded_by, AccountKind::BankAccount, "EUR")?;
+    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+    let amount = PositiveMoney::new(Decimal::new(25_000, 2), currency("EUR")?)?;
+    let t_record = Utc::now().trunc_subsecs(6);
+    let t_rev = t_record + Duration::minutes(5);
+
+    let (orig, _) = Transaction::record_loan_payment_at(
+        RecordLoanPaymentTxParams {
+            family_id,
+            payment_id,
+            recorded_by,
+            source_account: &source_account,
+            paid_at,
+            amount: amount.clone(),
+            description: Some(TransactionDescription::try_new("Mortgage")?),
+        },
+        t_record,
+    )?;
+
+    // Given state (revised 2026-12-09): T carries the derived loan-payment key.
+    assert_eq!(
+        orig.idempotency_key(),
+        derive_loan_payment_idempotency_key(family_id, payment_id)
+    );
+    let (reversal, events) =
+        Transaction::reverse_loan_payment_at(&orig, false, payment_id, reversed_by, t_rev)?;
+
+    assert_eq!(reversal.kind(), TransactionKind::Reversal);
+    assert_eq!(reversal.source_account_id(), None);
+    assert_eq!(
+        reversal.destination_account_id(),
+        Some(source_account.account_id)
+    );
+    assert_eq!(reversal.amount(), &amount);
+    assert_eq!(reversal.amendment_of_id(), Some(orig.id()));
+    assert_eq!(
+        reversal.idempotency_key(),
+        derive_reversal_idempotency_key(family_id, payment_id.into_inner())
+    );
+    assert_eq!(reversal.occurred_at(), orig.occurred_at());
+    assert_eq!(reversal.created_at(), t_rev);
+    assert_eq!(
+        events,
+        vec![DomainEvent::LoanPaymentReversalLedgerized {
+            family_id,
+            payment_id,
+            reversal_transaction_id: reversal.id(),
+            amendment_of_id: orig.id(),
+            source_account_id: None,
+            destination_account_id: Some(source_account.account_id),
+            amount,
+            original_occurred_at: orig.occurred_at(),
+            reversed_by,
+            occurred_at: t_rev,
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn ld_32_reverse_loan_payment_guards_already_amended_non_loan_payment_and_keeps_capabilities_locked()
+-> Result<(), DomainError> {
+    let family_id = FamilyId::new_v4();
+    let payment_id = LoanPaymentId::now_v7();
+    let member_id = MemberId::new_v4();
+    let source_account = account_with_currency(member_id, AccountKind::BankAccount, "EUR")?;
+    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+    let amount = PositiveMoney::new(Decimal::new(25_000, 2), currency("EUR")?)?;
+    let now = Utc::now().trunc_subsecs(6);
+
+    let (loan_tx, _) = Transaction::record_loan_payment_at(
+        RecordLoanPaymentTxParams {
+            family_id,
+            payment_id,
+            recorded_by: member_id,
+            source_account: &source_account,
+            paid_at,
+            amount,
+            description: None,
+        },
+        now,
+    )?;
+
+    assert_eq!(
+        Transaction::reverse_loan_payment_at(&loan_tx, true, payment_id, member_id, now),
+        Err(DomainError::TransactionAlreadyAmended {
+            transaction_id: loan_tx.id(),
+        })
+    );
+
+    let expense = sample_expense_tx(base_time(), Uuid::new_v4())?;
+    assert!(matches!(
+        Transaction::reverse_loan_payment_at(&expense, false, payment_id, member_id, now),
+        Err(DomainError::InvariantViolation { .. })
+    ));
+
+    let owner = FamilyActor::new(member_id, Role::Owner, &[]);
+    let caps = loan_tx.capabilities_for(true, &[source_account], owner);
+    assert!(!caps.can_amend && !caps.can_delete);
     Ok(())
 }

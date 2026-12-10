@@ -4,11 +4,14 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use domain::{
+    errors::DomainError,
     family::{
         Family, FamilyMember, FamilyName, FamilySummary, InviteToken, MemberDisplayName,
         MemberSummary, Relationship, UserFamilySummary,
     },
-    shared_kernel::{CurrencyCode, FamilyId, InviteTokenId, MemberId, Permission, Role, UserId},
+    shared_kernel::{
+        CurrencyCode, FamilyId, GuestPermission, InviteTokenId, MemberId, Role, UserId,
+    },
 };
 
 /// Request body for `POST /families`.
@@ -31,7 +34,7 @@ pub struct UpdateFamilyRequest {
 pub struct CreateInviteRequest {
     pub role: Role,
     #[serde(default)]
-    pub permissions: Vec<Permission>,
+    pub permissions: Vec<GuestPermission>,
     #[serde(default)]
     pub relationship: Option<String>,
     #[serde(default)]
@@ -50,7 +53,7 @@ pub struct AcceptInviteRequest {
 pub struct ChangeMemberRoleRequest {
     pub role: Role,
     #[serde(default)]
-    pub permissions: Vec<Permission>,
+    pub permissions: Vec<GuestPermission>,
 }
 
 /// Response body for `POST /families` (`201 Created`).
@@ -78,7 +81,7 @@ pub struct InviteResponse {
     pub token: InviteTokenId,
     pub family_id: FamilyId,
     pub role: Role,
-    pub permissions: Vec<Permission>,
+    pub permissions: Vec<GuestPermission>,
     pub relationship: Option<Relationship>,
     pub created_by: MemberId,
     pub created_at: DateTime<Utc>,
@@ -94,7 +97,7 @@ pub struct MemberResponse {
     pub user_id: UserId,
     pub display_name: MemberDisplayName,
     pub role: Role,
-    pub permissions: Vec<Permission>,
+    pub permissions: Vec<GuestPermission>,
     pub relationship: Option<Relationship>,
     pub joined_at: DateTime<Utc>,
 }
@@ -118,7 +121,7 @@ pub struct FamilySummaryDto {
 pub struct MemberSummaryDto {
     pub member_id: MemberId,
     pub role: Role,
-    pub permissions: Vec<Permission>,
+    pub permissions: Vec<GuestPermission>,
     pub display_name: MemberDisplayName,
 }
 
@@ -146,10 +149,18 @@ impl From<&Family> for FamilyResponse {
     }
 }
 
-impl From<&InviteToken> for InviteResponse {
-    fn from(invite: &InviteToken) -> Self {
-        Self {
-            token: invite.token(),
+/// Fails when the invite has no raw token, i.e. it was rehydrated rather than just created:
+/// only the creation response may reveal the bearer secret.
+impl TryFrom<&InviteToken> for InviteResponse {
+    type Error = DomainError;
+
+    fn try_from(invite: &InviteToken) -> Result<Self, Self::Error> {
+        let token = invite.token().ok_or_else(|| DomainError::Internal {
+            message: "invite response requires a freshly created invite with its raw token"
+                .to_owned(),
+        })?;
+        Ok(Self {
+            token,
             family_id: invite.family_id(),
             role: invite.role(),
             permissions: invite.permissions().to_vec(),
@@ -157,7 +168,7 @@ impl From<&InviteToken> for InviteResponse {
             created_by: invite.created_by(),
             created_at: invite.created_at(),
             expires_at: invite.expires_at(),
-        }
+        })
     }
 }
 

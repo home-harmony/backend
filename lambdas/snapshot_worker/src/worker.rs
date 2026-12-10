@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use aws_lambda_events::event::sqs::{SqsEvent, SqsMessage};
+use aws_lambda_events::event::sqs::{SqsBatchResponse, SqsEvent, SqsMessage};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,9 +15,9 @@ use domain::{
         AccountBalanceSnapshot, AccountSnapshotRepository, PaymentAccountRepository, RebuildScope,
     },
     errors::DomainError,
-    events::DomainEvent,
     shared_kernel::{EventPublisher, YearMonth},
 };
+use infrastructure::events::consumer;
 
 use crate::targets::{AccountKey, affected_accounts, merge_earliest};
 
@@ -50,12 +50,6 @@ pub enum JobKind {
     MonthEndClose,
 }
 
-/// The EventBridge envelope SQS delivers; only `detail` (the [`DomainEvent`]) is used.
-#[derive(Debug, Deserialize)]
-struct EventEnvelope {
-    detail: DomainEvent,
-}
-
 /// Classifies a raw invocation payload: objects with a `job` key are scheduler jobs.
 pub fn parse_input(payload: Value) -> Result<WorkerInput, serde_json::Error> {
     if payload.get("job").is_some() {
@@ -76,7 +70,12 @@ where
     P: EventPublisher,
 {
     match input {
-        WorkerInput::Sqs(event) => Ok(handle_sqs_batch(ports, &event, now).await),
+        WorkerInput::Sqs(event) => {
+            let response = handle_sqs_batch(ports, &event, now).await;
+            serde_json::to_value(response).map_err(|err| DomainError::Internal {
+                message: format!("Cannot serialize SQS batch response: {err}"),
+            })
+        }
         WorkerInput::Job(ScheduledJob {
             job: JobKind::NightlySweep,
         }) => run_nightly_sweep(ports, now).await,
@@ -92,7 +91,7 @@ pub async fn handle_sqs_batch<R, S, P>(
     ports: &Ports<'_, R, S, P>,
     event: &SqsEvent,
     now: DateTime<Utc>,
-) -> Value
+) -> SqsBatchResponse
 where
     R: PaymentAccountRepository,
     S: AccountSnapshotRepository,
@@ -114,7 +113,7 @@ where
             );
         }
     }
-    batch_response(&failed)
+    consumer::batch_response(&failed)
 }
 
 /// Repairs every account whose latest snapshot has unabsorbed rows (formula terms (b)/(c)).
@@ -195,7 +194,7 @@ pub struct BatchPlan {
 pub fn plan_batch(records: &[SqsMessage]) -> BatchPlan {
     let mut plan = BatchPlan::default();
     for record in records {
-        let message_id = record.message_id.clone().unwrap_or_default();
+        let message_id = consumer::message_id(record);
         match parse_record(record) {
             Ok(affected) => add_to_plan(&mut plan, &message_id, affected),
             Err(err) => {
@@ -218,17 +217,7 @@ fn add_to_plan(plan: &mut BatchPlan, message_id: &str, affected: Vec<(AccountKey
 }
 
 fn parse_record(record: &SqsMessage) -> Result<Vec<(AccountKey, YearMonth)>, DomainError> {
-    let body = record
-        .body
-        .as_deref()
-        .ok_or_else(|| DomainError::Internal {
-            message: "SQS message has no body".to_owned(),
-        })?;
-    let envelope: EventEnvelope =
-        serde_json::from_str(body).map_err(|err| DomainError::Internal {
-            message: format!("Invalid EventBridge envelope: {err}"),
-        })?;
-    affected_accounts(&envelope.detail)
+    affected_accounts(&consumer::parse_domain_event(record)?)
 }
 
 async fn rebuild<R, S, P>(
@@ -263,14 +252,6 @@ where
         }
     }
     result
-}
-
-fn batch_response(failed: &BTreeSet<String>) -> Value {
-    let failures: Vec<Value> = failed
-        .iter()
-        .map(|id| json!({ "itemIdentifier": id }))
-        .collect();
-    json!({ "batchItemFailures": failures })
 }
 
 fn fail_if_any(job: &str, failed: usize) -> Result<(), DomainError> {

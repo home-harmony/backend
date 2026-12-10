@@ -2,7 +2,7 @@
 
 - **Prefix**: `VO`
 - **Layer**: `domain`
-- **Unit under test**: `domain::value_objects::{Money, CurrencyCode, FamilyName, MemberDisplayName, Email, Relationship, InviteTtl}`
+- **Unit under test**: `domain::value_objects::{SignedMoney, PositiveMoney, CurrencyCode, FamilyName, MemberDisplayName, Email, Relationship, InviteTtl}`
 - **Test seam**: `Layer 1 (Pure Domain)`
 - **Format**: `P` (Property & Boundary Invariants)
 - **Test target**: `domain/tests/vo_value_objects.rs`
@@ -13,7 +13,7 @@
 
 | Term | Meaning / API Symbol | Concrete Representation |
 | :--- | :--- | :--- |
-| `Money` | `domain::value_objects::Money` | Non-negative float-free amount (`rust_decimal::Decimal >= 0`) + `CurrencyCode`. Signed balances belong to `SignedMoney` / `AccountBalanceSnapshot`, not `Money`. |
+| `Money` | *(removed 2026-12-07; superseded in Sprint 4 B0 by generic `Money<S>`)* | Former standalone non-negative (`>= 0`) struct; rules `VO-01`–`VO-03` and `VO-06` remain `Deprecated`. Sprint 4 B0 introduces generic `domain::shared_kernel::Money<S>` with sealed markers `AnySign`, `NonNegative` (`>= 0`, `VO-23`), and `Positive` (`> 0`) and type aliases `SignedMoney`, `NonNegativeMoney`, `PositiveMoney`. |
 | `CurrencyCode` | `domain::value_objects::CurrencyCode` | ISO 4217 3-letter uppercase ASCII string (`CurrencyCode::try_new`) |
 | `FamilyName` | `domain::value_objects::FamilyName` | Validated non-empty trimmed string ($\le 200$ Unicode chars) |
 | `MemberDisplayName` | `domain::value_objects::MemberDisplayName` | Validated non-empty trimmed string ($\le 100$ Unicode chars) |
@@ -21,8 +21,9 @@
 | `Relationship` | `domain::value_objects::Relationship` | Validated non-empty trimmed relationship label ($\le 50$ Unicode chars) |
 | `InviteTtl` | `domain::value_objects::InviteTtl` | Bounded positive expiration duration in seconds (`1..=2_592_000`, max 30 days) |
 | `InviteTokenHash` | `domain::value_objects::InviteTokenHash` | Validated 64-char lowercase ASCII hex SHA-256 digest of an `InviteTokenId` |
-| `SignedMoney` | `domain::value_objects::SignedMoney` | Signed float-free amount (`rust_decimal::Decimal`, `< 0 \| 0 \| > 0`) + `CurrencyCode` for account balances, snapshots, and `FXSpread` |
-| `PositiveMoney` | `domain::value_objects::PositiveMoney` | Strictly positive float-free amount (`rust_decimal::Decimal > 0`) + `CurrencyCode` for ledger transaction legs |
+| `SignedMoney` | `domain::shared_kernel::SignedMoney` (`Money<AnySign>` in B0) | Signed float-free amount (`rust_decimal::Decimal`, `< 0 \| 0 \| > 0`) + `CurrencyCode` for account balances, snapshots, and `FXSpread` |
+| `NonNegativeMoney` | `domain::shared_kernel::NonNegativeMoney` (`Money<NonNegative>`) | Zero-or-positive float-free amount (`rust_decimal::Decimal >= 0`) + `CurrencyCode` for loan balances, payment portions, `extra_budget`, and payoff projections (`DomainError::NegativeAmount` on `< 0`) |
+| `PositiveMoney` | `domain::shared_kernel::PositiveMoney` (`Money<Positive>` in B0) | Strictly positive float-free amount (`rust_decimal::Decimal > 0`) + `CurrencyCode` for ledger transaction legs, `PaymentAccount.credit_limit`, loan principal/monthly payment, and loan payment totals |
 | `AccountName` | `domain::value_objects::AccountName` | Trimmed non-empty string (`1..=200` Unicode chars, no control/BiDi chars) |
 | `BankName` | `domain::value_objects::BankName` | Trimmed non-empty string (`1..=100` Unicode chars, no control/BiDi chars) |
 | `LastFour` | `domain::value_objects::LastFour` | Trimmed 4-character ASCII digit string (`'0'..='9'`) |
@@ -32,14 +33,16 @@
 | `CategoryIcon` | `domain::value_objects::CategoryIcon` | Trimmed non-empty icon identifier (`1..=50` Unicode chars, no control/BiDi chars) |
 | `Tag` | `domain::value_objects::Tag` | Trimmed non-empty tag string (`1..=40` Unicode chars, no control/BiDi chars) |
 | `TransactionDescription` | `domain::value_objects::TransactionDescription` | Trimmed non-empty note (`1..=500` Unicode chars, no control/BiDi chars) |
-| `DomainError` | `domain::errors::DomainError` | Enum variants (`CurrencyMismatch`, `NegativeAmount`, `NonPositiveAmount`, `ArithmeticOverflow`, `InvalidCurrencyCode`, `InvalidFamilyName`, `InvalidDisplayName`, `InvalidEmail`, `InvalidRelationship`, `InvalidInviteTtl`, `InvalidAccountName`, `InvalidBankName`, `InvalidLastFour`, `InvalidHexColor`, `InvalidYearMonth`, `InvalidCategoryName`, `InvalidCategoryIcon`, `InvalidTag`, `InvalidDescription`) |
+| `LoanName` / `LenderName` / `LoanKindName` | `domain::debt::value_objects::*` | Trimmed non-empty strings (`1..=200` Unicode chars, no control/BiDi chars) |
+| `AnnualInterestRate` | `domain::debt::value_objects::AnnualInterestRate` | Annual rate stored as a **fraction** (`Decimal`, `0 ..= 9.999999`, ≤ 6 decimal places; `0.2499` = 24.99 %), carried on the wire as a percent string |
+| `DomainError` | `domain::errors::DomainError` | Enum variants (`CurrencyMismatch`, `NonPositiveAmount`, `ArithmeticOverflow`, `InvalidCurrencyCode`, `InvalidFamilyName`, `InvalidDisplayName`, `InvalidEmail`, `InvalidRelationship`, `InvalidInviteTtl`, `InvalidAccountName`, `InvalidBankName`, `InvalidLastFour`, `InvalidHexColor`, `InvalidYearMonth`, `InvalidCategoryName`, `InvalidCategoryIcon`, `InvalidTag`, `InvalidDescription`) |
 
 ---
 
 ## Rules
 
 ### VO-01 — Money construction rejects negative amounts and accepts zero or positive decimals
-- **Status**: `Approved`
+- **Status**: `Deprecated` *(2026-12-07: `Money` removed; see `AC-22`.)*
 - **Origin**: `adr:0005`
 - **For all**: `amount: Decimal` and valid `currency: CurrencyCode`.
 - **Then**: `Money::new(amount, currency)` returns `Ok(m)` with `m.amount() == amount` when `amount >= 0`, and `Err(DomainError::NegativeAmount { amount })` when `amount < 0`.
@@ -50,7 +53,7 @@
   - `-0.01 USD` $\rightarrow$ `Err(DomainError::NegativeAmount { .. })`
 
 ### VO-02 — Money addition requires matching CurrencyCode and detects overflow
-- **Status**: `Approved`
+- **Status**: `Deprecated` *(2026-12-07: `Money` removed; currency-safe checked arithmetic is covered for `SignedMoney` by `VO-13`.)*
 - **Origin**: `doc:documentation/domain/ubiquitous-language.md`
 - **For all**: Two `Money` values `a(amt_a, cur_a)` and `b(amt_b, cur_b)`.
 - **Then**:
@@ -64,7 +67,7 @@
   - `Decimal::MAX USD + 1 USD` $\rightarrow$ `Err(DomainError::ArithmeticOverflow { .. })`
 
 ### VO-03 — Money subtraction requires matching CurrencyCode and non-negative result
-- **Status**: `Approved`
+- **Status**: `Deprecated` *(2026-12-07: `Money` removed; signed subtraction is covered by `VO-13`.)*
 - **Origin**: `human`
 - **For all**: Two `Money` values `a(amt_a, cur_a)` and `b(amt_b, cur_b)`.
 - **Then**:
@@ -100,7 +103,7 @@
   - 200 `"a"` chars $\rightarrow$ `Ok`; 201 `"a"` chars $\rightarrow$ `Err(FamilyNameError::LenCharMaxViolated)`
 
 ### VO-06 — Money multiplication and deserialization preserve non-negative and overflow invariants
-- **Status**: `Approved`
+- **Status**: `Deprecated` *(2026-12-07: `Money` removed; validated deserialization is covered for `PositiveMoney` by `VO-14`.)*
 - **Origin**: `human`
 - **For all**: `Money` `m` and `factor: Decimal`, or JSON payload `{"amount": ..., "currency": ...}`.
 - **Then**:
@@ -198,7 +201,7 @@
 - **Status**: `Approved`
 - **Origin**: `human`
 - **For all**: `amount: Decimal` and valid `currency: CurrencyCode` (or JSON `{"amount": ..., "currency": ...}`).
-- **Then**: `PositiveMoney::new(amount, currency)` (and serde deserialization) returns `Ok(pm)` when `amount > Decimal::ZERO`, and `Err(DomainError::NonPositiveAmount { amount })` when `amount <= Decimal::ZERO`. Conversion `Into<Money>` / `as_money()` preserves exact `amount` and `currency`.
+- **Then**: `PositiveMoney::new(amount, currency)` (and serde deserialization) returns `Ok(pm)` with `pm.amount() == amount` and `pm.currency() == &currency` when `amount > Decimal::ZERO`, and `Err(DomainError::NonPositiveAmount { amount })` when `amount <= Decimal::ZERO`.
 - **Oracle**: Strict comparison `amount > Decimal::ZERO`.
 - **Boundary Examples**:
   - `0.0001 USD` $\rightarrow$ `Ok`
@@ -255,6 +258,60 @@
   - `Tag`: 40 chars $\rightarrow$ `Ok`, 41 $\rightarrow$ `Err`; 21 distinct tags $\rightarrow$ `Err`
   - `TransactionDescription`: 500 chars $\rightarrow$ `Ok`, 501 or `"note\0"` $\rightarrow$ `Err`
 
+### VO-19 — LoanName enforces trimmed bounds and hygiene
+- **Status**: `Approved`
+- **Origin**: `adr:0008`
+- **For all**: Input `&str` `raw`.
+- **Then**: `LoanName::try_new(raw)` trims whitespace, rejects control and Unicode BiDi override/isolate characters, and succeeds iff the trimmed length is `1..=200` Unicode chars; otherwise `Err(DomainError::InvalidLoanName)`.
+- **Oracle**: Trimmed Unicode char count in `[1, 200]` + `is_control()` / BiDi rejection.
+- **Boundary Examples**: `"  Mortgage  "` $\rightarrow$ `Ok("Mortgage")`; 200 chars $\rightarrow$ `Ok`; 201 chars, `""`, `"   "`, `"Car\u{202E}loan"` $\rightarrow$ `Err`
+
+### VO-20 — LenderName enforces trimmed bounds and hygiene
+- **Status**: `Approved`
+- **Origin**: `adr:0008`
+- **For all**: Input `&str` `raw`.
+- **Then**: `LenderName::try_new(raw)` applies the same trimming, hygiene and `1..=200` bounds as `VO-19`; failure is `Err(DomainError::InvalidLenderName)`. (An absent lender is `Option::None` on the loan, not an empty `LenderName`.)
+- **Oracle**: As `VO-19`.
+- **Boundary Examples**: `"maib"` $\rightarrow$ `Ok`; 200 chars $\rightarrow$ `Ok`; 201 chars, `""`, `"Bank\nCorp"` $\rightarrow$ `Err`
+
+### VO-21 — LoanKindName enforces trimmed bounds and hygiene
+- **Status**: `Approved`
+- **Origin**: `adr:0007`
+- **For all**: Input `&str` `raw`.
+- **Then**: `LoanKindName::try_new(raw)` applies the same trimming, hygiene and `1..=200` bounds as `VO-19`; failure is `Err(DomainError::InvalidLoanKindName)`.
+- **Oracle**: As `VO-19`.
+- **Boundary Examples**: `"Credit Prima Casa"` $\rightarrow$ `Ok`; 200 chars $\rightarrow$ `Ok`; 201 chars, `""` $\rightarrow$ `Err`
+
+### VO-22 — AnnualInterestRate converts between percent and fraction exactly within bounds
+- **Status**: `Approved`
+- **Origin**: `adr:0008`
+- **For all**: `percent: Decimal`, or a percent string `raw`.
+- **Then**:
+  - `AnnualInterestRate::from_percent(percent)` succeeds iff `0 <= percent <= 999.9999` and `percent / 100` has at most 6 decimal places; then `rate.as_fraction() == percent / 100` exactly. Otherwise `Err(DomainError::InvalidInterestRate)`.
+  - `AnnualInterestRate::from_fraction(f)` accepts exactly the fractions `0 ..= 9.999999` with at most 6 decimal places (the `NUMERIC(8,6)` column range).
+  - `rate.to_percent_string()` returns the percent with trailing zeros removed and round-trips: `from_percent(parse(rate.to_percent_string())) == rate`.
+  - No `f32`/`f64` is involved at any step.
+- **Oracle**: Exact `Decimal` division by 100 and scale check.
+- **Boundary Examples**:
+  - `"24.99"` $\rightarrow$ fraction `0.2499`, string `"24.99"`; `"0"` $\rightarrow$ `0`, string `"0"`; `"5.00"` $\rightarrow$ string `"5"`
+  - `"999.9999"` $\rightarrow$ `Ok` (fraction `9.999999`); `"1000"` $\rightarrow$ `Err`; `"-0.01"` $\rightarrow$ `Err`
+  - `"24.99991"` $\rightarrow$ `Err` (fraction `0.2499991` has 7 decimal places)
+
+### VO-23 — Generic Money<S> enforces NonNegative bounds and type-safe sign conversions
+- **Status**: `Approved`
+- **Origin**: `adr:0008`
+- **For all**: `amount: Decimal`, valid `currency: CurrencyCode`, and `Money<S>` values across `Positive`, `NonNegative`, and `AnySign`.
+- **Then**:
+  - `NonNegativeMoney::new(amount, currency)` (and serde deserialization) returns `Ok(m)` with `m.amount() == amount` and `m.currency() == &currency` when `amount >= Decimal::ZERO`, and `Err(DomainError::NegativeAmount { amount })` when `amount < Decimal::ZERO`; `NonNegativeMoney::zero(currency)` constructs `0` with `is_zero() == true`.
+  - Currency-checked arithmetic on `Money<S>` rejects mismatched currencies (`DomainError::CurrencyMismatch`) and overflow (`DomainError::ArithmeticOverflow`); `NonNegativeMoney::checked_sub` returns `Err(DomainError::NegativeAmount { .. })` when `self.amount() < other.amount()`.
+  - Widening `PositiveMoney -> NonNegativeMoney -> SignedMoney` (`From`) is infallible and preserves `(amount, currency)`; narrowing `SignedMoney -> NonNegativeMoney` and `NonNegativeMoney -> PositiveMoney` (`TryFrom`) enforces `< 0` (`NegativeAmount`) and `<= 0` (`NonPositiveAmount`) respectively.
+  - Cross-sign equality compares `(amount, currency)` regardless of marker `S` (`PositiveMoney(10 USD) == NonNegativeMoney(10 USD)`).
+- **Oracle**: Sign predicates (`> 0`, `>= 0`, any), currency equality, and checked `Decimal` arithmetic.
+- **Boundary Examples**:
+  - `NonNegativeMoney::new(0.00, EUR)` $\rightarrow$ `Ok` (`TryInto::<PositiveMoney>` $\rightarrow$ `Err(NonPositiveAmount)`)
+  - `NonNegativeMoney::new(-0.01, EUR)` $\rightarrow$ `Err(DomainError::NegativeAmount { .. })`
+  - `serde_json::from_str::<NonNegativeMoney>(r#"{"amount":"-1.00","currency":"EUR"}"#)` $\rightarrow$ `Err`
+
 ---
 
 ## Open Questions
@@ -267,4 +324,4 @@
 
 | # | Location | Code Says | Doc / Spec Says | Impact |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | `backend/domain/src/value_objects/money.rs` | `Money::sub`, `Money::multiply`, checked arithmetic, and `try_from` deserialization enforce `>= 0` and overflow safety | `VO-01`–`VO-03`, `VO-06` (`Origin: human`): `Money` is strictly $\ge 0$; signed balances belong to `SignedMoney` / `AccountBalanceSnapshot` | Spec `Approved`; covered by `domain/tests/vo_value_objects.rs` |
+| 1 | `backend/domain/src/value_objects/money.rs` | `Money::sub`, `Money::multiply`, checked arithmetic, and `try_from` deserialization enforce `>= 0` and overflow safety | `VO-01`–`VO-03`, `VO-06` (`Origin: human`): `Money` is strictly $\ge 0$; signed balances belong to `SignedMoney` / `AccountBalanceSnapshot` | Resolved 2026-12-07: `Money` removed by human decision (only `SignedMoney` and `PositiveMoney` remain); rules `Deprecated`, tests retired; `VO-14` revised to drop the `Into<Money>` clause |

@@ -8,7 +8,7 @@
 //! - Soft-deleted families cannot be mutated.
 //! - Active members cannot accept a second invite into the same family; previously
 //!   soft-deleted members are reactivated preserving their `MemberId`.
-//! - Custom [`Permission`] flags can only be configured for [`Role::Guest`].
+//! - Custom [`GuestPermission`] flags can only be configured for [`Role::Guest`].
 //! - Member display names cannot be empty or whitespace-only (enforced by [`MemberDisplayName`]).
 //! - Family names cannot be empty or whitespace-only (enforced by [`FamilyName`]).
 //! - Invite tokens expire after a bounded positive duration (`<= 30 days`).
@@ -18,7 +18,6 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use super::value_objects::{
     FamilyName, InviteTokenHash, InviteTtl, MemberDisplayName, Relationship,
@@ -27,7 +26,7 @@ use crate::{
     errors::DomainError,
     events::DomainEvent,
     shared_kernel::{
-        authz::{DomainAction, Permission, Role},
+        authz::{FamilyActor, FamilyMemberCapability, GuestPermission, Role},
         currency_code::CurrencyCode,
         ids::{FamilyId, InviteId, InviteTokenId, MemberId, UserId},
     },
@@ -53,7 +52,7 @@ pub struct FamilyMemberParams {
     pub user_id: UserId,
     pub display_name: MemberDisplayName,
     pub role: Role,
-    pub permissions: Vec<Permission>,
+    pub permissions: Vec<GuestPermission>,
     pub relationship: Option<Relationship>,
     pub joined_at: DateTime<Utc>,
     pub deleted_at: Option<DateTime<Utc>>,
@@ -65,7 +64,7 @@ pub struct InviteTokenParams {
     pub token: InviteTokenId,
     pub family_id: FamilyId,
     pub role: Role,
-    pub permissions: Vec<Permission>,
+    pub permissions: Vec<GuestPermission>,
     pub relationship: Option<Relationship>,
     pub created_by: MemberId,
     pub created_at: DateTime<Utc>,
@@ -80,7 +79,7 @@ pub struct HashedInviteTokenParams {
     pub token_hash: InviteTokenHash,
     pub family_id: FamilyId,
     pub role: Role,
-    pub permissions: Vec<Permission>,
+    pub permissions: Vec<GuestPermission>,
     pub relationship: Option<Relationship>,
     pub created_by: MemberId,
     pub created_at: DateTime<Utc>,
@@ -121,7 +120,7 @@ pub struct FamilyMember {
     display_name: MemberDisplayName,
     role: Role,
     /// Custom capability flags (only used when `role == Role::Guest`).
-    permissions: Vec<Permission>,
+    permissions: Vec<GuestPermission>,
     /// Optional family relationship label for any member (e.g., "Spouse", "Daughter", "Grandma", "Cousin").
     relationship: Option<Relationship>,
     joined_at: DateTime<Utc>,
@@ -146,7 +145,7 @@ pub struct InviteToken {
     family_id: FamilyId,
     role: Role,
     /// Custom capability flags (only used when `role == Role::Guest`).
-    permissions: Vec<Permission>,
+    permissions: Vec<GuestPermission>,
     /// Optional family relationship label (e.g., "Spouse", "Daughter", "Grandma", "Cousin").
     relationship: Option<Relationship>,
     /// References `family_members.id` of the member who created the invite.
@@ -233,7 +232,7 @@ impl Family {
         &mut self,
         created_by_user_id: UserId,
         role: Role,
-        permissions: Vec<Permission>,
+        permissions: Vec<GuestPermission>,
         relationship: Option<Relationship>,
         ttl: InviteTtl,
     ) -> Result<(InviteToken, Vec<DomainEvent>), DomainError> {
@@ -252,7 +251,7 @@ impl Family {
         &mut self,
         created_by_user_id: UserId,
         role: Role,
-        permissions: Vec<Permission>,
+        permissions: Vec<GuestPermission>,
         relationship: Option<Relationship>,
         ttl: InviteTtl,
         now: DateTime<Utc>,
@@ -320,7 +319,7 @@ impl Family {
         requester_user_id: UserId,
         target_member_id: MemberId,
         new_role: Role,
-        new_permissions: Vec<Permission>,
+        new_permissions: Vec<GuestPermission>,
     ) -> Result<Vec<DomainEvent>, DomainError> {
         self.change_member_role_at(
             requester_user_id,
@@ -337,7 +336,7 @@ impl Family {
         requester_user_id: UserId,
         target_member_id: MemberId,
         new_role: Role,
-        new_permissions: Vec<Permission>,
+        new_permissions: Vec<GuestPermission>,
         now: DateTime<Utc>,
     ) -> Result<Vec<DomainEvent>, DomainError> {
         self.ensure_active()?;
@@ -476,7 +475,7 @@ impl Family {
         &mut self,
         token: InviteTokenId,
         now: DateTime<Utc>,
-    ) -> Result<(Role, Vec<Permission>, Option<Relationship>), DomainError> {
+    ) -> Result<(Role, Vec<GuestPermission>, Option<Relationship>), DomainError> {
         let invite = self
             .invite_tokens
             .iter_mut()
@@ -503,7 +502,7 @@ impl Family {
         user_id: UserId,
         display_name: MemberDisplayName,
         role: Role,
-        permissions: Vec<Permission>,
+        permissions: Vec<GuestPermission>,
         relationship: Option<Relationship>,
         now: DateTime<Utc>,
     ) -> FamilyMember {
@@ -581,7 +580,7 @@ impl FamilyMember {
         self.role
     }
 
-    pub fn permissions(&self) -> &[Permission] {
+    pub fn permissions(&self) -> &[GuestPermission] {
         &self.permissions
     }
 
@@ -602,19 +601,25 @@ impl FamilyMember {
         self.deleted_at.is_none()
     }
 
-    /// Evaluates whether this member has `perm`, respecting role rules and custom permissions.
-    pub fn has_permission(&self, perm: Permission) -> bool {
+    /// Builds a resolved [`FamilyActor`] for this member, enforcing Invariant 10.
+    #[must_use]
+    pub fn to_actor(&self) -> FamilyActor {
+        FamilyActor::new(self.id, self.role, &self.permissions)
+    }
+
+    /// Evaluates whether this member has `perm`, respecting role rules and Guest permissions.
+    pub fn has_permission(&self, perm: GuestPermission) -> bool {
         self.role.has_permission(&self.permissions, perm)
     }
 
-    /// Evaluates any [`DomainAction`] for this member using their role and custom permissions.
-    pub fn can_perform(&self, action: DomainAction) -> bool {
-        self.role.can_perform(&self.permissions, action)
+    /// Evaluates any [`FamilyMemberCapability`] for this member using their role and Guest permissions.
+    pub fn can(&self, capability: FamilyMemberCapability) -> bool {
+        self.role.can(&self.permissions, capability)
     }
 
-    /// Asserts that this member may perform `action`.
-    pub fn assert_can_perform(&self, action: DomainAction) -> Result<(), DomainError> {
-        self.role.assert_can_perform(&self.permissions, action)
+    /// Asserts that this member holds `capability`.
+    pub fn assert_can(&self, capability: FamilyMemberCapability) -> Result<(), DomainError> {
+        self.role.assert_can(&self.permissions, capability)
     }
 
     /// Returns `true` if this member can manage family membership (`Role::Owner` only).
@@ -629,7 +634,7 @@ impl FamilyMember {
 
     /// Returns `true` if this member can view the family workspace and active member roster.
     pub fn can_view_family_workspace(&self) -> bool {
-        self.can_perform(DomainAction::ViewFamilyWorkspace)
+        self.can(FamilyMemberCapability::ViewFamilyWorkspace)
     }
 
     /// Returns `true` if this member can access debt/loan features.
@@ -696,9 +701,11 @@ impl InviteToken {
         &self.token_hash
     }
 
-    pub fn token(&self) -> InviteTokenId {
+    /// The raw bearer secret, present only on an invite created in this process.
+    ///
+    /// `None` once rehydrated from persistence, which stores only [`Self::token_hash`].
+    pub fn token(&self) -> Option<InviteTokenId> {
         self.token
-            .unwrap_or_else(|| InviteTokenId::from_uuid(Uuid::nil()))
     }
 
     pub fn family_id(&self) -> FamilyId {
@@ -709,7 +716,7 @@ impl InviteToken {
         self.role
     }
 
-    pub fn permissions(&self) -> &[Permission] {
+    pub fn permissions(&self) -> &[GuestPermission] {
         &self.permissions
     }
 
@@ -761,7 +768,7 @@ fn build_invite(
     family_id: FamilyId,
     created_by: MemberId,
     role: Role,
-    permissions: Vec<Permission>,
+    permissions: Vec<GuestPermission>,
     relationship: Option<Relationship>,
     ttl: InviteTtl,
     now: DateTime<Utc>,
@@ -844,14 +851,17 @@ fn build_creation_events(
     ]
 }
 
-fn validate_invite_params(role: Role, permissions: &[Permission]) -> Result<(), DomainError> {
+fn validate_invite_params(role: Role, permissions: &[GuestPermission]) -> Result<(), DomainError> {
     if role == Role::Owner {
         return Err(DomainError::DuplicateOwner);
     }
     validate_role_permissions(role, permissions)
 }
 
-fn validate_role_permissions(role: Role, permissions: &[Permission]) -> Result<(), DomainError> {
+fn validate_role_permissions(
+    role: Role,
+    permissions: &[GuestPermission],
+) -> Result<(), DomainError> {
     if role != Role::Guest && !permissions.is_empty() {
         return Err(DomainError::InvariantViolation {
             message: "Custom permissions can only be configured for Role::Guest".to_string(),
@@ -870,7 +880,7 @@ fn validate_owner_role_transition(old_role: Role, new_role: Role) -> Result<(), 
     Ok(())
 }
 
-fn deduplicate_permissions(permissions: Vec<Permission>) -> Vec<Permission> {
+fn deduplicate_permissions(permissions: Vec<GuestPermission>) -> Vec<GuestPermission> {
     let mut deduped = Vec::with_capacity(permissions.len());
     for perm in permissions {
         if !deduped.contains(&perm) {
@@ -949,7 +959,7 @@ mod tests {
         let result = family.create_invite_at(
             owner_id,
             Role::Member,
-            vec![Permission::ViewLoans],
+            vec![GuestPermission::ViewLoans],
             None,
             ttl,
             t0(),
@@ -965,11 +975,14 @@ mod tests {
         let (mut family, owner_id) = make_family();
         let owner_member_id = family.members()[0].id();
         let perms = vec![
-            Permission::ViewBudget,
-            Permission::RecordOwnTransactions,
-            Permission::ViewBudget,
+            GuestPermission::ViewBudget,
+            GuestPermission::RecordOwnTransactions,
+            GuestPermission::ViewBudget,
         ];
-        let expected_perms = [Permission::ViewBudget, Permission::RecordOwnTransactions];
+        let expected_perms = [
+            GuestPermission::ViewBudget,
+            GuestPermission::RecordOwnTransactions,
+        ];
         let rel = Relationship::try_new("Grandma").unwrap();
         let invite = create_invite(&mut family, owner_id, Role::Guest, perms, Some(rel.clone()));
         assert_eq!(invite.created_by(), owner_member_id);
@@ -979,7 +992,7 @@ mod tests {
         let name = MemberDisplayName::try_new("Elena").unwrap();
         let (member, _) = family
             .accept_invite_at(
-                invite.token(),
+                invite.token().unwrap(),
                 UserId::new_v4(),
                 name,
                 t0() + chrono::Duration::minutes(1),
@@ -1003,7 +1016,7 @@ mod tests {
         );
         let (member, _) = family
             .accept_invite_at(
-                invite.token(),
+                invite.token().unwrap(),
                 UserId::new_v4(),
                 MemberDisplayName::try_new("Partner").unwrap(),
                 t0() + chrono::Duration::minutes(1),
@@ -1023,7 +1036,7 @@ mod tests {
 
         let err = family
             .accept_invite_at(
-                invite.token(),
+                invite.token().unwrap(),
                 bob_id,
                 MemberDisplayName::try_new("Bob Again").unwrap(),
                 t0() + chrono::Duration::minutes(10),
@@ -1039,7 +1052,7 @@ mod tests {
         assert!(!stored.is_used());
 
         let carol = family.accept_invite_at(
-            invite.token(),
+            invite.token().unwrap(),
             UserId::new_v4(),
             MemberDisplayName::try_new("Carol").unwrap(),
             t0() + chrono::Duration::minutes(15),
@@ -1062,11 +1075,11 @@ mod tests {
             .unwrap();
 
         let rel = Relationship::try_new("Sibling").unwrap();
-        let perms = vec![Permission::ViewBudget];
+        let perms = vec![GuestPermission::ViewBudget];
         let invite = create_invite(&mut family, owner_id, Role::Guest, perms, Some(rel));
         let (rejoined, events) = family
             .accept_invite_at(
-                invite.token(),
+                invite.token().unwrap(),
                 bob_id,
                 MemberDisplayName::try_new("Robert").unwrap(),
                 t0() + chrono::Duration::hours(3),
@@ -1077,7 +1090,7 @@ mod tests {
         assert!(rejoined.is_active());
         assert_eq!(rejoined.role(), Role::Guest);
         assert_eq!(rejoined.display_name().as_str(), "Robert");
-        assert_eq!(rejoined.permissions(), &[Permission::ViewBudget]);
+        assert_eq!(rejoined.permissions(), &[GuestPermission::ViewBudget]);
         assert_eq!(family.active_members().count(), 2);
         assert_eq!(family.members().len(), 2);
         assert!(matches!(
@@ -1112,7 +1125,7 @@ mod tests {
         // Exact boundary expires_at == now is treated as expired
         let exact_err = family
             .accept_invite_at(
-                invite.token(),
+                invite.token().unwrap(),
                 UserId::new_v4(),
                 carol.clone(),
                 invite.expires_at(),
@@ -1122,7 +1135,7 @@ mod tests {
 
         let after = invite.expires_at() + chrono::Duration::seconds(1);
         let after_err = family
-            .accept_invite_at(invite.token(), UserId::new_v4(), carol, after)
+            .accept_invite_at(invite.token().unwrap(), UserId::new_v4(), carol, after)
             .unwrap_err();
         assert_eq!(after_err, DomainError::TokenExpired);
     }
@@ -1134,14 +1147,14 @@ mod tests {
 
         family
             .accept_invite_at(
-                invite.token(),
+                invite.token().unwrap(),
                 UserId::new_v4(),
                 MemberDisplayName::try_new("Bob").unwrap(),
                 t0() + chrono::Duration::minutes(1),
             )
             .unwrap();
         let result = family.accept_invite_at(
-            invite.token(),
+            invite.token().unwrap(),
             UserId::new_v4(),
             MemberDisplayName::try_new("Carol").unwrap(),
             t0() + chrono::Duration::minutes(2),
@@ -1258,7 +1271,7 @@ mod tests {
                 owner_id,
                 bob.id(),
                 Role::Child,
-                vec![Permission::ViewLoans],
+                vec![GuestPermission::ViewLoans],
                 t0(),
             )
             .unwrap_err();
@@ -1282,7 +1295,7 @@ mod tests {
                 owner_id,
                 bob.id(),
                 Role::Guest,
-                vec![Permission::ViewLoans, Permission::ViewLoans],
+                vec![GuestPermission::ViewLoans, GuestPermission::ViewLoans],
                 t0() + chrono::Duration::minutes(10),
             )
             .unwrap();
@@ -1293,7 +1306,7 @@ mod tests {
                 new_role: Role::Guest,
                 permissions,
                 ..
-            }] if permissions == &[Permission::ViewLoans]
+            }] if permissions == &[GuestPermission::ViewLoans]
         ));
 
         let noop_events = family
@@ -1301,7 +1314,7 @@ mod tests {
                 owner_id,
                 bob.id(),
                 Role::Guest,
-                vec![Permission::ViewLoans],
+                vec![GuestPermission::ViewLoans],
                 t0() + chrono::Duration::minutes(11),
             )
             .unwrap();
@@ -1395,7 +1408,7 @@ mod tests {
             )
             .unwrap();
 
-        let raw_token = invite.token();
+        let raw_token = invite.token().unwrap();
         let debug_str = format!("{invite:?}");
         assert!(debug_str.contains("[REDACTED]"));
         assert!(!debug_str.contains(&raw_token.to_string()));
@@ -1425,7 +1438,7 @@ mod tests {
             expires_at: invite.expires_at(),
             used: false,
         });
-        assert_eq!(hashed_only.token(), InviteTokenId::from_uuid(Uuid::nil()));
+        assert_eq!(hashed_only.token(), None);
 
         let mut rehydrated = Family::reconstitute(FamilyParams {
             id: family.id(),
@@ -1475,7 +1488,7 @@ mod tests {
         family: &mut Family,
         owner_id: UserId,
         role: Role,
-        permissions: Vec<Permission>,
+        permissions: Vec<GuestPermission>,
         relationship: Option<Relationship>,
     ) -> InviteToken {
         let ttl = InviteTtl::from_hours(48).unwrap();
@@ -1496,7 +1509,7 @@ mod tests {
         let invite = create_invite(family, owner_id, role, Vec::new(), None);
         let (member, _) = family
             .accept_invite_at(
-                invite.token(),
+                invite.token().unwrap(),
                 user_id,
                 MemberDisplayName::try_new(name).unwrap(),
                 now + chrono::Duration::minutes(5),
@@ -1525,19 +1538,19 @@ mod tests {
             created_at: family.created_at(),
             deleted_at: Some(t0() + chrono::Duration::hours(1)),
         });
-        (deleted, owner_id, member.id(), pending.token())
+        (deleted, owner_id, member.id(), pending.token().unwrap())
     }
 
     fn assert_other_member_capabilities(member: &FamilyMember) {
-        assert!(member.has_permission(Permission::ViewBudget));
-        assert!(!member.has_permission(Permission::ViewLoans));
+        assert!(member.has_permission(GuestPermission::ViewBudget));
+        assert!(!member.has_permission(GuestPermission::ViewLoans));
         assert!(!member.can_access_debt_features());
         assert!(matches!(
             member.assert_debt_access(),
             Err(DomainError::InsufficientRole { role: Role::Guest })
         ));
         assert!(matches!(
-            member.assert_can_perform(DomainAction::ManageFamily),
+            member.assert_can(FamilyMemberCapability::ManageFamily),
             Err(DomainError::InsufficientRole { role: Role::Guest })
         ));
     }
