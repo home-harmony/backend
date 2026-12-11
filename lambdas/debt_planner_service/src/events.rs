@@ -459,6 +459,7 @@ mod tests {
                 recorded_by: MemberId::new_v4(),
                 paid_date: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
                 amount: PositiveMoney::new(Decimal::new(10_000, 2), eur.clone()).unwrap(),
+                source_amount: None,
                 principal_portion: NonNegativeMoney::new(Decimal::new(9_000, 2), eur.clone())
                     .unwrap(),
                 interest_portion: NonNegativeMoney::new(Decimal::new(1_000, 2), eur.clone())

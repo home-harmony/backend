@@ -767,6 +767,7 @@ pub fn with_ledger_links(
         recorded_by: payment.recorded_by(),
         paid_date: payment.paid_date(),
         amount: payment.amount().clone(),
+        source_amount: payment.source_amount().cloned(),
         principal_portion: payment.principal_portion().clone(),
         interest_portion: payment.interest_portion().clone(),
         remaining_balance: payment.remaining_balance().clone(),

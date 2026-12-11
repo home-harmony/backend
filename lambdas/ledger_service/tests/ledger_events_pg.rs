@@ -696,6 +696,7 @@ fn sample_loan_payment_recorded(
         destination_account_id: None,
         paid_date,
         amount: PositiveMoney::new(Decimal::new(25_000, 2), eur.clone())?,
+        source_amount: None,
         principal_portion: NonNegativeMoney::new(Decimal::new(24_000, 2), eur.clone())?,
         interest_portion: NonNegativeMoney::new(Decimal::new(1_000, 2), eur.clone())?,
         remaining_balance: NonNegativeMoney::new(Decimal::new(76_000, 2), eur)?,

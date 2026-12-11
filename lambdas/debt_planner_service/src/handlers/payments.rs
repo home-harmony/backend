@@ -206,12 +206,18 @@ fn build_payment_attempt(
     let amount = parse_positive_money(&req.amount, "amount")?;
     let principal_portion = parse_non_negative_money(&req.principal_portion, "principal_portion")?;
     let interest_portion = parse_non_negative_money(&req.interest_portion, "interest_portion")?;
+    let source_amount = req
+        .source_amount
+        .as_ref()
+        .map(|money| parse_positive_money(money, "source_amount"))
+        .transpose()?;
     let expected = LoanPaymentIdempotencyPayload {
         loan_id,
         recorded_by: claims.member_id,
         source_account_id: req.source_account_id,
         paid_date: req.paid_date,
         amount: amount.clone(),
+        source_amount: source_amount.clone(),
         principal_portion: principal_portion.clone(),
         interest_portion: interest_portion.clone(),
         purpose: req.purpose,
@@ -224,6 +230,7 @@ fn build_payment_attempt(
         interest_portion,
         purpose: req.purpose,
         idempotency_key: req.idempotency_key,
+        source_amount,
     };
     Ok((expected, params))
 }

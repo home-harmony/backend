@@ -339,6 +339,53 @@ async fn record_payment_persists_payment_updates_loan_and_handles_payoff_and_ide
 
 #[tokio::test]
 #[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn ln_56_cross_currency_payment_persists_source_amount_and_replays_by_it() -> Result<()> {
+    let (_container, pool) = start_migrated_postgres().await?;
+    let (fam_repo, kind_repo, loan_repo) = repos(&pool);
+    let acct_repo = DsqlPaymentAccountRepository::new(pool.clone());
+    let (fid, owner) = seed_family(&fam_repo, "Cross Currency Family").await?;
+    let sys = system_mortgage(&kind_repo, fid).await?;
+    let loan = insert_sample_loan(&loan_repo, fid, owner, &sys, "EUR Loan", 0).await?;
+    let mdl_acct = seed_account_in(&acct_repo, fid, owner, "Lei account", "MDL").await?;
+    let mdl = CurrencyCode::try_new("MDL")?;
+    let source = PositiveMoney::new(dec(4_875_000, 2), mdl.clone())?;
+    let key = Uuid::new_v4();
+    let attempt = |source_amount: Option<PositiveMoney>| PgPayment {
+        source_amount,
+        ..PgPayment::standard(fid, loan.id(), owner, mdl_acct.id(), key)
+    };
+
+    let (created, events) = record_pg_payment(&loan_repo, attempt(Some(source.clone()))).await?;
+    let RecordLoanPaymentOutcome::Created(created) = created else {
+        panic!("first attempt must create the payment");
+    };
+    assert_eq!(created.source_amount(), Some(&source));
+    assert!(matches!(
+        events.first(),
+        Some(domain::events::DomainEvent::LoanPaymentRecorded { source_amount: Some(s), .. })
+            if s == &source
+    ));
+
+    // (a) Replay with the same body reads the stored row back, `source_amount` included.
+    let (replayed, _) = record_pg_payment(&loan_repo, attempt(Some(source.clone()))).await?;
+    let RecordLoanPaymentOutcome::Replayed(replayed) = replayed else {
+        panic!("same body must replay");
+    };
+    assert_eq!(replayed.id(), created.id());
+    assert_eq!(replayed.source_amount(), Some(&source));
+    assert_eq!(replayed.amount().currency().as_str(), "EUR");
+
+    // (b) A different `source_amount` under the same key conflicts.
+    let other = PositiveMoney::new(dec(4_900_000, 2), mdl)?;
+    assert!(matches!(
+        record_pg_payment(&loan_repo, attempt(Some(other))).await,
+        Err(DomainError::IdempotencyConflict { .. })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
 async fn list_payments_keyset_paginates_by_paid_date_desc_id_desc_without_duplicates() -> Result<()>
 {
     let (_container, pool) = start_migrated_postgres().await?;
@@ -899,6 +946,7 @@ async fn record_linked_pg_payment(
         source_account_id,
         paid_date,
         amount: amount.clone(),
+        source_amount: None,
         principal_portion: principal_portion.clone(),
         interest_portion: interest_portion.clone(),
         purpose: PaymentPurpose::Extra,
@@ -911,6 +959,7 @@ async fn record_linked_pg_payment(
         interest_portion,
         purpose: PaymentPurpose::Extra,
         idempotency_key,
+        source_amount: None,
     };
     let (outcome, _) = repo
         .record_payment(
@@ -986,6 +1035,7 @@ async fn ledgerize(pool: &PgPool, payment: &domain::debt::LoanPayment) -> Result
                         destination_account: ctx.destination_account.as_ref(),
                         paid_date: payment.paid_date(),
                         amount: payment.amount().clone(),
+                        source_amount: payment.source_amount().cloned(),
                         description: None,
                     },
                     pay_now(),
@@ -1183,7 +1233,17 @@ async fn seed_eur_account(
     owner: FamilyActor,
     name: &str,
 ) -> Result<PaymentAccount> {
-    let eur = CurrencyCode::try_new("EUR")?;
+    seed_account_in(repo, family_id, owner, name, "EUR").await
+}
+
+async fn seed_account_in(
+    repo: &DsqlPaymentAccountRepository,
+    family_id: FamilyId,
+    owner: FamilyActor,
+    name: &str,
+    currency: &str,
+) -> Result<PaymentAccount> {
+    let code = CurrencyCode::try_new(currency)?;
     let (account, _) = PaymentAccount::register_at(
         RegisterAccountParams {
             family_id,
@@ -1191,8 +1251,8 @@ async fn seed_eur_account(
             owner_member_id: owner.member_id(),
             name: AccountName::try_new(name)?,
             kind: AccountKind::BankAccount,
-            currency: eur.clone(),
-            opening_balance: SignedMoney::zero(eur),
+            currency: code.clone(),
+            opening_balance: SignedMoney::zero(code),
             credit_limit: None,
             last_four: None,
             bank_name: None,
@@ -1246,6 +1306,8 @@ struct PgPayment {
     paid_date: NaiveDate,
     purpose: PaymentPurpose,
     idempotency_key: Uuid,
+    /// What left a payer in another currency (`LN-55`).
+    source_amount: Option<PositiveMoney>,
 }
 
 impl PgPayment {
@@ -1268,6 +1330,7 @@ impl PgPayment {
             paid_date: d(2026, 12, 15),
             purpose: PaymentPurpose::Installment,
             idempotency_key,
+            source_amount: None,
         }
     }
 }
@@ -1286,6 +1349,7 @@ async fn record_pg_payment(
         source_account_id: p.source_account_id,
         paid_date: p.paid_date,
         amount: amount.clone(),
+        source_amount: p.source_amount.clone(),
         principal_portion: principal_portion.clone(),
         interest_portion: interest_portion.clone(),
         purpose: p.purpose,
@@ -1298,6 +1362,7 @@ async fn record_pg_payment(
         interest_portion,
         purpose: p.purpose,
         idempotency_key: p.idempotency_key,
+        source_amount: p.source_amount,
     };
     repo.record_payment(
         p.family_id,

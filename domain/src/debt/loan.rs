@@ -1012,7 +1012,23 @@ fn validate_payment_currencies(
     validate_currency(loan_currency, params.amount.currency())?;
     validate_currency(loan_currency, params.principal_portion.currency())?;
     validate_currency(loan_currency, params.interest_portion.currency())?;
-    validate_currency(loan_currency, &payer_account.currency)
+    validate_source_amount(loan_currency, params.source_amount.as_ref(), payer_account)
+}
+
+/// `LN-55`: a payer account in another currency than the loan must state what left it
+/// (`source_amount`, in the payer's currency); a same-currency payer must not.
+fn validate_source_amount(
+    loan_currency: &CurrencyCode,
+    source_amount: Option<&PositiveMoney>,
+    payer_account: &AccountAccess,
+) -> Result<(), DomainError> {
+    let cross_currency = &payer_account.currency != loan_currency;
+    match (cross_currency, source_amount) {
+        (false, None) => Ok(()),
+        (false, Some(_)) => Err(DomainError::SameCurrencySourceAmountForbidden),
+        (true, None) => Err(DomainError::CrossCurrencySourceAmountRequired),
+        (true, Some(source)) => validate_currency(&payer_account.currency, source.currency()),
+    }
 }
 
 fn validate_payment_split(
@@ -1150,6 +1166,7 @@ fn build_recorded_payment(
         recorded_by: params.actor.member_id(),
         paid_date: params.paid_date,
         amount: params.amount,
+        source_amount: params.source_amount,
         principal_portion: params.principal_portion,
         interest_portion: params.interest_portion,
         remaining_balance,
@@ -1183,6 +1200,7 @@ fn build_payment_events(
         destination_account_id: payment.destination_account_id(),
         paid_date: payment.paid_date(),
         amount: payment.amount().clone(),
+        source_amount: payment.source_amount().cloned(),
         principal_portion: payment.principal_portion().clone(),
         interest_portion: payment.interest_portion().clone(),
         remaining_balance: payment.remaining_balance().clone(),

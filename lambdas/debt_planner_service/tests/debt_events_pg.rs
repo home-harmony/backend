@@ -470,6 +470,7 @@ async fn ln_31_offline_sweep_republishes_pending_reversals_and_counts_stale() ->
         recorded_by: MemberId::new_v4(),
         paid_date: NaiveDate::from_ymd_opt(2026, 12, 10).context("date")?,
         amount: PositiveMoney::new(Decimal::new(25_000, 2), eur.clone())?,
+        source_amount: None,
         principal_portion: NonNegativeMoney::new(Decimal::new(24_000, 2), eur.clone())?,
         interest_portion: NonNegativeMoney::new(Decimal::new(1_000, 2), eur.clone())?,
         remaining_balance: NonNegativeMoney::new(Decimal::new(76_000, 2), eur.clone())?,
@@ -494,6 +495,7 @@ async fn ln_31_offline_sweep_republishes_pending_reversals_and_counts_stale() ->
         recorded_by: rev_11m.recorded_by(),
         paid_date: rev_11m.paid_date(),
         amount: rev_11m.amount().clone(),
+        source_amount: None,
         principal_portion: rev_11m.principal_portion().clone(),
         interest_portion: rev_11m.interest_portion().clone(),
         remaining_balance: rev_11m.remaining_balance().clone(),
@@ -518,6 +520,7 @@ async fn ln_31_offline_sweep_republishes_pending_reversals_and_counts_stale() ->
         recorded_by: rev_11m.recorded_by(),
         paid_date: rev_11m.paid_date(),
         amount: rev_11m.amount().clone(),
+        source_amount: None,
         principal_portion: rev_11m.principal_portion().clone(),
         interest_portion: rev_11m.interest_portion().clone(),
         remaining_balance: rev_11m.remaining_balance().clone(),
@@ -1055,6 +1058,7 @@ async fn record_eur_payment(
         source_account_id,
         paid_date,
         amount: amount.clone(),
+        source_amount: None,
         principal_portion: principal_portion.clone(),
         interest_portion: interest_portion.clone(),
         purpose: PaymentPurpose::Extra,
@@ -1067,6 +1071,7 @@ async fn record_eur_payment(
         interest_portion,
         purpose: PaymentPurpose::Extra,
         idempotency_key,
+        source_amount: None,
     };
     let now = Utc::now().trunc_subsecs(6);
     let (outcome, events) = repo

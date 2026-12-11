@@ -33,7 +33,8 @@ macro_rules! payment_columns {
          principal_portion, interest_portion, remaining_balance, linked_transaction_id, \
          created_at, idempotency_key, source_account_id, recorded_by, purpose, \
          prev_next_payment_date, prev_payment_due_day, reversed_at, reversed_by, \
-         reversal_transaction_id, ledger_attempts, ledger_failed_at, destination_account_id"
+         reversal_transaction_id, ledger_attempts, ledger_failed_at, destination_account_id, \
+         source_amount_value, source_amount_currency"
     };
 }
 pub(super) use payment_columns;
@@ -60,14 +61,14 @@ const INSERT_PAYMENT_SQL: &str = "\
         created_at, idempotency_key, source_account_id, recorded_by, purpose, \
         prev_next_payment_date, prev_payment_due_day, reversed_at, reversed_by, \
         reversal_transaction_id, ledger_attempts, last_republished_at, ledger_failed_at, \
-        destination_account_id \
+        destination_account_id, source_amount_value, source_amount_currency \
     ) VALUES ( \
         $1, $2, $3, $4, $5, $6, \
         $7, $8, $9, $10, \
         $11, $12, $13, $14, $15, \
         $16, $17, $18, $19, \
         $20, $21, NULL, $22, \
-        $23 \
+        $23, $24, $25 \
     )";
 
 /// Locks the linked card while a payment into it is recorded (`LN-26`).
@@ -193,6 +194,8 @@ pub(super) struct LoanPaymentRow {
     pub(super) ledger_attempts: i16,
     pub(super) ledger_failed_at: Option<DateTime<Utc>>,
     pub(super) destination_account_id: Option<Uuid>,
+    pub(super) source_amount_value: Option<Decimal>,
+    pub(super) source_amount_currency: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -600,6 +603,12 @@ async fn insert_payment_row(
         .bind(ledger_attempts_to_sql(payment.ledger_attempts()))
         .bind(payment.ledger_failed_at())
         .bind(payment.destination_account_id().map(AccountId::into_inner))
+        .bind(payment.source_amount().map(PositiveMoney::amount))
+        .bind(
+            payment
+                .source_amount()
+                .map(|source| source.currency().as_str().to_owned()),
+        )
         .execute(conn)
         .await;
 
@@ -717,6 +726,20 @@ fn parse_payment_amounts(row: &LoanPaymentRow) -> Result<PaymentAmounts, DomainE
     Ok((amount, principal, interest, balance))
 }
 
+/// `source_amount` of a cross-currency payment (`LN-55`): both columns or neither.
+fn parse_source_amount(row: &LoanPaymentRow) -> Result<Option<PositiveMoney>, DomainError> {
+    match (
+        row.source_amount_value,
+        row.source_amount_currency.as_deref(),
+    ) {
+        (Some(value), Some(currency)) => parse_positive(value, currency, "source_amount").map(Some),
+        (None, None) => Ok(None),
+        _ => Err(DomainError::Internal {
+            message: "Corrupt persisted source_amount columns on debt_loan_payments".to_owned(),
+        }),
+    }
+}
+
 fn parse_reversal_links(row: &LoanPaymentRow) -> Result<ReversalLinks, DomainError> {
     let linked = row
         .linked_transaction_id
@@ -780,6 +803,7 @@ pub(super) fn reconstitute_loan_payment(row: LoanPaymentRow) -> Result<LoanPayme
             .map_err(|err| internal_err("Invalid persisted recorded_by", err))?,
         paid_date: row.paid_date,
         amount,
+        source_amount: parse_source_amount(&row)?,
         principal_portion,
         interest_portion,
         remaining_balance,
@@ -826,6 +850,8 @@ mod tests {
             ledger_attempts: 0,
             ledger_failed_at: None,
             destination_account_id: None,
+            source_amount_value: None,
+            source_amount_currency: None,
         }
     }
 

@@ -369,6 +369,7 @@ fn ln_26_linked_payment_ledger_row_moves_money_from_payer_into_the_card() {
         destination_account: Some(destination),
         paid_date: d(2026, 12, 10),
         amount: amount.clone(),
+        source_amount: None,
         description: None,
     };
 
@@ -628,5 +629,6 @@ fn pay(
         interest_portion: NonNegativeMoney::new(interest, eur).unwrap_or_else(|_| unreachable!()),
         purpose: PaymentPurpose::Installment,
         idempotency_key: Uuid::new_v4(),
+        source_amount: None,
     }
 }

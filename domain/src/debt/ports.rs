@@ -360,6 +360,7 @@ impl PendingLedgerizationPayment {
             destination_account_id: self.payment.destination_account_id(),
             paid_date: self.payment.paid_date(),
             amount: self.payment.amount().clone(),
+            source_amount: self.payment.source_amount().cloned(),
             principal_portion: self.payment.principal_portion().clone(),
             interest_portion: self.payment.interest_portion().clone(),
             remaining_balance: self.payment.remaining_balance().clone(),

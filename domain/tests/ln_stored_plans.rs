@@ -338,5 +338,6 @@ fn payment(actor: FamilyActor) -> RecordLoanPaymentParams {
         interest_portion: money(dec!(0.00)),
         purpose: PaymentPurpose::Extra,
         idempotency_key: Uuid::new_v4(),
+        source_amount: None,
     }
 }

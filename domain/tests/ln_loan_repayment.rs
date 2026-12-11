@@ -590,17 +590,12 @@ fn ln_14_payment_rejects_principal_overpayment_and_accepts_exact_balance() {
 }
 
 #[test]
-fn ln_15_payment_rejects_currency_mismatch_across_portions_and_account() {
+fn ln_15_payment_rejects_currency_mismatch_in_amount_and_portions() {
     let mut loan = default_b3_loan();
     let m1 = actor(Role::Member);
     let eur = CurrencyCode::try_new("EUR").unwrap();
     let usd = CurrencyCode::try_new("USD").unwrap();
-    let mdl = CurrencyCode::try_new("MDL").unwrap();
     let eur_acct = active_eur_account(m1.member_id());
-    let mdl_acct = AccountAccess {
-        currency: mdl.clone(),
-        ..active_eur_account(m1.member_id())
-    };
     let now = base_time();
 
     let bad_amount = RecordLoanPaymentParams {
@@ -611,6 +606,7 @@ fn ln_15_payment_rejects_currency_mismatch_across_portions_and_account() {
         interest_portion: NonNegativeMoney::new(dec!(10.00), eur.clone()).unwrap(),
         purpose: PaymentPurpose::Installment,
         idempotency_key: Uuid::new_v4(),
+        source_amount: None,
     };
     assert_eq!(
         loan.record_payment_at(bad_amount, &eur_acct, None, now),
@@ -628,6 +624,7 @@ fn ln_15_payment_rejects_currency_mismatch_across_portions_and_account() {
         interest_portion: NonNegativeMoney::new(dec!(10.00), eur.clone()).unwrap(),
         purpose: PaymentPurpose::Installment,
         idempotency_key: Uuid::new_v4(),
+        source_amount: None,
     };
     assert_eq!(
         loan.record_payment_at(bad_principal, &eur_acct, None, now),
@@ -645,34 +642,109 @@ fn ln_15_payment_rejects_currency_mismatch_across_portions_and_account() {
         interest_portion: NonNegativeMoney::new(dec!(10.00), usd.clone()).unwrap(),
         purpose: PaymentPurpose::Installment,
         idempotency_key: Uuid::new_v4(),
+        source_amount: None,
     };
     assert_eq!(
         loan.record_payment_at(bad_interest, &eur_acct, None, now),
         Err(DomainError::CurrencyMismatch {
-            expected: eur.clone(),
+            expected: eur,
             actual: usd,
         })
     );
+}
 
+#[test]
+fn ln_55_cross_currency_payment_requires_source_amount_in_payer_currency() {
+    let m1 = actor(Role::Member);
+    let eur = CurrencyCode::try_new("EUR").unwrap();
+    let usd = CurrencyCode::try_new("USD").unwrap();
+    let mdl = CurrencyCode::try_new("MDL").unwrap();
+    let eur_acct = active_eur_account(m1.member_id());
+    let mdl_acct = AccountAccess {
+        currency: mdl.clone(),
+        ..active_eur_account(m1.member_id())
+    };
+    let now = base_time();
+    let with_source = |source: Option<PositiveMoney>| RecordLoanPaymentParams {
+        source_amount: source,
+        ..payment_params(
+            m1,
+            d(2026, 12, 10),
+            dec!(250.00),
+            dec!(240.00),
+            dec!(10.00),
+            &eur,
+        )
+    };
+    let money = |amount, currency: &CurrencyCode| {
+        PositiveMoney::new(amount, currency.clone()).unwrap_or_else(|_| unreachable!())
+    };
+
+    // (a) MDL payer with source_amount in MDL: the loan moves in EUR only.
+    let mut loan = default_b3_loan();
+    let (payment, events) = loan
+        .record_payment_at(
+            with_source(Some(money(dec!(4875.00), &mdl))),
+            &mdl_acct,
+            None,
+            now,
+        )
+        .unwrap();
+    assert_eq!(loan.current_balance().amount(), dec!(760.00));
+    assert_eq!(loan.current_balance().currency(), &eur);
+    assert_eq!(payment.amount(), &money(dec!(250.00), &eur));
+    assert_eq!(payment.source_amount(), Some(&money(dec!(4875.00), &mdl)));
+    assert!(matches!(
+        events.first(),
+        Some(DomainEvent::LoanPaymentRecorded { source_amount: Some(source), .. })
+            if source == &money(dec!(4875.00), &mdl)
+    ));
+
+    // (b) MDL payer without source_amount.
+    let mut loan = default_b3_loan();
+    assert_eq!(
+        loan.record_payment_at(with_source(None), &mdl_acct, None, now),
+        Err(DomainError::CrossCurrencySourceAmountRequired)
+    );
+
+    // (c) source_amount not in the payer's currency.
     assert_eq!(
         loan.record_payment_at(
-            payment_params(
-                m1,
-                d(2026, 12, 10),
-                dec!(250.00),
-                dec!(240.00),
-                dec!(10.00),
-                &eur
-            ),
+            with_source(Some(money(dec!(4875.00), &usd))),
             &mdl_acct,
             None,
             now
         ),
         Err(DomainError::CurrencyMismatch {
-            expected: eur,
-            actual: mdl,
+            expected: mdl,
+            actual: usd,
         })
     );
+
+    // (d) EUR payer with a source_amount.
+    assert_eq!(
+        loan.record_payment_at(
+            with_source(Some(money(dec!(250.00), &eur))),
+            &eur_acct,
+            None,
+            now
+        ),
+        Err(DomainError::SameCurrencySourceAmountForbidden)
+    );
+    assert_eq!(loan.current_balance().amount(), dec!(1000.00));
+
+    // A same-currency payment without source_amount is unchanged (`LN-16`).
+    let (payment, events) = loan
+        .record_payment_at(with_source(None), &eur_acct, None, now)
+        .unwrap();
+    assert_eq!(payment.source_amount(), None);
+    assert!(matches!(
+        events.first(),
+        Some(DomainEvent::LoanPaymentRecorded {
+            source_amount: None,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -692,6 +764,7 @@ fn ln_16_record_payment_reduces_balance_builds_v7_child_and_emits_event() {
         interest_portion: NonNegativeMoney::new(dec!(10.00), eur).unwrap(),
         purpose: PaymentPurpose::Installment,
         idempotency_key: key,
+        source_amount: None,
     };
     let (payment, events) = loan.record_payment_at(params, &account, None, now).unwrap();
 
@@ -721,6 +794,7 @@ fn ln_16_record_payment_reduces_balance_builds_v7_child_and_emits_event() {
             destination_account_id: None,
             paid_date,
             amount,
+            source_amount: None,
             principal_portion,
             interest_portion,
             remaining_balance,
@@ -1635,6 +1709,7 @@ fn payment_params(
             .unwrap_or_else(|_| unreachable!()),
         purpose: PaymentPurpose::Installment,
         idempotency_key: Uuid::new_v4(),
+        source_amount: None,
     }
 }
 

@@ -20,7 +20,7 @@ pub use transaction::{
     RecordIncomeParams, RecordLoanPaymentTxParams, RecordTransferParams, Transaction,
     TransactionCapabilities, TransactionIdempotencyPayload, TransactionParams,
     authorize_account_recording, derive_loan_payment_idempotency_key,
-    derive_reversal_idempotency_key, loan_payment_occurred_at,
+    derive_reversal_idempotency_key, loan_payment_occurred_at, loan_payment_row_amounts,
 };
 pub use value_objects::{
     CategoryIcon, CategoryKind, CategoryName, MAX_TAGS_PER_TRANSACTION, Tag,

@@ -155,7 +155,12 @@ pub enum DomainEvent {
         source_account_id: AccountId,
         destination_account_id: Option<AccountId>,
         paid_date: NaiveDate,
+        /// In the loan's currency.
         amount: PositiveMoney,
+        /// What left the payer account, in its currency, for a cross-currency payment (`LN-55`,
+        /// `LD-33`). Missing in messages published before Sprint 5 B4: reads as `None`.
+        #[serde(default)]
+        source_amount: Option<PositiveMoney>,
         principal_portion: NonNegativeMoney,
         interest_portion: NonNegativeMoney,
         remaining_balance: NonNegativeMoney,
@@ -563,6 +568,7 @@ mod tests {
                     destination_account_id: None,
                     paid_date: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
                     amount: amount.clone(),
+                    source_amount: None,
                     principal_portion: part.clone(),
                     interest_portion: interest,
                     remaining_balance: remaining,

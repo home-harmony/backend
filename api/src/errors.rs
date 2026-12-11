@@ -169,6 +169,14 @@ fn domain_error_status_and_code(err: &DomainError) -> (StatusCode, &'static str)
             (S::UNPROCESSABLE_ENTITY, "LINKED_LOAN_BALANCE_DERIVED")
         }
         E::PayerIsLinkedAccount { .. } => (S::UNPROCESSABLE_ENTITY, "PAYER_IS_LINKED_ACCOUNT"),
+        E::CrossCurrencySourceAmountRequired => (
+            S::UNPROCESSABLE_ENTITY,
+            "CROSS_CURRENCY_SOURCE_AMOUNT_REQUIRED",
+        ),
+        E::SameCurrencySourceAmountForbidden => (
+            S::UNPROCESSABLE_ENTITY,
+            "SAME_CURRENCY_SOURCE_AMOUNT_FORBIDDEN",
+        ),
         E::Internal { .. } => (S::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"),
         E::CurrencyMismatch { .. } => (S::UNPROCESSABLE_ENTITY, "CURRENCY_MISMATCH"),
         E::NonPositiveAmount { .. } => (S::UNPROCESSABLE_ENTITY, "NON_POSITIVE_AMOUNT"),
@@ -705,6 +713,16 @@ mod tests {
                 },
                 S::NOT_FOUND,
                 "PLAN_NOT_FOUND",
+            ),
+            (
+                E::CrossCurrencySourceAmountRequired,
+                S::UNPROCESSABLE_ENTITY,
+                "CROSS_CURRENCY_SOURCE_AMOUNT_REQUIRED",
+            ),
+            (
+                E::SameCurrencySourceAmountForbidden,
+                S::UNPROCESSABLE_ENTITY,
+                "SAME_CURRENCY_SOURCE_AMOUNT_FORBIDDEN",
             ),
         ]
     }

@@ -294,6 +294,12 @@ pub enum DomainError {
     #[error("Loan {loan_id} is not linked to an account")]
     LoanNotLinked { loan_id: LoanId },
 
+    #[error("The payer account is in another currency than the loan; source_amount is required")]
+    CrossCurrencySourceAmountRequired,
+
+    #[error("The payer account is in the loan's currency; source_amount must be omitted")]
+    SameCurrencySourceAmountForbidden,
+
     #[error("No stored repayment plan for strategy {strategy}")]
     PlanNotFound {
         strategy: crate::debt::repayment::Strategy,

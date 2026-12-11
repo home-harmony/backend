@@ -136,7 +136,11 @@ pub struct RecordLoanPaymentTxParams<'a> {
     /// The linked credit card the payment goes into (`LD-33` (c)); `None` for a manual loan.
     pub destination_account: Option<&'a AccountAccess>,
     pub paid_date: NaiveDate,
+    /// The payment in the loan's currency.
     pub amount: PositiveMoney,
+    /// What left the payer account, in its currency, for a cross-currency payment (`LD-33`
+    /// (b)/(d)); `None` when the payer is in the loan's currency.
+    pub source_amount: Option<PositiveMoney>,
     pub description: Option<TransactionDescription>,
 }
 
@@ -387,12 +391,13 @@ impl Transaction {
         now: DateTime<Utc>,
     ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
         ensure_account_active(params.source_account)?;
-        validate_currency(&params.source_account.currency, params.amount.currency())?;
         if let Some(card) = params.destination_account {
             ensure_account_active(card)?;
-            // Cross-currency linked payments (`LD-33` (d)) arrive with Sprint 5 B4.
             validate_currency(&card.currency, params.amount.currency())?;
         }
+        let (amount, destination_amount) =
+            loan_payment_row_amounts(&params.amount, params.source_amount.as_ref())?;
+        validate_currency(&params.source_account.currency, amount.currency())?;
         let created_at = normalize_timestamp(now);
         let (transaction, recorded) = build_transaction_with_id(
             TransactionId::now_v7(),
@@ -400,8 +405,8 @@ impl Transaction {
                 family_id: params.family_id,
                 recorded_by: params.recorded_by,
                 kind: TransactionKind::LoanPayment,
-                amount: params.amount,
-                destination_amount: None,
+                amount,
+                destination_amount,
                 source_account_id: Some(params.source_account.account_id),
                 destination_account_id: params.destination_account.map(|card| card.account_id),
                 category_id: None,
@@ -1198,6 +1203,23 @@ fn mint_ordered_transaction_ids() -> (TransactionId, TransactionId) {
         if second < first {
             return (second, first);
         }
+    }
+}
+
+/// `(amount, destination_amount)` of a `loan_payment` row (`LD-33`): the row's `amount` is what
+/// leaves the payer account, in its currency; a cross-currency payment also records the loan
+/// amount as `destination_amount` (as `LD-08`/`LD-09`). `source_amount` in the loan's own
+/// currency is rejected (`SameCurrencySourceAmountForbidden`).
+pub fn loan_payment_row_amounts(
+    loan_amount: &PositiveMoney,
+    source_amount: Option<&PositiveMoney>,
+) -> Result<(PositiveMoney, Option<PositiveMoney>), DomainError> {
+    match source_amount {
+        None => Ok((loan_amount.clone(), None)),
+        Some(source) if source.currency() == loan_amount.currency() => {
+            Err(DomainError::SameCurrencySourceAmountForbidden)
+        }
+        Some(source) => Ok((source.clone(), Some(loan_amount.clone()))),
     }
 }
 

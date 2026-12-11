@@ -44,6 +44,9 @@ pub struct RecordLoanPaymentParams {
     pub interest_portion: NonNegativeMoney,
     pub purpose: PaymentPurpose,
     pub idempotency_key: Uuid,
+    /// What left the payer account, in its currency, when that differs from the loan currency
+    /// (`LN-55`); `None` for a same-currency payment.
+    pub source_amount: Option<PositiveMoney>,
 }
 
 /// Parameters for reconstituting (or constructing) a [`LoanPayment`] child entity.
@@ -58,6 +61,8 @@ pub struct LoanPaymentParams {
     pub recorded_by: MemberId,
     pub paid_date: NaiveDate,
     pub amount: PositiveMoney,
+    /// Amount in the payer account's currency for a cross-currency payment (`LN-55`).
+    pub source_amount: Option<PositiveMoney>,
     pub principal_portion: NonNegativeMoney,
     pub interest_portion: NonNegativeMoney,
     pub remaining_balance: NonNegativeMoney,
@@ -85,6 +90,7 @@ pub struct LoanPaymentIdempotencyPayload {
     pub source_account_id: AccountId,
     pub paid_date: NaiveDate,
     pub amount: PositiveMoney,
+    pub source_amount: Option<PositiveMoney>,
     pub principal_portion: NonNegativeMoney,
     pub interest_portion: NonNegativeMoney,
     pub purpose: PaymentPurpose,
@@ -110,6 +116,7 @@ pub struct LoanPayment {
     recorded_by: MemberId,
     paid_date: NaiveDate,
     amount: PositiveMoney,
+    source_amount: Option<PositiveMoney>,
     principal_portion: NonNegativeMoney,
     interest_portion: NonNegativeMoney,
     remaining_balance: NonNegativeMoney,
@@ -154,6 +161,7 @@ impl LoanPayment {
             recorded_by: params.recorded_by,
             paid_date: params.paid_date,
             amount: params.amount,
+            source_amount: params.source_amount,
             principal_portion: params.principal_portion,
             interest_portion: params.interest_portion,
             remaining_balance: params.remaining_balance,
@@ -181,6 +189,7 @@ impl LoanPayment {
             && self.source_account_id == expected.source_account_id
             && self.paid_date == expected.paid_date
             && self.amount == expected.amount
+            && self.source_amount == expected.source_amount
             && self.principal_portion == expected.principal_portion
             && self.interest_portion == expected.interest_portion
             && self.purpose == expected.purpose;
@@ -282,6 +291,12 @@ impl LoanPayment {
     #[must_use]
     pub const fn amount(&self) -> &PositiveMoney {
         &self.amount
+    }
+
+    /// What left the payer account, in its currency, for a cross-currency payment (`LN-55`).
+    #[must_use]
+    pub const fn source_amount(&self) -> Option<&PositiveMoney> {
+        self.source_amount.as_ref()
     }
 
     #[must_use]

@@ -11,6 +11,7 @@ use domain::{
         RecordLoanPaymentTxParams, RecordOutcome, ReverseLoanPaymentOutcome, Transaction,
         TransactionDescription, TransactionIdempotencyPayload, TransactionKind,
         TransactionRepository, derive_loan_payment_idempotency_key, loan_payment_occurred_at,
+        loan_payment_row_amounts,
     },
     shared_kernel::{AccountId, EventPublisher, FamilyId, LoanPaymentId, MemberId, PositiveMoney},
 };
@@ -31,7 +32,10 @@ struct RecordedPaymentEvent<'a> {
     /// Linked credit card the payment goes into (`LD-33` (c)).
     destination_account_id: Option<AccountId>,
     paid_date: NaiveDate,
+    /// In the loan's currency.
     amount: &'a PositiveMoney,
+    /// In the payer's currency for a cross-currency payment (`LD-33` (b)/(d)).
+    source_amount: Option<&'a PositiveMoney>,
     description: Option<TransactionDescription>,
 }
 
@@ -52,6 +56,7 @@ where
                 destination_account_id,
                 paid_date,
                 amount,
+                source_amount,
                 ..
             } => {
                 let description = Some(TransactionDescription::try_new(loan_name.as_str())?);
@@ -63,6 +68,7 @@ where
                     destination_account_id: *destination_account_id,
                     paid_date: *paid_date,
                     amount,
+                    source_amount: source_amount.as_ref(),
                     description,
                 };
                 self.handle_recorded(&input).await
@@ -112,7 +118,7 @@ where
         &self,
         input: &RecordedPaymentEvent<'_>,
     ) -> Result<(RecordOutcome, Vec<DomainEvent>), DomainError> {
-        let expected = build_expected_payload(input);
+        let expected = build_expected_payload(input)?;
         self.transactions
             .record(
                 input.family_id,
@@ -145,6 +151,7 @@ where
                             destination_account,
                             paid_date: input.paid_date,
                             amount: input.amount.clone(),
+                            source_amount: input.source_amount.cloned(),
                             description: input.description.clone(),
                         },
                         self.now,
@@ -278,17 +285,21 @@ fn build_replayed_reversal_event(
     })
 }
 
-fn build_expected_payload(input: &RecordedPaymentEvent<'_>) -> TransactionIdempotencyPayload {
-    TransactionIdempotencyPayload {
+/// The payload a redelivered event's existing row must match; the amounts follow `LD-33`.
+fn build_expected_payload(
+    input: &RecordedPaymentEvent<'_>,
+) -> Result<TransactionIdempotencyPayload, DomainError> {
+    let (amount, destination_amount) = loan_payment_row_amounts(input.amount, input.source_amount)?;
+    Ok(TransactionIdempotencyPayload {
         recorded_by: input.recorded_by,
         kind: TransactionKind::LoanPayment,
-        amount: input.amount.clone(),
-        destination_amount: None,
+        amount,
+        destination_amount,
         source_account_id: Some(input.source_account_id),
         destination_account_id: input.destination_account_id,
         category_id: None,
         tags: Vec::new(),
         description: input.description.clone(),
         occurred_at: loan_payment_occurred_at(input.paid_date),
-    }
+    })
 }

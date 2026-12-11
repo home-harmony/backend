@@ -126,6 +126,10 @@ pub struct RecordLoanPaymentRequest {
     pub amount: MoneyInput,
     pub principal_portion: MoneyInput,
     pub interest_portion: MoneyInput,
+    /// `LN-55`: what left the payer account, in its currency. Required when the payer account
+    /// is in another currency than the loan; must be omitted otherwise.
+    #[serde(default)]
+    pub source_amount: Option<MoneyInput>,
     pub paid_date: NaiveDate,
     pub source_account_id: AccountId,
     /// `LN-18`: required, `"installment"` or `"extra"`.
@@ -205,6 +209,8 @@ pub struct LoanPaymentResponse {
     pub loan_id: LoanId,
     pub paid_date: NaiveDate,
     pub amount: PositiveMoney,
+    /// What left the payer account for a cross-currency payment (`LN-56`), else `null`.
+    pub source_amount: Option<PositiveMoney>,
     pub principal_portion: NonNegativeMoney,
     pub interest_portion: NonNegativeMoney,
     pub remaining_balance: NonNegativeMoney,
@@ -392,6 +398,7 @@ impl From<&LoanPayment> for LoanPaymentResponse {
             loan_id: payment.loan_id(),
             paid_date: payment.paid_date(),
             amount: payment.amount().clone(),
+            source_amount: payment.source_amount().cloned(),
             principal_portion: payment.principal_portion().clone(),
             interest_portion: payment.interest_portion().clone(),
             remaining_balance: payment.remaining_balance().clone(),
