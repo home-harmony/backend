@@ -56,11 +56,11 @@ Resources:
         ThrottlingRateLimit: 50
       CorsConfiguration:
         AllowOrigins:
-          Fn::If:
-            - IsDev
-            - - "http://localhost:4200"
-              - Fn::ImportValue: !Sub "${CoreStackName}-CloudFrontUrl"
-            - - Fn::ImportValue: !Sub "${CoreStackName}-CloudFrontUrl"
+          - Fn::ImportValue: !Sub "${CoreStackName}-CloudFrontUrl"
+          - Fn::If:
+              - IsDev
+              - "http://localhost:4200"
+              - !Ref AWS::NoValue
         AllowHeaders: [Content-Type, Authorization, X-Amz-Date, X-Api-Key, X-Family-Id]
         AllowMethods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
         MaxAge: 300

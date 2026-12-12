@@ -9,7 +9,7 @@ use rust_decimal_macros::dec;
 
 use domain::{
     errors::DomainError,
-    fx::{ExchangeRate, LookedUpRate, RateProvider, lookup_rate},
+    fx::{ExchangeRate, LookedUpRate, RateProvider, lookup_rate, pair_label},
     shared_kernel::CurrencyCode,
 };
 
@@ -88,6 +88,29 @@ fn fx_04_lookup_prefers_direct_then_inverse_then_cross_via_mdl_on_or_before_the_
     );
     // (h) no row at all.
     assert_eq!(look("MDL", "GBP", 10), None);
+    // Same-currency lookup returns None.
+    assert_eq!(look("MDL", "MDL", 10), None);
+}
+
+#[test]
+fn rate_provider_round_trips_wire_strings_and_rejects_unknown() {
+    assert_eq!(RateProvider::Bnm.as_str(), "bnm");
+    assert_eq!(RateProvider::Ecb.as_str(), "ecb");
+    assert_eq!(RateProvider::try_from_str("bnm"), Ok(RateProvider::Bnm));
+    assert_eq!(RateProvider::try_from_str(" ecb "), Ok(RateProvider::Ecb));
+    assert!(matches!(
+        RateProvider::try_from_str("fed"),
+        Err(DomainError::InvalidExchangeRate { .. })
+    ));
+}
+
+#[test]
+fn exchange_rate_accessors_and_pair_label_match_inputs() {
+    let entry = row(RateProvider::Ecb, "EUR", "USD", dec!(1.0512), 9);
+    assert_eq!(entry.base_currency(), &c("EUR"));
+    assert_eq!(entry.quote_currency(), &c("USD"));
+    assert_eq!(entry.rate_date(), d(9));
+    assert_eq!(pair_label(&c("MDL"), &c("EUR")), "EUR/MDL");
 }
 
 fn rate(value: Decimal, day: u32, provider: RateProvider, is_derived: bool) -> LookedUpRate {
