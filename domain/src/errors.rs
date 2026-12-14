@@ -255,15 +255,61 @@ pub enum DomainError {
         next_payment_date: NaiveDate,
     },
 
-    #[error("Invalid payment date {paid_at}: must be between {earliest} and {latest}")]
+    #[error("Invalid payment date {paid_date}: must be between {earliest} and {latest}")]
     InvalidPaymentDate {
-        paid_at: NaiveDate,
+        paid_date: NaiveDate,
         earliest: NaiveDate,
         latest: NaiveDate,
     },
 
+    // ── Credit-card linking (ADR-0014 revision 2026-12-10) ───────────────────────
+    #[error("Account {account_id} is not a credit card and cannot be linked to a loan")]
+    AccountNotCreditCard { account_id: AccountId },
+
+    #[error(
+        "Loan kind {loan_kind_id} cannot be linked to an account (only the system credit_card kind)"
+    )]
+    LoanKindNotLinkable { loan_kind_id: LoanKindId },
+
+    #[error("Loan {loan_id} is already linked to an account")]
+    LoanAlreadyLinked { loan_id: LoanId },
+
+    #[error("Account {account_id} is already linked to another loan")]
+    AccountAlreadyLinked { account_id: AccountId },
+
+    #[error("The loan kind of linked loan {loan_id} cannot change while it is linked")]
+    LinkedLoanKindLocked { loan_id: LoanId },
+
+    #[error("The balance of linked loan {loan_id} is derived from its card and cannot be set")]
+    LinkedLoanBalanceDerived { loan_id: LoanId },
+
+    #[error("The payer account {account_id} is the card linked to this loan")]
+    PayerIsLinkedAccount { account_id: AccountId },
+
+    #[error(
+        "Payment {payment_id} was recorded while the loan was linked and cannot be reversed after unlink"
+    )]
+    LinkedPaymentNotReversible { payment_id: LoanPaymentId },
+
+    #[error("Loan {loan_id} is not linked to an account")]
+    LoanNotLinked { loan_id: LoanId },
+
+    #[error("The payer account is in another currency than the loan; source_amount is required")]
+    CrossCurrencySourceAmountRequired,
+
+    #[error("The payer account is in the loan's currency; source_amount must be omitted")]
+    SameCurrencySourceAmountForbidden,
+
+    #[error("No stored repayment plan for strategy {strategy}")]
+    PlanNotFound {
+        strategy: crate::debt::repayment::Strategy,
+    },
+
     #[error("Exchange rate unavailable for currency pairs: {missing_pairs:?}")]
     ExchangeRateUnavailable { missing_pairs: Vec<String> },
+
+    #[error("Invalid exchange rate: {reason}")]
+    InvalidExchangeRate { reason: String },
 
     // ── Authorization ────────────────────────────────────────────────────────────
     #[error("Role '{role}' is not permitted to perform this action")]

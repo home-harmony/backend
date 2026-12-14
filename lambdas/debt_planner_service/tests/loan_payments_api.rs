@@ -183,7 +183,7 @@ async fn ln_47_post_loan_payment_idempotency_replay_returns_200_and_conflicts_re
 }
 
 #[tokio::test]
-async fn ln_50_post_loan_payment_rejects_paid_at_outside_window_with_422() {
+async fn ln_50_post_loan_payment_rejects_paid_date_outside_window_with_422() {
     let fx = RoleMatrixFixture::new();
     let sys = seed_system_kind("mortgage", "Mortgage", 1).unwrap();
     let loan = sample_loan(
@@ -202,19 +202,19 @@ async fn ln_50_post_loan_payment_rejects_paid_at_outside_window_with_422() {
     let app = app_with(&fx, sys, repo, Arc::new(SpyPublisher::new()));
     let fid = fx.family_header();
     let uri = format!("/loans/{}/payments", loan.id());
-    let post = |paid_at: &str| {
+    let post = |paid_date: &str| {
         let body = payment_body(
             acct.account_id,
             "110.00",
             "100.00",
             "10.00",
-            paid_at,
+            paid_date,
             Uuid::new_v4(),
         );
         post_req(&uri, fx.member.user_id, &fid, &body.to_string()).unwrap()
     };
 
-    // Before opened_at (2026-11-01) and after tomorrow -> 422 INVALID_PAYMENT_DATE.
+    // Before opened_date (2026-11-01) and after tomorrow -> 422 INVALID_PAYMENT_DATE.
     for bad in ["2026-10-31", "2099-01-01"] {
         assert_problem(
             app.clone(),
@@ -751,7 +751,8 @@ async fn post_loan_payment_maps_400_404_409_410_422_and_500_sanitized() {
             "90.00",
             "10.00",
             StatusCode::UNPROCESSABLE_ENTITY,
-            "CURRENCY_MISMATCH",
+            // A payer in another currency needs `source_amount` (`LN-55` (b), revised `LN-15`).
+            "CROSS_CURRENCY_SOURCE_AMOUNT_REQUIRED",
         ),
         (
             active.id(),
@@ -1195,6 +1196,152 @@ async fn ln_29_http_reverse_payment_enforces_latest_only_already_reversed_and_de
     .unwrap();
 }
 
+/// `LN-56` (2b). The ledger half (the `Reversal` returns `4875.00 MDL` to `A`) is covered by
+/// `ld_31_reversal_of_cross_currency_linked_loan_payment_mirrors_both_legs` in `domain`.
+#[tokio::test]
+async fn ln_56_cross_currency_payment_lists_replays_and_reverses_by_source_amount() {
+    let fx = RoleMatrixFixture::new();
+    let sys = seed_system_kind("mortgage", "Mortgage", 1).unwrap();
+    let fid = fx.family_header();
+    let mdl_acct = AccountAccess {
+        currency: CurrencyCode::try_new("MDL").unwrap(),
+        ..eur_account(fx.member.member_id, false)
+    };
+    let eur_acct = eur_account(fx.member.member_id, false);
+    let loan = sample_loan(
+        fx.family_id,
+        sys.id(),
+        "EUR mortgage",
+        dec!(1000.00),
+        LoanStatus::Active,
+        None,
+    );
+    let repo = Arc::new(InMemoryLoanRepo::with_loans_and_accounts(
+        vec![(loan.clone(), sys.name().clone())],
+        vec![
+            (fx.family_id, mdl_acct.clone()),
+            (fx.family_id, eur_acct.clone()),
+        ],
+    ));
+    let spy = Arc::new(SpyPublisher::new());
+    let app = app_with(&fx, sys.clone(), Arc::clone(&repo), Arc::clone(&spy));
+    let payments_uri = format!("/loans/{}/payments", loan.id());
+    let post =
+        |body: &Value| post_req(&payments_uri, fx.member.user_id, &fid, &body.to_string()).unwrap();
+    let key = Uuid::new_v4();
+    let with_source = |key: Uuid, account: AccountId, source: Option<&str>| {
+        let mut body = payment_body(account, "250.00", "240.00", "10.00", "2026-12-10", key);
+        if let Some(amount) = source {
+            body["source_amount"] = json!({ "amount": amount, "currency": "MDL" });
+        }
+        body
+    };
+    let body = with_source(key, mdl_acct.account_id, Some("4875.00"));
+
+    let (status, _, created) = send_json(app.clone(), post(&body)).await.unwrap();
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        created["source_amount"],
+        json!({ "amount": "4875.00", "currency": "MDL" })
+    );
+    assert!(matches!(
+        spy.events().await.first(),
+        Some(DomainEvent::LoanPaymentRecorded { source_amount: Some(source), .. })
+            if source.amount() == dec!(4875.00) && source.currency().as_str() == "MDL"
+    ));
+
+    // Listing shows the loan amount and the source amount.
+    let (status, _, page) = send_json(
+        app.clone(),
+        get_req(&payments_uri, fx.member.user_id, &fid).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        page["items"][0]["amount"],
+        json!({ "amount": "250.00", "currency": "EUR" })
+    );
+    assert_eq!(
+        page["items"][0]["source_amount"],
+        json!({ "amount": "4875.00", "currency": "MDL" })
+    );
+
+    // (a) Same body replays with 200; (b) a different source_amount conflicts.
+    let (status, _, replayed) = send_json(app.clone(), post(&body)).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replayed["id"], created["id"]);
+    assert_problem(
+        app.clone(),
+        post(&with_source(key, mdl_acct.account_id, Some("4900.00"))),
+        StatusCode::CONFLICT,
+        "IDEMPOTENCY_CONFLICT",
+    )
+    .await
+    .unwrap();
+
+    // LN-55 (b) and (d) over HTTP.
+    assert_problem(
+        app.clone(),
+        post(&with_source(Uuid::new_v4(), mdl_acct.account_id, None)),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "CROSS_CURRENCY_SOURCE_AMOUNT_REQUIRED",
+    )
+    .await
+    .unwrap();
+    let mut eur_with_source = with_source(Uuid::new_v4(), eur_acct.account_id, None);
+    eur_with_source["source_amount"] = json!({ "amount": "250.00", "currency": "EUR" });
+    assert_problem(
+        app.clone(),
+        post(&eur_with_source),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "SAME_CURRENCY_SOURCE_AMOUNT_FORBIDDEN",
+    )
+    .await
+    .unwrap();
+
+    // Reversal follows LN-28: the balance returns by the principal, in EUR.
+    let payment_id = created["id"].as_str().unwrap();
+    let (status, _, reversed) = send_json(
+        app.clone(),
+        post_req(
+            &format!("{payments_uri}/{payment_id}/reverse"),
+            fx.member.user_id,
+            &fid,
+            "",
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert!(reversed["reversed_at"].as_str().is_some());
+    assert_eq!(
+        reversed["source_amount"],
+        json!({ "amount": "4875.00", "currency": "MDL" })
+    );
+    let (_, _, loan_after) = send_json(
+        app.clone(),
+        get_req(&format!("/loans/{}", loan.id()), fx.member.user_id, &fid).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        loan_after["current_balance"],
+        json!({ "amount": "1000.00", "currency": "EUR" })
+    );
+
+    // A same-currency payment lists `source_amount: null`.
+    let (status, _, same) = send_json(
+        app.clone(),
+        post(&with_source(Uuid::new_v4(), eur_acct.account_id, None)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(same["source_amount"], Value::Null);
+}
+
 fn app_with(
     fx: &RoleMatrixFixture,
     sys: domain::debt::LoanKind,
@@ -1229,14 +1376,15 @@ fn sample_loan(
 ) -> Loan {
     let eur = CurrencyCode::try_new("EUR").unwrap_or_else(|_| unreachable!());
     let d = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap_or(NaiveDate::MIN);
-    // LN-50: opened before every `paid_at` used here (the HTTP handlers read the real clock).
-    let opened_at = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap_or(NaiveDate::MIN);
+    // LN-50: opened before every `paid_date` used here (the HTTP handlers read the real clock).
+    let opened_date = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap_or(NaiveDate::MIN);
     Loan::reconstitute(LoanParams {
         id: LoanId::new_v4(),
         family_id,
         name: LoanName::try_new(name).unwrap_or_else(|_| unreachable!()),
         lender: Some(LenderName::try_new("maib").unwrap_or_else(|_| unreachable!())),
         loan_kind_id,
+        linked_account_id: None,
         principal: PositiveMoney::new(dec!(10000.00), eur.clone())
             .unwrap_or_else(|_| unreachable!()),
         current_balance: NonNegativeMoney::new(balance, eur.clone())
@@ -1246,7 +1394,7 @@ fn sample_loan(
         monthly_payment: PositiveMoney::new(dec!(250.00), eur).unwrap_or_else(|_| unreachable!()),
         next_payment_date: d,
         payment_due_day: 15,
-        opened_at,
+        opened_date,
         expected_payoff_date: None,
         status,
         created_at: DateTime::UNIX_EPOCH,
@@ -1259,14 +1407,14 @@ fn payment_body(
     amount: &str,
     principal: &str,
     interest: &str,
-    paid_at: &str,
+    paid_date: &str,
     idempotency_key: Uuid,
 ) -> Value {
     json!({
         "amount": { "amount": amount, "currency": "EUR" },
         "principal_portion": { "amount": principal, "currency": "EUR" },
         "interest_portion": { "amount": interest, "currency": "EUR" },
-        "paid_at": paid_at,
+        "paid_date": paid_date,
         "source_account_id": source_account_id.to_string(),
         "purpose": "installment",
         "idempotency_key": idempotency_key.to_string(),

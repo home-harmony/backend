@@ -38,12 +38,15 @@ pub enum PaymentPurpose {
 #[derive(Debug, Clone)]
 pub struct RecordLoanPaymentParams {
     pub actor: FamilyActor,
-    pub paid_at: NaiveDate,
+    pub paid_date: NaiveDate,
     pub amount: PositiveMoney,
     pub principal_portion: NonNegativeMoney,
     pub interest_portion: NonNegativeMoney,
     pub purpose: PaymentPurpose,
     pub idempotency_key: Uuid,
+    /// What left the payer account, in its currency, when that differs from the loan currency
+    /// (`LN-55`); `None` for a same-currency payment.
+    pub source_amount: Option<PositiveMoney>,
 }
 
 /// Parameters for reconstituting (or constructing) a [`LoanPayment`] child entity.
@@ -53,9 +56,13 @@ pub struct LoanPaymentParams {
     pub loan_id: LoanId,
     pub family_id: FamilyId,
     pub source_account_id: AccountId,
+    /// The linked credit card the payment was made into (`LN-26`); `None` for a manual loan.
+    pub destination_account_id: Option<AccountId>,
     pub recorded_by: MemberId,
-    pub paid_at: NaiveDate,
+    pub paid_date: NaiveDate,
     pub amount: PositiveMoney,
+    /// Amount in the payer account's currency for a cross-currency payment (`LN-55`).
+    pub source_amount: Option<PositiveMoney>,
     pub principal_portion: NonNegativeMoney,
     pub interest_portion: NonNegativeMoney,
     pub remaining_balance: NonNegativeMoney,
@@ -81,8 +88,9 @@ pub struct LoanPaymentIdempotencyPayload {
     pub loan_id: LoanId,
     pub recorded_by: MemberId,
     pub source_account_id: AccountId,
-    pub paid_at: NaiveDate,
+    pub paid_date: NaiveDate,
     pub amount: PositiveMoney,
+    pub source_amount: Option<PositiveMoney>,
     pub principal_portion: NonNegativeMoney,
     pub interest_portion: NonNegativeMoney,
     pub purpose: PaymentPurpose,
@@ -104,9 +112,11 @@ pub struct LoanPayment {
     loan_id: LoanId,
     family_id: FamilyId,
     source_account_id: AccountId,
+    destination_account_id: Option<AccountId>,
     recorded_by: MemberId,
-    paid_at: NaiveDate,
+    paid_date: NaiveDate,
     amount: PositiveMoney,
+    source_amount: Option<PositiveMoney>,
     principal_portion: NonNegativeMoney,
     interest_portion: NonNegativeMoney,
     remaining_balance: NonNegativeMoney,
@@ -147,9 +157,11 @@ impl LoanPayment {
             loan_id: params.loan_id,
             family_id: params.family_id,
             source_account_id: params.source_account_id,
+            destination_account_id: params.destination_account_id,
             recorded_by: params.recorded_by,
-            paid_at: params.paid_at,
+            paid_date: params.paid_date,
             amount: params.amount,
+            source_amount: params.source_amount,
             principal_portion: params.principal_portion,
             interest_portion: params.interest_portion,
             remaining_balance: params.remaining_balance,
@@ -175,8 +187,9 @@ impl LoanPayment {
         let matches = self.loan_id == expected.loan_id
             && self.recorded_by == expected.recorded_by
             && self.source_account_id == expected.source_account_id
-            && self.paid_at == expected.paid_at
+            && self.paid_date == expected.paid_date
             && self.amount == expected.amount
+            && self.source_amount == expected.source_amount
             && self.principal_portion == expected.principal_portion
             && self.interest_portion == expected.interest_portion
             && self.purpose == expected.purpose;
@@ -259,19 +272,31 @@ impl LoanPayment {
         self.source_account_id
     }
 
+    /// The linked credit card this payment went into (`LN-26`); `None` for a manual loan.
+    #[must_use]
+    pub const fn destination_account_id(&self) -> Option<AccountId> {
+        self.destination_account_id
+    }
+
     #[must_use]
     pub const fn recorded_by(&self) -> MemberId {
         self.recorded_by
     }
 
     #[must_use]
-    pub const fn paid_at(&self) -> NaiveDate {
-        self.paid_at
+    pub const fn paid_date(&self) -> NaiveDate {
+        self.paid_date
     }
 
     #[must_use]
     pub const fn amount(&self) -> &PositiveMoney {
         &self.amount
+    }
+
+    /// What left the payer account, in its currency, for a cross-currency payment (`LN-55`).
+    #[must_use]
+    pub const fn source_amount(&self) -> Option<&PositiveMoney> {
+        self.source_amount.as_ref()
     }
 
     #[must_use]

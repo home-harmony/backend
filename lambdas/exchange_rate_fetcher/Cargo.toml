@@ -1,0 +1,37 @@
+[package]
+name = "exchange_rate_fetcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FamilyLedger — daily official exchange-rate fetcher (BNM + ECB/Frankfurter, ADR-0016)."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "exchange_rate_fetcher"
+path = "src/main.rs"
+
+[dependencies]
+domain = { path = "../../domain" }
+infrastructure = { path = "../../infrastructure" }
+
+# ── Lambda ────────────────────────────────────────────────────────────────────
+lambda_runtime = { workspace = true }
+
+# ── Async runtime & Serialization ─────────────────────────────────────────────
+tokio = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+
+# ── Observability ─────────────────────────────────────────────────────────────
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+rust_decimal = { workspace = true }
+tokio = { workspace = true }
+rust_decimal_macros = { workspace = true }
+
+[lints]
+workspace = true

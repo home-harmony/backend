@@ -288,6 +288,13 @@ pub const LEDGER_ROUTE_POLICIES: &[RoutePolicy] = &[
             policy: RECORD_TRANSACTIONS_POLICY,
         },
     },
+    RoutePolicy {
+        method: "GET",
+        path: "/exchange-rates",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ViewFamilyWorkspace),
+        },
+    },
 ];
 
 /// Static policy table governing all Debt Planner routes (`debt_planner_service`, `S4-P0-6`).
@@ -343,6 +350,13 @@ pub const DEBT_ROUTE_POLICIES: &[RoutePolicy] = &[
     },
     RoutePolicy {
         method: "GET",
+        path: "/loans/repayment-plan",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ViewLoans),
+        },
+    },
+    RoutePolicy {
+        method: "GET",
         path: "/loans/{id}",
         scope: RouteScope::FamilyScoped {
             policy: RouteAccessPolicy::Require(FamilyMemberCapability::ViewLoans),
@@ -358,6 +372,20 @@ pub const DEBT_ROUTE_POLICIES: &[RoutePolicy] = &[
     RoutePolicy {
         method: "DELETE",
         path: "/loans/{id}",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
+        },
+    },
+    RoutePolicy {
+        method: "POST",
+        path: "/loans/{id}/link",
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
+        },
+    },
+    RoutePolicy {
+        method: "POST",
+        path: "/loans/{id}/unlink",
         scope: RouteScope::FamilyScoped {
             policy: RouteAccessPolicy::Require(FamilyMemberCapability::ManageLoans),
         },
@@ -1286,7 +1314,7 @@ mod tests {
 
     #[test]
     fn debt_route_policies_cover_all_13_routes_with_expected_role_gates() {
-        assert_eq!(DEBT_ROUTE_POLICIES.len(), 13);
+        assert_eq!(DEBT_ROUTE_POLICIES.len(), 16);
         let member_id = MemberId::new_v4();
         let owner = FamilyActor::new(member_id, Role::Owner, &[]);
         let member = FamilyActor::new(member_id, Role::Member, &[]);

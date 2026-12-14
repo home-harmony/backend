@@ -51,6 +51,13 @@ fn non_neg(whole: i64) -> NonNegativeMoney {
         .unwrap_or_else(|_| panic!("non_neg"))
 }
 
+/// `source_amount` of a cross-currency loan payment: what left an `MDL` payer account.
+fn mdl_4875() -> PositiveMoney {
+    let mdl = CurrencyCode::try_new("MDL").unwrap_or_else(|_| panic!("MDL"));
+    PositiveMoney::new(rust_decimal::Decimal::new(487_500, 2), mdl)
+        .unwrap_or_else(|_| panic!("mdl money"))
+}
+
 fn family() -> FamilyId {
     FamilyId::from_uuid_unchecked(v4(1))
 }
@@ -218,7 +225,7 @@ fn debt_events() -> Vec<(&'static str, DomainEvent)> {
     let payment_id = LoanPaymentId::from_uuid_unchecked(v7(14));
     let account_id = AccountId::from_uuid_unchecked(v4(6));
     let loan_name = LoanName::try_new("Mortgage").unwrap_or_else(|_| panic!("loan_name"));
-    let paid_at = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap_or_else(|| panic!("paid_at"));
+    let paid_date = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap_or_else(|| panic!("paid_date"));
     vec![
         (
             "LoanKindCreated",
@@ -251,8 +258,9 @@ fn debt_events() -> Vec<(&'static str, DomainEvent)> {
                 recorded_by: member(),
                 source_account_id: account_id,
                 destination_account_id: None,
-                paid_at,
+                paid_date,
                 amount: money(250),
+                source_amount: Some(mdl_4875()),
                 principal_portion: non_neg(200),
                 interest_portion: non_neg(50),
                 remaining_balance: non_neg(9800),
@@ -407,8 +415,9 @@ fn golden_debt(name: &str) -> Option<Value> {
         "LoanPaymentRecorded" => json!({
             "event_type": "loan_payment_recorded", "family_id": F, "loan_id": l,
             "loan_name": "Mortgage", "payment_id": p, "recorded_by": M,
-            "source_account_id": A, "destination_account_id": null, "paid_at": "2026-12-10",
+            "source_account_id": A, "destination_account_id": null, "paid_date": "2026-12-10",
             "amount": amt250,
+            "source_amount": { "amount": "4875.00", "currency": "MDL" },
             "principal_portion": { "amount": "200.00", "currency": "USD" },
             "interest_portion": { "amount": "50.00", "currency": "USD" },
             "remaining_balance": { "amount": "9800.00", "currency": "USD" },
@@ -460,6 +469,25 @@ fn every_golden_json_deserializes_back_to_the_same_event() {
             .unwrap_or_else(|err| panic!("{name} no longer deserializes: {err}"));
         assert_eq!(parsed, event, "round trip changed for {name}");
     }
+}
+
+/// A `LoanPaymentRecorded` published before Sprint 5 B4 has no `source_amount` key; it must
+/// still deserialize (redelivery, sweep backlog) and read as a same-currency payment.
+#[test]
+fn loan_payment_recorded_without_source_amount_reads_as_none() {
+    let mut legacy = golden("LoanPaymentRecorded");
+    if let Some(fields) = legacy.as_object_mut() {
+        fields.remove("source_amount");
+    }
+    let parsed: DomainEvent = serde_json::from_value(legacy)
+        .unwrap_or_else(|err| panic!("legacy LoanPaymentRecorded no longer parses: {err}"));
+    assert!(matches!(
+        parsed,
+        DomainEvent::LoanPaymentRecorded {
+            source_amount: None,
+            ..
+        }
+    ));
 }
 
 #[test]

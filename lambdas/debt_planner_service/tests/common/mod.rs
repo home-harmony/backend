@@ -28,18 +28,19 @@ use tower::ServiceExt;
 use debt_planner_service::{AppState, build_router};
 use domain::{
     debt::{
-        LedgerSweepClaim, Loan, LoanKind, LoanKindName, LoanKindParams, LoanKindRepository,
-        LoanName, LoanPayment, LoanPaymentIdempotencyPayload, LoanPaymentListFilter,
-        LoanPaymentParams, LoanRepository, LoanWithKind, PendingLedgerizationPayment,
-        RecordLoanPaymentOutcome, ZeroLinkedObligationsReader,
+        LedgerSweepClaim, LinkedAccountBalanceReader, LinkedCard, Loan, LoanKind, LoanKindName,
+        LoanKindParams, LoanKindRepository, LoanName, LoanPayment, LoanPaymentIdempotencyPayload,
+        LoanPaymentListFilter, LoanPaymentParams, LoanRepository, LoanWithKind,
+        PendingLedgerizationPayment, RecordLoanPaymentOutcome, RepaymentPlan,
+        RepaymentPlanRepository, Strategy, ZeroLinkedObligationsReader,
     },
     errors::DomainError,
     events::DomainEvent,
     family::{MemberAccess, MembershipReader},
-    ledger::{AccountAccess, ExchangeRateReader, FamilyCurrencyReader},
+    ledger::{AccountAccess, DatedRate, ExchangeRateReader, FamilyCurrencyReader},
     shared_kernel::{
         AccountId, CurrencyCode, FamilyActor, FamilyId, GuestPermission, LoanId, LoanKindId,
-        LoanPaymentId, MemberId, Role, TransactionId, Updated, UserId,
+        LoanPaymentId, MemberId, Role, SignedMoney, TransactionId, Updated, UserId,
     },
 };
 use infrastructure::events::SpyPublisher;
@@ -92,6 +93,10 @@ pub struct InMemoryLoanRepo {
     loans: Mutex<Vec<(Loan, LoanKindName)>>,
     payments: Mutex<Vec<LoanPayment>>,
     accounts: Mutex<Vec<(FamilyId, AccountAccess)>>,
+    /// Ledger-derived card balances served by [`LinkedAccountBalanceReader`] (`LN-25`).
+    card_balances: Mutex<Vec<(FamilyId, AccountId, SignedMoney)>>,
+    /// Stored plans served by [`RepaymentPlanRepository`] (`LN-52`), in insertion order.
+    plans: Mutex<Vec<RepaymentPlan>>,
     fail_all: Option<String>,
 }
 
@@ -106,7 +111,8 @@ pub struct InMemoryMembershipReader {
 /// In-memory [`ExchangeRateReader`] fake for Layer 2b plan FX tests.
 #[derive(Default)]
 pub struct FakeExchangeRateReader {
-    rates: Mutex<BTreeMap<(String, String), Decimal>>,
+    rates: Mutex<BTreeMap<(String, String), (Decimal, NaiveDate)>>,
+    queried_dates: Mutex<Vec<NaiveDate>>,
 }
 
 impl InMemoryLoanKindRepo {
@@ -221,12 +227,7 @@ impl LoanKindRepository for InMemoryLoanKindRepo {
 
 impl InMemoryLoanRepo {
     pub fn with_loans(loans: Vec<(Loan, LoanKindName)>) -> Self {
-        Self {
-            loans: Mutex::new(loans),
-            payments: Mutex::new(Vec::new()),
-            accounts: Mutex::new(Vec::new()),
-            fail_all: None,
-        }
+        Self::with_loans_and_accounts(loans, Vec::new())
     }
 
     pub fn with_loans_and_accounts(
@@ -237,17 +238,91 @@ impl InMemoryLoanRepo {
             loans: Mutex::new(loans),
             payments: Mutex::new(Vec::new()),
             accounts: Mutex::new(accounts),
+            card_balances: Mutex::new(Vec::new()),
+            plans: Mutex::new(Vec::new()),
             fail_all: None,
         }
     }
 
+    /// Number of stored plans across all families (`LN-52`).
+    pub async fn plan_count(&self) -> usize {
+        self.plans.lock().await.len()
+    }
+
     pub fn failing(message: impl Into<String>) -> Self {
         Self {
-            loans: Mutex::new(Vec::new()),
-            payments: Mutex::new(Vec::new()),
-            accounts: Mutex::new(Vec::new()),
             fail_all: Some(message.into()),
+            ..Self::with_loans(Vec::new())
         }
+    }
+
+    /// Sets the ledger-derived balance of a card account (negative = debt).
+    pub async fn set_card_balance(
+        &self,
+        family_id: FamilyId,
+        account_id: AccountId,
+        balance: SignedMoney,
+    ) {
+        let mut guard = self.card_balances.lock().await;
+        guard.retain(|(fid, id, _)| !(*fid == family_id && *id == account_id));
+        guard.push((family_id, account_id, balance));
+    }
+
+    /// Marks an account soft-deleted; its ledger balance keeps being served (`LN-25` (d)).
+    pub async fn soft_delete_account(&self, family_id: FamilyId, account_id: AccountId) {
+        for (fid, acct) in self.accounts.lock().await.iter_mut() {
+            if *fid == family_id && acct.account_id == account_id {
+                acct.is_deleted = true;
+            }
+        }
+    }
+
+    async fn account(
+        &self,
+        family_id: FamilyId,
+        account_id: AccountId,
+    ) -> Result<AccountAccess, DomainError> {
+        self.accounts
+            .lock()
+            .await
+            .iter()
+            .find(|(fid, acct)| *fid == family_id && acct.account_id == account_id)
+            .map(|(_, acct)| acct.clone())
+            .ok_or(DomainError::AccountNotFound { account_id })
+    }
+
+    async fn card_balance(
+        &self,
+        family_id: FamilyId,
+        account_id: AccountId,
+        currency: &CurrencyCode,
+    ) -> SignedMoney {
+        self.card_balances
+            .lock()
+            .await
+            .iter()
+            .find(|(fid, id, _)| *fid == family_id && *id == account_id)
+            .map(|(_, _, balance)| balance.clone())
+            .unwrap_or_else(|| SignedMoney::zero(currency.clone()))
+    }
+
+    /// `LN-23`: another non-deleted loan already links `account_id`.
+    fn ensure_not_linked_elsewhere(
+        loans: &[(Loan, LoanKindName)],
+        family_id: FamilyId,
+        account_id: AccountId,
+        loan_id: LoanId,
+    ) -> Result<(), DomainError> {
+        let taken = loans.iter().any(|(l, _)| {
+            l.family_id() == family_id
+                && l.id() != loan_id
+                && !l.is_deleted()
+                && l.linked_account_id() == Some(account_id)
+        });
+        if taken {
+            return Err(DomainError::AccountAlreadyLinked { account_id });
+        }
+        Ok(())
     }
 
     pub async fn loans_snapshot(&self) -> Vec<Loan> {
@@ -270,6 +345,51 @@ impl InMemoryLoanRepo {
             });
         }
         Ok(())
+    }
+}
+
+impl LinkedAccountBalanceReader for InMemoryLoanRepo {
+    async fn read_card_balances(
+        &self,
+        family_id: FamilyId,
+        account_ids: &[AccountId],
+    ) -> Result<Vec<(AccountId, SignedMoney)>, DomainError> {
+        self.check_fail()?;
+        let mut out = Vec::new();
+        for &account_id in account_ids {
+            let Ok(card) = self.account(family_id, account_id).await else {
+                continue;
+            };
+            let balance = self
+                .card_balance(family_id, account_id, &card.currency)
+                .await;
+            out.push((account_id, balance));
+        }
+        Ok(out)
+    }
+}
+
+impl RepaymentPlanRepository for InMemoryLoanRepo {
+    async fn insert_plan(&self, plan: &RepaymentPlan) -> Result<(), DomainError> {
+        self.check_fail()?;
+        self.plans.lock().await.push(plan.clone());
+        Ok(())
+    }
+
+    async fn find_latest_plan(
+        &self,
+        family_id: FamilyId,
+        strategy: Strategy,
+    ) -> Result<Option<RepaymentPlan>, DomainError> {
+        self.check_fail()?;
+        Ok(self
+            .plans
+            .lock()
+            .await
+            .iter()
+            .filter(|plan| plan.family_id() == family_id && plan.strategy() == strategy)
+            .max_by_key(|plan| (plan.generated_at(), plan.id().into_inner()))
+            .cloned())
     }
 }
 
@@ -320,6 +440,51 @@ impl LoanRepository for InMemoryLoanRepo {
         Ok(())
     }
 
+    async fn register_linked<F>(
+        &self,
+        family_id: FamilyId,
+        account_id: AccountId,
+        op: F,
+    ) -> Result<(Loan, Vec<DomainEvent>), DomainError>
+    where
+        F: Fn(&AccountAccess) -> Result<(Loan, Vec<DomainEvent>), DomainError> + Send + Sync,
+    {
+        self.check_fail()?;
+        let card = self.account(family_id, account_id).await?;
+        let (loan, events) = op(&card)?;
+        let mut loans = self.loans.lock().await;
+        Self::ensure_not_linked_elsewhere(&loans, family_id, account_id, loan.id())?;
+        loans.push((loan.clone(), LoanKindName::try_new("Credit Card")?));
+        Ok((loan, events))
+    }
+
+    async fn link_account<F>(
+        &self,
+        family_id: FamilyId,
+        loan_id: LoanId,
+        account_id: AccountId,
+        op: F,
+    ) -> Result<Updated<Loan>, DomainError>
+    where
+        F: Fn(&mut Loan, &AccountAccess) -> Result<Vec<DomainEvent>, DomainError> + Send + Sync,
+    {
+        self.check_fail()?;
+        let card = self.account(family_id, account_id).await?;
+        let mut loans = self.loans.lock().await;
+        let index = loans
+            .iter()
+            .position(|(l, _)| l.family_id() == family_id && l.id() == loan_id)
+            .ok_or(DomainError::LoanNotFound { loan_id })?;
+        let mut cloned = loans[index].0.clone();
+        let events = op(&mut cloned, &card)?;
+        Self::ensure_not_linked_elsewhere(&loans, family_id, account_id, loan_id)?;
+        loans[index].0 = cloned.clone();
+        Ok(Updated {
+            value: cloned,
+            events,
+        })
+    }
+
     async fn update<T, F>(
         &self,
         family_id: FamilyId,
@@ -355,13 +520,14 @@ impl LoanRepository for InMemoryLoanRepo {
         F: Fn(
                 &mut Loan,
                 &AccountAccess,
+                Option<&LinkedCard>,
                 Option<NaiveDate>,
             ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>
             + Send
             + Sync,
     {
         self.check_fail()?;
-        let latest_paid_at = {
+        let latest_paid_date = {
             let payments = self.payments.lock().await;
             if let Some(existing) = payments
                 .iter()
@@ -377,7 +543,7 @@ impl LoanRepository for InMemoryLoanRepo {
                 .iter()
                 .filter(|p| p.family_id() == family_id && p.loan_id() == loan_id)
                 .filter(|p| !p.is_reversed())
-                .map(LoanPayment::paid_at)
+                .map(LoanPayment::paid_date)
                 .max()
         };
 
@@ -386,19 +552,20 @@ impl LoanRepository for InMemoryLoanRepo {
             .iter_mut()
             .find(|(l, _)| l.family_id() == family_id && l.id() == loan_id)
             .ok_or(DomainError::LoanNotFound { loan_id })?;
-        let payer = self
-            .accounts
-            .lock()
-            .await
-            .iter()
-            .find(|(fid, acct)| *fid == family_id && acct.account_id == source_account_id)
-            .map(|(_, acct)| acct.clone())
-            .ok_or(DomainError::AccountNotFound {
-                account_id: source_account_id,
-            })?;
+        let payer = self.account(family_id, source_account_id).await?;
+        let linked_card = match existing_loan.linked_account_id() {
+            Some(card_id) => {
+                let access = self.account(family_id, card_id).await?;
+                let balance = self
+                    .card_balance(family_id, card_id, existing_loan.currency())
+                    .await;
+                Some(LinkedCard { access, balance })
+            }
+            None => None,
+        };
 
         let mut cloned = existing_loan.clone();
-        let (payment, events) = op(&mut cloned, &payer, latest_paid_at)?;
+        let (payment, events) = op(&mut cloned, &payer, linked_card.as_ref(), latest_paid_date)?;
         *existing_loan = cloned;
         self.payments.lock().await.push(payment.clone());
         Ok((RecordLoanPaymentOutcome::Created(payment), events))
@@ -421,11 +588,11 @@ impl LoanRepository for InMemoryLoanRepo {
                     && p.loan_id() == loan_id
                     && filter
                         .cursor
-                        .is_none_or(|(dt, id)| (p.paid_at(), p.id()) < (dt, id))
+                        .is_none_or(|(dt, id)| (p.paid_date(), p.id()) < (dt, id))
             })
             .cloned()
             .collect();
-        items.sort_by_key(|p| std::cmp::Reverse((p.paid_at(), p.id())));
+        items.sort_by_key(|p| std::cmp::Reverse((p.paid_date(), p.id())));
         items.truncate(usize::try_from(filter.fetch_limit.clamp(1, 51)).unwrap_or(51));
         Ok(items)
     }
@@ -596,9 +763,11 @@ pub fn with_ledger_links(
         loan_id: payment.loan_id(),
         family_id: payment.family_id(),
         source_account_id: payment.source_account_id(),
+        destination_account_id: payment.destination_account_id(),
         recorded_by: payment.recorded_by(),
-        paid_at: payment.paid_at(),
+        paid_date: payment.paid_date(),
         amount: payment.amount().clone(),
+        source_amount: payment.source_amount().cloned(),
         principal_portion: payment.principal_portion().clone(),
         interest_portion: payment.interest_portion().clone(),
         remaining_balance: payment.remaining_balance().clone(),
@@ -649,31 +818,52 @@ impl InMemoryMembershipReader {
     }
 }
 
+/// Official date given to rates added without one (before any test's "today").
+pub fn default_rate_date() -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 12, 1).unwrap_or(NaiveDate::MIN)
+}
+
 impl FakeExchangeRateReader {
     pub fn with_rates(entries: Vec<(&str, &str, Decimal)>) -> Self {
         let mut map = BTreeMap::new();
         for (base, quote, rate) in entries {
-            map.insert((base.to_owned(), quote.to_owned()), rate);
+            map.insert(
+                (base.to_owned(), quote.to_owned()),
+                (rate, default_rate_date()),
+            );
         }
         Self {
             rates: Mutex::new(map),
+            queried_dates: Mutex::new(Vec::new()),
         }
     }
 
     pub async fn set_rate(&self, base: &str, quote: &str, rate: Decimal) {
+        self.set_dated_rate(base, quote, rate, default_rate_date())
+            .await;
+    }
+
+    pub async fn set_dated_rate(&self, base: &str, quote: &str, rate: Decimal, date: NaiveDate) {
         self.rates
             .lock()
             .await
-            .insert((base.to_owned(), quote.to_owned()), rate);
+            .insert((base.to_owned(), quote.to_owned()), (rate, date));
+    }
+
+    /// `on_date` of every lookup, in call order.
+    pub async fn queried_dates(&self) -> Vec<NaiveDate> {
+        self.queried_dates.lock().await.clone()
     }
 }
 
 impl ExchangeRateReader for FakeExchangeRateReader {
-    async fn find_latest_rate(
+    async fn find_rate(
         &self,
         base_currency: &CurrencyCode,
         quote_currency: &CurrencyCode,
-    ) -> Result<Option<Decimal>, DomainError> {
+        on_date: NaiveDate,
+    ) -> Result<Option<DatedRate>, DomainError> {
+        self.queried_dates.lock().await.push(on_date);
         Ok(self
             .rates
             .lock()
@@ -682,7 +872,8 @@ impl ExchangeRateReader for FakeExchangeRateReader {
                 base_currency.as_str().to_owned(),
                 quote_currency.as_str().to_owned(),
             ))
-            .copied())
+            .filter(|(_, rate_date)| *rate_date <= on_date)
+            .map(|&(rate, rate_date)| DatedRate { rate, rate_date }))
     }
 }
 

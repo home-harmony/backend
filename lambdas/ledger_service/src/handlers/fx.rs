@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::Utc;
 use rust_decimal::Decimal;
 
 use domain::{
@@ -98,10 +99,12 @@ async fn load_exchange_rates<E: ExchangeRateReader>(
     home_currency: &CurrencyCode,
     quotes: &BTreeSet<CurrencyCode>,
 ) -> Result<BTreeMap<CurrencyCode, Decimal>, DomainError> {
+    // The spread compares against today's official rate (the latest on or before today, FX-04).
+    let today = Utc::now().date_naive();
     let mut rates = BTreeMap::new();
     for quote in quotes {
-        if let Some(rate) = rate_reader.find_latest_rate(home_currency, quote).await? {
-            rates.insert(quote.clone(), rate);
+        if let Some(found) = rate_reader.find_rate(home_currency, quote, today).await? {
+            rates.insert(quote.clone(), found.rate);
         }
     }
     Ok(rates)

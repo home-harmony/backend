@@ -8,8 +8,11 @@ CREATE TABLE IF NOT EXISTS debt_repayment_plans (
   strategy              VARCHAR(20)   NOT NULL CHECK (strategy IN ('avalanche','snowball')),
   extra_budget_value    NUMERIC(19,4) NOT NULL,
   extra_budget_currency CHAR(3)       NOT NULL,
+  plan_currency         CHAR(3)       NOT NULL,  -- family home currency at generation time (S4-P0-14)
+  portfolio_hash        CHAR(64)      NOT NULL,  -- SHA-256 hex over the plan inputs (LN-53)
   generated_at          TIMESTAMPTZ   NOT NULL DEFAULT now(),
-  estimated_payoff      DATE,
+  estimated_payoff_date DATE,
   interest_saved_value  NUMERIC(19,4),
-  projection            JSONB         NOT NULL   -- JSON serialized Vec<MonthlyProjection>
+  projection            JSONB         NOT NULL,  -- JSON serialized Vec<MonthlyProjection>
+  UNIQUE (family_id, id)
 );

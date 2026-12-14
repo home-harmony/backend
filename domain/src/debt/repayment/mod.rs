@@ -7,6 +7,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeSet;
 use std::fmt;
 
+use chrono::NaiveDate;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 
@@ -71,7 +72,7 @@ pub struct ExcludedLoan {
 }
 
 /// Per-loan breakdown within a single simulated month (`LN-41`, `LN-42`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoanMonthEntry {
     pub loan_id: LoanId,
     pub starting_balance: NonNegativeMoney,
@@ -82,7 +83,7 @@ pub struct LoanMonthEntry {
 }
 
 /// Aggregated portfolio state at the end of a simulated month.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonthlyProjection {
     pub month_index: u32,
     pub year_month: YearMonth,
@@ -93,7 +94,7 @@ pub struct MonthlyProjection {
 }
 
 /// Per-loan lifetime totals produced by a simulation run (`LN-38`, `LN-39`, `LN-42`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoanPayoffSummary {
     pub loan_id: LoanId,
     pub payoff_month: Option<YearMonth>,
@@ -101,20 +102,34 @@ pub struct LoanPayoffSummary {
     pub total_interest: NonNegativeMoney,
     pub total_paid: NonNegativeMoney,
     pub remaining_balance: NonNegativeMoney,
-    pub negative_amortization: bool,
+    pub has_negative_amortization: bool,
 }
 
 /// Portfolio summary for either the chosen strategy or the minimum-only baseline (`LN-37`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanSummary {
     pub months: u32,
     pub total_interest: NonNegativeMoney,
     pub payoff_month: Option<YearMonth>,
 }
 
-/// Complete output of [`RepaymentPlanCalculator::simulate`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One official rate a plan converted with (`LN-45`): `1 quote_currency = rate plan_currency`,
+/// the `FX-04` lookup for the generation date (UTC).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanExchangeRate {
+    pub quote_currency: CurrencyCode,
+    pub rate: Decimal,
+    pub rate_date: NaiveDate,
+}
+
+/// Complete output of [`RepaymentPlanCalculator::simulate`]. Serializable so a stored plan
+/// keeps its whole result (`LN-52`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanResult {
+    /// Rates used to convert foreign-currency loans; filled by the caller after simulation,
+    /// empty for a single-currency portfolio and for plans stored before Sprint 5 B3.
+    #[serde(default)]
+    pub exchange_rates: Vec<PlanExchangeRate>,
     pub strategy: Strategy,
     pub plan_currency: CurrencyCode,
     pub summary: PlanSummary,
@@ -140,7 +155,7 @@ struct SimLoanState {
     total_paid: Decimal,
     payoff_month: Option<YearMonth>,
     payoff_month_index: Option<u32>,
-    negative_amortization: bool,
+    has_negative_amortization: bool,
 }
 
 struct MonthDraft {
@@ -318,7 +333,7 @@ fn build_active_state(
         total_paid: Decimal::ZERO,
         payoff_month: None,
         payoff_month_index: None,
-        negative_amortization: false,
+        has_negative_amortization: false,
     })
 }
 
@@ -525,7 +540,7 @@ fn finalize_loan_month(
         && draft.interest > Decimal::ZERO
         && payment <= draft.interest
     {
-        loan.negative_amortization = true;
+        loan.has_negative_amortization = true;
     }
     loan.balance = ending_balance;
     loan.total_interest = checked_add(loan.total_interest, draft.interest)?;
@@ -561,7 +576,7 @@ fn build_loan_summaries(
                 total_interest: NonNegativeMoney::new(s.total_interest, currency.clone())?,
                 total_paid: NonNegativeMoney::new(s.total_paid, currency.clone())?,
                 remaining_balance: NonNegativeMoney::new(s.balance, currency.clone())?,
-                negative_amortization: s.negative_amortization,
+                has_negative_amortization: s.has_negative_amortization,
             })
         })
         .collect()
@@ -588,6 +603,7 @@ fn assemble_plan_result(
         }
     })?;
     Ok(PlanResult {
+        exchange_rates: Vec::new(),
         strategy: input.strategy,
         plan_currency: input.plan_currency.clone(),
         summary: strategy_run.summary,
@@ -611,6 +627,7 @@ fn build_empty_result(
         payoff_month: None,
     };
     Ok(PlanResult {
+        exchange_rates: Vec::new(),
         strategy: input.strategy,
         plan_currency: input.plan_currency.clone(),
         summary: summary.clone(),

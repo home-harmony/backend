@@ -19,9 +19,11 @@ use domain::{
         AccountKind, AccountName, PaymentAccount, PaymentAccountRepository, RegisterAccountParams,
     },
     debt::{
-        AnnualInterestRate, LenderName, Loan, LoanKind, LoanKindName, LoanKindRepository, LoanName,
-        LoanPaymentIdempotencyPayload, LoanPaymentListFilter, LoanRepository, LoanStatus,
-        PaymentPurpose, RecordLoanPaymentOutcome, RecordLoanPaymentParams, RegisterLoanParams,
+        AnnualInterestRate, LenderName, LinkedAccountBalanceReader, Loan, LoanKind, LoanKindName,
+        LoanKindRepository, LoanName, LoanPaymentIdempotencyPayload, LoanPaymentListFilter,
+        LoanRepository, LoanStatus, PaymentPurpose, PlanLoanInput, PlanLoanStatus, PortfolioHash,
+        RecordLoanPaymentOutcome, RecordLoanPaymentParams, RegisterLoanParams, RepaymentPlan,
+        RepaymentPlanCalculator, RepaymentPlanInput, RepaymentPlanRepository, Strategy,
         UpdateLoanParams,
     },
     errors::DomainError,
@@ -33,7 +35,7 @@ use domain::{
     },
     shared_kernel::{
         AccountId, CurrencyCode, FamilyActor, FamilyId, LoanId, LoanKindId, MemberId,
-        NonNegativeMoney, PositiveMoney, Role, SignedMoney, TransactionId, UserId,
+        NonNegativeMoney, PositiveMoney, Role, SignedMoney, TransactionId, UserId, YearMonth,
     },
 };
 use infrastructure::{
@@ -108,7 +110,7 @@ async fn atomic_update_persists_mutable_fields_and_preserves_immutable_fields() 
     assert_eq!(reloaded.loan.status(), LoanStatus::Paused);
     assert_eq!(reloaded.loan.payment_due_day(), 20);
     assert_eq!(reloaded.loan.principal(), loan.principal());
-    assert_eq!(reloaded.loan.opened_at(), loan.opened_at());
+    assert_eq!(reloaded.loan.opened_date(), loan.opened_date());
     assert_eq!(reloaded.loan.current_balance(), loan.current_balance());
     Ok(())
 }
@@ -337,7 +339,55 @@ async fn record_payment_persists_payment_updates_loan_and_handles_payoff_and_ide
 
 #[tokio::test]
 #[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
-async fn list_payments_keyset_paginates_by_paid_at_desc_id_desc_without_duplicates() -> Result<()> {
+async fn ln_56_cross_currency_payment_persists_source_amount_and_replays_by_it() -> Result<()> {
+    let (_container, pool) = start_migrated_postgres().await?;
+    let (fam_repo, kind_repo, loan_repo) = repos(&pool);
+    let acct_repo = DsqlPaymentAccountRepository::new(pool.clone());
+    let (fid, owner) = seed_family(&fam_repo, "Cross Currency Family").await?;
+    let sys = system_mortgage(&kind_repo, fid).await?;
+    let loan = insert_sample_loan(&loan_repo, fid, owner, &sys, "EUR Loan", 0).await?;
+    let mdl_acct = seed_account_in(&acct_repo, fid, owner, "Lei account", "MDL").await?;
+    let mdl = CurrencyCode::try_new("MDL")?;
+    let source = PositiveMoney::new(dec(4_875_000, 2), mdl.clone())?;
+    let key = Uuid::new_v4();
+    let attempt = |source_amount: Option<PositiveMoney>| PgPayment {
+        source_amount,
+        ..PgPayment::standard(fid, loan.id(), owner, mdl_acct.id(), key)
+    };
+
+    let (created, events) = record_pg_payment(&loan_repo, attempt(Some(source.clone()))).await?;
+    let RecordLoanPaymentOutcome::Created(created) = created else {
+        panic!("first attempt must create the payment");
+    };
+    assert_eq!(created.source_amount(), Some(&source));
+    assert!(matches!(
+        events.first(),
+        Some(domain::events::DomainEvent::LoanPaymentRecorded { source_amount: Some(s), .. })
+            if s == &source
+    ));
+
+    // (a) Replay with the same body reads the stored row back, `source_amount` included.
+    let (replayed, _) = record_pg_payment(&loan_repo, attempt(Some(source.clone()))).await?;
+    let RecordLoanPaymentOutcome::Replayed(replayed) = replayed else {
+        panic!("same body must replay");
+    };
+    assert_eq!(replayed.id(), created.id());
+    assert_eq!(replayed.source_amount(), Some(&source));
+    assert_eq!(replayed.amount().currency().as_str(), "EUR");
+
+    // (b) A different `source_amount` under the same key conflicts.
+    let other = PositiveMoney::new(dec(4_900_000, 2), mdl)?;
+    assert!(matches!(
+        record_pg_payment(&loan_repo, attempt(Some(other))).await,
+        Err(DomainError::IdempotencyConflict { .. })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn list_payments_keyset_paginates_by_paid_date_desc_id_desc_without_duplicates() -> Result<()>
+{
     let (_container, pool) = start_migrated_postgres().await?;
     let (fam_repo, kind_repo, loan_repo) = repos(&pool);
     let acct_repo = DsqlPaymentAccountRepository::new(pool.clone());
@@ -346,7 +396,7 @@ async fn list_payments_keyset_paginates_by_paid_at_desc_id_desc_without_duplicat
     let loan = insert_sample_loan(&loan_repo, fid, owner, &sys, "Keyset Loan", 0).await?;
     let acct = seed_eur_account(&acct_repo, fid, owner, "Card").await?;
 
-    // LN-50: paid_at never precedes opened_at (2026-12-15) or the latest non-reversed payment.
+    // LN-50: paid_date never precedes opened_date (2026-12-15) or the latest non-reversed payment.
     let dates = [
         d(2026, 12, 15),
         d(2026, 12, 20),
@@ -355,7 +405,7 @@ async fn list_payments_keyset_paginates_by_paid_at_desc_id_desc_without_duplicat
         d(2027, 1, 12),
     ];
     let mut created_ids = Vec::new();
-    for paid_at in dates {
+    for paid_date in dates {
         let (outcome, _) = try_pg_payment(
             &loan_repo,
             fid,
@@ -365,7 +415,7 @@ async fn list_payments_keyset_paginates_by_paid_at_desc_id_desc_without_duplicat
             dec(11_000, 2),
             dec(10_000, 2),
             dec(1_000, 2),
-            paid_at,
+            paid_date,
             Uuid::new_v4(),
         )
         .await?;
@@ -390,14 +440,14 @@ async fn list_payments_keyset_paginates_by_paid_at_desc_id_desc_without_duplicat
             .await?;
         let page = Page::from_limited_query_result(rows, limit, |p| {
             (
-                p.paid_at()
+                p.paid_date()
                     .and_hms_opt(0, 0, 0)
                     .unwrap_or_default()
                     .and_utc(),
                 p.id().into_inner(),
             )
         });
-        collected.extend(page.items.iter().map(|p| (p.paid_at(), p.id())));
+        collected.extend(page.items.iter().map(|p| (p.paid_date(), p.id())));
         let Some(next) = page.next_cursor else {
             break;
         };
@@ -483,7 +533,7 @@ async fn reverse_payment_pg_enforces_lifo_latest_reopens_paid_off_and_links_reve
     let loan = insert_sample_loan(&loan_repo, fid, owner, &sys, "Auto Loan", 0).await?;
     let acct = seed_eur_account(&acct_repo, fid, owner, "Main").await?;
 
-    // P1 recorded first, P2 recorded second (same paid_at, pays off the remaining balance) ->
+    // P1 recorded first, P2 recorded second (same paid_date, pays off the remaining balance) ->
     // LIFO ordering by (created_at, id) must select P2 as latest non-reversed.
     let (p1_out, _) = try_pg_payment(
         &loan_repo,
@@ -576,7 +626,7 @@ async fn reverse_payment_pg_enforces_lifo_latest_reopens_paid_off_and_links_reve
 
 #[tokio::test]
 #[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
-async fn ln_50_paid_at_lower_bound_uses_latest_non_reversed_payment_in_locked_tx() -> Result<()> {
+async fn ln_50_paid_date_lower_bound_uses_latest_non_reversed_payment_in_locked_tx() -> Result<()> {
     let (_container, pool) = start_migrated_postgres().await?;
     let (fam_repo, kind_repo, loan_repo) = repos(&pool);
     let acct_repo = DsqlPaymentAccountRepository::new(pool.clone());
@@ -584,8 +634,8 @@ async fn ln_50_paid_at_lower_bound_uses_latest_non_reversed_payment_in_locked_tx
     let sys = system_mortgage(&kind_repo, fid).await?;
     let loan = insert_sample_loan(&loan_repo, fid, owner, &sys, "Dated Loan", 0).await?;
     let acct = seed_eur_account(&acct_repo, fid, owner, "Main").await?;
-    let pay = |paid_at: NaiveDate| PgPayment {
-        paid_at,
+    let pay = |paid_date: NaiveDate| PgPayment {
+        paid_date,
         ..PgPayment::standard(fid, loan.id(), owner, acct.id(), Uuid::new_v4())
     };
 
@@ -605,7 +655,7 @@ async fn ln_50_paid_at_lower_bound_uses_latest_non_reversed_payment_in_locked_tx
             l.reverse_latest_payment_at(owner, p, latest, payer, pay_now())
         })
         .await?;
-    // The reversed payment no longer bounds paid_at; the earlier non-reversed one does.
+    // The reversed payment no longer bounds paid_date; the earlier non-reversed one does.
     record_pg_payment(&loan_repo, pay(d(2026, 12, 20))).await?;
     let before_latest = record_pg_payment(&loan_repo, pay(d(2026, 12, 19))).await;
     assert!(matches!(
@@ -644,6 +694,296 @@ async fn ln_05_update_keeps_soft_deleted_kind_when_unchanged_but_rejects_switchi
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn ln_23_concurrent_links_of_one_card_commit_once_and_deleted_loans_release_the_card()
+-> Result<()> {
+    let (_container, pool) = start_migrated_postgres().await?;
+    let (fam_repo, kind_repo, loan_repo) = repos(&pool);
+    let acct_repo = DsqlPaymentAccountRepository::new(pool.clone());
+    let (fid, owner) = seed_family(&fam_repo, "Card Family").await?;
+    let cc = system_kind_by_code(&kind_repo, fid, "credit_card").await?;
+    let card_c = seed_card(&acct_repo, fid, owner, "Visa", dec(-30_000, 2)).await?;
+    let card_d = seed_card(&acct_repo, fid, owner, "Master", dec(0, 2)).await?;
+    let payer = seed_eur_account(&acct_repo, fid, owner, "Main").await?;
+    let l1 = insert_sample_loan(&loan_repo, fid, owner, &cc, "Card One", 0).await?;
+    let l2 = insert_sample_loan(&loan_repo, fid, owner, &cc, "Card Two", 1).await?;
+
+    // Two concurrent links of `C`: exactly one commits.
+    let link = |repo: Arc<DsqlLoanRepository>, loan_id: LoanId, card: AccountId| {
+        let kind = cc.clone();
+        tokio::spawn(async move {
+            repo.link_account(fid, loan_id, card, |loan, access| {
+                loan.link_account_at(owner, &kind, access, pay_now())
+            })
+            .await
+        })
+    };
+    let shared = Arc::new(loan_repo.clone());
+    let (res_1, res_2) = tokio::join!(
+        link(Arc::clone(&shared), l1.id(), card_c.id()),
+        link(Arc::clone(&shared), l2.id(), card_c.id()),
+    );
+    let (res_1, res_2) = (res_1?, res_2?);
+    let already = Err(DomainError::AccountAlreadyLinked {
+        account_id: card_c.id(),
+    });
+    let (winner, loser) = match (&res_1, &res_2) {
+        (Ok(_), Err(_)) => {
+            assert_eq!(res_2.map(|_| ()), already);
+            (l1.id(), l2.id())
+        }
+        (Err(_), Ok(_)) => {
+            assert_eq!(res_1.map(|_| ()), already);
+            (l2.id(), l1.id())
+        }
+        _ => anyhow::bail!("expected exactly one link to commit: {res_1:?} / {res_2:?}"),
+    };
+    let stored = repo_reloaded(&pool, fid, winner).await?;
+    assert_eq!(stored.loan.linked_account_id(), Some(card_c.id()));
+    assert_eq!(
+        repo_reloaded(&pool, fid, loser)
+            .await?
+            .loan
+            .linked_account_id(),
+        None
+    );
+
+    // A soft-deleted loan still linked to `D` does not block `D` (`LN-57` registration).
+    let mut l0_params = register_params(fid, owner, "Old Card")?;
+    l0_params.current_balance = None;
+    let (l0, _) = loan_repo
+        .register_linked(fid, card_d.id(), |access| {
+            Loan::register_linked_at(l0_params.clone(), &cc, access, pay_now())
+        })
+        .await?;
+    soft_delete_loan(&loan_repo, fid, l0.id(), owner).await?;
+    let relinked = shared
+        .link_account(fid, loser, card_d.id(), |loan, access| {
+            loan.link_account_at(owner, &cc, access, pay_now())
+        })
+        .await?;
+    assert_eq!(relinked.value.linked_account_id(), Some(card_d.id()));
+
+    // Derived balance (`LN-25`) and a linked payment into the card (`LN-26`).
+    let balances = loan_repo.read_card_balances(fid, &[card_c.id()]).await?;
+    assert_eq!(balances.len(), 1);
+    assert_eq!(balances[0].1.amount(), dec(-30_000, 2));
+    let payment = record_linked_pg_payment(&loan_repo, fid, winner, owner, payer.id()).await?;
+    assert_eq!(payment.destination_account_id(), Some(card_c.id()));
+    assert_eq!(payment.remaining_balance().amount(), dec(20_000, 2));
+    let listed = loan_repo
+        .list_payments_keyset(
+            fid,
+            winner,
+            &LoanPaymentListFilter {
+                cursor: None,
+                fetch_limit: 10,
+            },
+        )
+        .await?;
+    assert_eq!(listed[0].destination_account_id(), Some(card_c.id()));
+    let unchanged = repo_reloaded(&pool, fid, winner).await?;
+    assert_eq!(
+        unchanged.loan.current_balance(),
+        stored.loan.current_balance()
+    );
+
+    ledgerize(&pool, &payment).await?;
+    let after = loan_repo.read_card_balances(fid, &[card_c.id()]).await?;
+    assert_eq!(after[0].1.amount(), dec(-20_000, 2));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn ln_54_stored_plans_round_trip_and_newest_per_strategy_is_returned_per_family() -> Result<()>
+{
+    let (_container, pool) = start_migrated_postgres().await?;
+    let (fam_repo, _kind_repo, loan_repo) = repos(&pool);
+    let (f1, _) = seed_family(&fam_repo, "Plan Family").await?;
+    let (f2, _) = seed_family(&fam_repo, "Other Family").await?;
+
+    assert!(
+        loan_repo
+            .find_latest_plan(f1, Strategy::Avalanche)
+            .await?
+            .is_none()
+    );
+    let t1 = sample_plan(f1, Strategy::Avalanche, "a", pay_now())?;
+    let t2 = sample_plan(
+        f1,
+        Strategy::Avalanche,
+        "b",
+        pay_now() + Duration::seconds(5),
+    )?;
+    let snow = sample_plan(f1, Strategy::Snowball, "c", pay_now())?;
+    let foreign = sample_plan(f2, Strategy::Avalanche, "d", pay_now() + Duration::days(1))?;
+    for plan in [&t2, &t1, &snow, &foreign] {
+        loan_repo.insert_plan(plan).await?;
+    }
+
+    let latest = loan_repo
+        .find_latest_plan(f1, Strategy::Avalanche)
+        .await?
+        .context("avalanche plan stored")?;
+    assert_eq!(latest, t2, "newest plan, full JSONB round trip");
+    let snowball = loan_repo.find_latest_plan(f1, Strategy::Snowball).await?;
+    assert_eq!(snowball, Some(snow));
+    assert_eq!(
+        loan_repo.find_latest_plan(f2, Strategy::Avalanche).await?,
+        Some(foreign)
+    );
+    assert!(
+        loan_repo
+            .find_latest_plan(f2, Strategy::Snowball)
+            .await?
+            .is_none()
+    );
+
+    let (payoff, saved): (Option<NaiveDate>, Option<Decimal>) = sqlx::query_as(
+        "SELECT estimated_payoff_date, interest_saved_value FROM debt_repayment_plans WHERE id = $1",
+    )
+    .bind(t2.id().into_inner())
+    .fetch_one(&pool)
+    .await?;
+    let payoff_month = t2.result().summary.payoff_month.context("plan pays off")?;
+    assert_eq!(payoff, Some(payoff_month.end_of_month_utc().date_naive()));
+    assert_eq!(saved, Some(t2.result().interest_saved.amount()));
+    Ok(())
+}
+
+/// A small real engine result for `family_id`, stored with a hash of repeated `hash_char`.
+fn sample_plan(
+    family_id: FamilyId,
+    strategy: Strategy,
+    hash_char: &str,
+    generated_at: DateTime<Utc>,
+) -> Result<RepaymentPlan> {
+    let eur = CurrencyCode::try_new("EUR")?;
+    let budget = NonNegativeMoney::new(dec(5_000, 2), eur.clone())?;
+    let result = RepaymentPlanCalculator::simulate(&RepaymentPlanInput {
+        strategy,
+        plan_currency: eur.clone(),
+        start_month: YearMonth::from_ym(2027, 1)?,
+        extra_budget: budget.clone(),
+        loans: vec![PlanLoanInput {
+            loan_id: LoanId::new_v4(),
+            balance: NonNegativeMoney::new(dec(120_000, 2), eur.clone())?,
+            annual_rate_fraction: dec(18, 2),
+            minimum: NonNegativeMoney::new(dec(10_000, 2), eur)?,
+            status: PlanLoanStatus::Active,
+        }],
+    })?;
+    let hash = PortfolioHash::try_from_hex(&hash_char.repeat(64))?;
+    Ok(RepaymentPlan::generate_at(
+        family_id,
+        budget,
+        hash,
+        result,
+        generated_at,
+    )?)
+}
+
+async fn system_kind_by_code(
+    repo: &DsqlLoanKindRepository,
+    fid: FamilyId,
+    code: &str,
+) -> Result<LoanKind> {
+    repo.list_for_family(fid, false)
+        .await?
+        .into_iter()
+        .find(|kind| kind.is_system() && kind.code() == code)
+        .with_context(|| format!("system kind {code} missing"))
+}
+
+async fn seed_card(
+    repo: &DsqlPaymentAccountRepository,
+    family_id: FamilyId,
+    owner: FamilyActor,
+    name: &str,
+    opening: Decimal,
+) -> Result<PaymentAccount> {
+    let eur = CurrencyCode::try_new("EUR")?;
+    let (account, _) = PaymentAccount::register_at(
+        RegisterAccountParams {
+            family_id,
+            actor: owner,
+            owner_member_id: owner.member_id(),
+            name: AccountName::try_new(name)?,
+            kind: AccountKind::CreditCard,
+            currency: eur.clone(),
+            opening_balance: SignedMoney::new(opening, eur),
+            credit_limit: None,
+            last_four: None,
+            bank_name: None,
+            color: None,
+            included_in_budget: true,
+        },
+        Utc::now().trunc_subsecs(6),
+    )?;
+    repo.insert_new(&account).await?;
+    Ok(account)
+}
+
+/// Records a `100.00 EUR` principal-only payment into the loan's linked card (`LN-26`).
+async fn record_linked_pg_payment(
+    repo: &DsqlLoanRepository,
+    family_id: FamilyId,
+    loan_id: LoanId,
+    actor: FamilyActor,
+    source_account_id: AccountId,
+) -> Result<domain::debt::LoanPayment> {
+    let eur = CurrencyCode::try_new("EUR")?;
+    let amount = PositiveMoney::new(dec(10_000, 2), eur.clone())?;
+    let principal_portion = NonNegativeMoney::new(dec(10_000, 2), eur.clone())?;
+    let interest_portion = NonNegativeMoney::new(dec(0, 2), eur)?;
+    let idempotency_key = Uuid::new_v4();
+    let paid_date = d(2026, 12, 15);
+    let expected = LoanPaymentIdempotencyPayload {
+        loan_id,
+        recorded_by: actor.member_id(),
+        source_account_id,
+        paid_date,
+        amount: amount.clone(),
+        source_amount: None,
+        principal_portion: principal_portion.clone(),
+        interest_portion: interest_portion.clone(),
+        purpose: PaymentPurpose::Extra,
+    };
+    let params = RecordLoanPaymentParams {
+        actor,
+        paid_date,
+        amount,
+        principal_portion,
+        interest_portion,
+        purpose: PaymentPurpose::Extra,
+        idempotency_key,
+        source_amount: None,
+    };
+    let (outcome, _) = repo
+        .record_payment(
+            family_id,
+            loan_id,
+            source_account_id,
+            idempotency_key,
+            &expected,
+            move |loan, payer, linked_card, latest_paid_date| {
+                let card = linked_card.ok_or(DomainError::LoanNotLinked { loan_id })?;
+                loan.record_linked_payment_at(
+                    params.clone(),
+                    payer,
+                    card,
+                    latest_paid_date,
+                    pay_now(),
+                )
+            },
+        )
+        .await?;
+    let (RecordLoanPaymentOutcome::Created(p) | RecordLoanPaymentOutcome::Replayed(p)) = outcome;
+    Ok(p)
+}
+
 async fn ledger_attempts(pool: &PgPool, payment_id: Uuid) -> Result<i16> {
     Ok(
         sqlx::query_scalar("SELECT ledger_attempts FROM debt_loan_payments WHERE id = $1")
@@ -656,17 +996,18 @@ async fn ledger_attempts(pool: &PgPool, payment_id: Uuid) -> Result<i16> {
 /// Writes the ledger `loan_payment` row for `payment` (as `ledger_events` does, `LD-28` key).
 async fn ledgerize(pool: &PgPool, payment: &domain::debt::LoanPayment) -> Result<TransactionId> {
     let repo = DsqlTransactionRepository::new(pool.clone());
+    let destination_id = payment.destination_account_id();
     let expected = TransactionIdempotencyPayload {
         recorded_by: payment.recorded_by(),
         kind: TransactionKind::LoanPayment,
         amount: payment.amount().clone(),
         destination_amount: None,
         source_account_id: Some(payment.source_account_id()),
-        destination_account_id: None,
+        destination_account_id: destination_id,
         category_id: None,
         tags: Vec::new(),
         description: None,
-        occurred_at: loan_payment_occurred_at(payment.paid_at()),
+        occurred_at: loan_payment_occurred_at(payment.paid_date()),
     };
     let key = derive_loan_payment_idempotency_key(payment.family_id(), payment.id());
     let source_id = payment.source_account_id();
@@ -676,7 +1017,7 @@ async fn ledgerize(pool: &PgPool, payment: &domain::debt::LoanPayment) -> Result
             key,
             &expected,
             Some(source_id),
-            None,
+            destination_id,
             None,
             |ctx| {
                 let source_account =
@@ -691,8 +1032,10 @@ async fn ledgerize(pool: &PgPool, payment: &domain::debt::LoanPayment) -> Result
                         payment_id: payment.id(),
                         recorded_by: payment.recorded_by(),
                         source_account,
-                        paid_at: payment.paid_at(),
+                        destination_account: ctx.destination_account.as_ref(),
+                        paid_date: payment.paid_date(),
                         amount: payment.amount().clone(),
+                        source_amount: payment.source_amount().cloned(),
                         description: None,
                     },
                     pay_now(),
@@ -704,7 +1047,7 @@ async fn ledgerize(pool: &PgPool, payment: &domain::debt::LoanPayment) -> Result
     Ok(tx.id())
 }
 
-/// Fixed clock shift so fixed 2026/2027 `paid_at` values stay within `LN-50`'s upper bound.
+/// Fixed clock shift so fixed 2026/2027 `paid_date` values stay within `LN-50`'s upper bound.
 fn pay_now() -> DateTime<Utc> {
     (Utc::now() + Duration::days(400)).trunc_subsecs(6)
 }
@@ -797,26 +1140,34 @@ async fn insert_sample_loan(
     raw_name: &str,
     offset_secs: i64,
 ) -> Result<Loan> {
+    let now = Utc::now().trunc_subsecs(6) + Duration::seconds(offset_secs);
+    let params = register_params(fid, actor, raw_name)?;
+    let (loan, _) = Loan::register_at(params, kind, now)?;
+    repo.insert_new(&loan).await?;
+    Ok(loan)
+}
+
+fn register_params(
+    fid: FamilyId,
+    actor: FamilyActor,
+    raw_name: &str,
+) -> Result<RegisterLoanParams> {
     let eur = CurrencyCode::try_new("EUR")?;
     let date = NaiveDate::from_ymd_opt(2026, 12, 15).context("valid date")?;
-    let now = Utc::now().trunc_subsecs(6) + Duration::seconds(offset_secs);
-    let params = RegisterLoanParams {
+    Ok(RegisterLoanParams {
         family_id: fid,
         actor,
         name: LoanName::try_new(raw_name)?,
         lender: Some(LenderName::try_new("maib")?),
         principal: PositiveMoney::new(Decimal::new(1_000_000, 2), eur.clone())?,
-        current_balance: PositiveMoney::new(Decimal::new(750_000, 2), eur.clone())?,
+        current_balance: Some(PositiveMoney::new(Decimal::new(750_000, 2), eur.clone())?),
         annual_interest_rate: AnnualInterestRate::from_percent_str("24.99")?,
         monthly_payment: PositiveMoney::new(Decimal::new(25_000, 2), eur)?,
         next_payment_date: date,
         payment_due_day: None,
-        opened_at: date,
+        opened_date: date,
         expected_payoff_date: None,
-    };
-    let (loan, _) = Loan::register_at(params, kind, now)?;
-    repo.insert_new(&loan).await?;
-    Ok(loan)
+    })
 }
 
 async fn apply_sample_update(
@@ -849,6 +1200,7 @@ fn build_update_params(actor: FamilyActor) -> Result<UpdateLoanParams, DomainErr
         payment_due_day: None,
         expected_payoff_date: None,
         status: LoanStatus::Paused,
+        current_balance: None,
     })
 }
 
@@ -881,7 +1233,17 @@ async fn seed_eur_account(
     owner: FamilyActor,
     name: &str,
 ) -> Result<PaymentAccount> {
-    let eur = CurrencyCode::try_new("EUR")?;
+    seed_account_in(repo, family_id, owner, name, "EUR").await
+}
+
+async fn seed_account_in(
+    repo: &DsqlPaymentAccountRepository,
+    family_id: FamilyId,
+    owner: FamilyActor,
+    name: &str,
+    currency: &str,
+) -> Result<PaymentAccount> {
+    let code = CurrencyCode::try_new(currency)?;
     let (account, _) = PaymentAccount::register_at(
         RegisterAccountParams {
             family_id,
@@ -889,8 +1251,8 @@ async fn seed_eur_account(
             owner_member_id: owner.member_id(),
             name: AccountName::try_new(name)?,
             kind: AccountKind::BankAccount,
-            currency: eur.clone(),
-            opening_balance: SignedMoney::zero(eur),
+            currency: code.clone(),
+            opening_balance: SignedMoney::zero(code),
             credit_limit: None,
             last_four: None,
             bank_name: None,
@@ -913,14 +1275,14 @@ async fn try_pg_payment(
     total_amt: Decimal,
     principal_amt: Decimal,
     interest_amt: Decimal,
-    paid_at: NaiveDate,
+    paid_date: NaiveDate,
     idempotency_key: Uuid,
 ) -> Result<(RecordLoanPaymentOutcome, Vec<domain::events::DomainEvent>), DomainError> {
     let payment = PgPayment {
         total_amt,
         principal_amt,
         interest_amt,
-        paid_at,
+        paid_date,
         ..PgPayment::standard(
             family_id,
             loan_id,
@@ -941,9 +1303,11 @@ struct PgPayment {
     total_amt: Decimal,
     principal_amt: Decimal,
     interest_amt: Decimal,
-    paid_at: NaiveDate,
+    paid_date: NaiveDate,
     purpose: PaymentPurpose,
     idempotency_key: Uuid,
+    /// What left a payer in another currency (`LN-55`).
+    source_amount: Option<PositiveMoney>,
 }
 
 impl PgPayment {
@@ -963,9 +1327,10 @@ impl PgPayment {
             total_amt: dec(250_000, 2),
             principal_amt: dec(240_000, 2),
             interest_amt: dec(10_000, 2),
-            paid_at: d(2026, 12, 15),
+            paid_date: d(2026, 12, 15),
             purpose: PaymentPurpose::Installment,
             idempotency_key,
+            source_amount: None,
         }
     }
 }
@@ -982,20 +1347,22 @@ async fn record_pg_payment(
         loan_id: p.loan_id,
         recorded_by: p.actor.member_id(),
         source_account_id: p.source_account_id,
-        paid_at: p.paid_at,
+        paid_date: p.paid_date,
         amount: amount.clone(),
+        source_amount: p.source_amount.clone(),
         principal_portion: principal_portion.clone(),
         interest_portion: interest_portion.clone(),
         purpose: p.purpose,
     };
     let params = RecordLoanPaymentParams {
         actor: p.actor,
-        paid_at: p.paid_at,
+        paid_date: p.paid_date,
         amount,
         principal_portion,
         interest_portion,
         purpose: p.purpose,
         idempotency_key: p.idempotency_key,
+        source_amount: p.source_amount,
     };
     repo.record_payment(
         p.family_id,
@@ -1003,8 +1370,8 @@ async fn record_pg_payment(
         p.source_account_id,
         p.idempotency_key,
         &expected,
-        move |loan, payer, latest_paid_at| {
-            loan.record_payment_at(params.clone(), payer, latest_paid_at, pay_now())
+        move |loan, payer, _linked_card, latest_paid_date| {
+            loan.record_payment_at(params.clone(), payer, latest_paid_date, pay_now())
         },
     )
     .await

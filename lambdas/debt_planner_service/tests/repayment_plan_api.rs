@@ -15,8 +15,8 @@ use uuid::Uuid;
 
 use common::{
     FakeExchangeRateReader, InMemoryLoanKindRepo, InMemoryLoanRepo, InMemoryMembershipReader,
-    RoleMatrixFixture, TestActor, assert_problem, post_req, seed_system_kind, send_json,
-    test_app_with_loans, test_app_with_rates,
+    RoleMatrixFixture, TestActor, assert_problem, default_rate_date, post_req, seed_system_kind,
+    send_json, test_app_with_loans, test_app_with_rates,
 };
 use domain::{
     accounts::AccountKind,
@@ -100,8 +100,9 @@ async fn ln_44_post_generate_repayment_plan_computes_recomputes_and_checks_curre
     );
     assert!(
         spy.events().await.is_empty(),
-        "LN-44: compute-only emits 0 events"
+        "LN-44: generating a plan emits 0 events"
     );
+    assert_eq!(loan_repo.plan_count().await, 1, "LN-44: one row per call");
 
     let initial_months = initial_json["summary"]["months"].as_u64().unwrap_or(0);
     let initial_first_balance = initial_json["projections"][0]["total_remaining_balance"]["amount"]
@@ -114,7 +115,7 @@ async fn ln_44_post_generate_repayment_plan_computes_recomputes_and_checks_curre
         "amount": { "amount": "200.00", "currency": "EUR" },
         "principal_portion": { "amount": "200.00", "currency": "EUR" },
         "interest_portion": { "amount": "0.00", "currency": "EUR" },
-        "paid_at": "2026-12-05",
+        "paid_date": "2026-12-05",
         "source_account_id": eur_acct.account_id,
         "purpose": "extra",
         "idempotency_key": Uuid::new_v4()
@@ -142,6 +143,7 @@ async fn ln_44_post_generate_repayment_plan_computes_recomputes_and_checks_curre
         .to_owned();
     assert_ne!(after_first_balance, initial_first_balance);
     assert!(after_json["summary"]["months"].as_u64().unwrap_or(99) <= initial_months);
+    assert_eq!(loan_repo.plan_count().await, 2, "LN-44: one row per call");
 
     // Mismatched extra_budget currency -> 422 CURRENCY_MISMATCH.
     let usd_body = json!({
@@ -267,8 +269,27 @@ async fn ln_45_post_generate_repayment_plan_converts_fx_and_reports_missing_pair
     assert_eq!(problem["code"], "EXCHANGE_RATE_UNAVAILABLE");
     assert_eq!(problem["missing_pairs"], json!(["USD/MDL"]));
 
+    // A USD rate dated after today is not "today's rate" (FX-04 lookup on or before today).
+    let today = chrono::Utc::now().date_naive();
+    let tomorrow = today + chrono::Duration::days(1);
+    rate_reader
+        .set_dated_rate("MDL", "USD", dec!(99.00), tomorrow)
+        .await;
+    let future_req = post_req(
+        "/loans/repayment-plan/generate",
+        fx.owner.user_id,
+        &fx.family_header(),
+        &body.to_string(),
+    )?;
+    let (status, _, problem) = send_json(app.clone(), future_req).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(problem["missing_pairs"], json!(["USD/MDL"]));
+
     // Add USD -> MDL rate and re-run -> 200 OK with all balances/minimums converted to MDL.
-    rate_reader.set_rate("MDL", "USD", dec!(18.00)).await;
+    let usd_date = today - chrono::Duration::days(2);
+    rate_reader
+        .set_dated_rate("MDL", "USD", dec!(18.00), usd_date)
+        .await;
     let ok_req = post_req(
         "/loans/repayment-plan/generate",
         fx.owner.user_id,
@@ -309,6 +330,21 @@ async fn ln_45_post_generate_repayment_plan_converts_fx_and_reports_missing_pair
     assert_eq!(
         plan["excluded_loans"],
         json!([{ "loan_id": paused_gbp.id(), "status": "paused" }])
+    );
+    // LN-45 revision (B3): every lookup is for today (UTC), and the plan names each rate's date.
+    assert!(
+        rate_reader
+            .queried_dates()
+            .await
+            .iter()
+            .all(|d| *d == today)
+    );
+    assert_eq!(
+        plan["exchange_rates"],
+        json!([
+            { "quote_currency": "EUR", "rate": "20.00", "rate_date": default_rate_date() },
+            { "quote_currency": "USD", "rate": "18.00", "rate_date": usd_date },
+        ])
     );
     Ok(())
 }
@@ -466,13 +502,13 @@ fn register_loan(
             name: LoanName::try_new(name)?,
             lender: None,
             principal: PositiveMoney::new(principal, cur.clone())?,
-            current_balance: PositiveMoney::new(balance, cur.clone())?,
+            current_balance: Some(PositiveMoney::new(balance, cur.clone())?),
             annual_interest_rate: AnnualInterestRate::from_percent_str(rate_percent)?,
             monthly_payment: PositiveMoney::new(monthly, cur)?,
             next_payment_date: date,
             payment_due_day: None,
             // LN-50: opened before the payments recorded through HTTP (real clock).
-            opened_at: NaiveDate::from_ymd_opt(2026, 11, 1)
+            opened_date: NaiveDate::from_ymd_opt(2026, 11, 1)
                 .ok_or_else(|| anyhow::anyhow!("date"))?,
             expected_payoff_date: None,
         },
@@ -494,6 +530,7 @@ fn pause_loan(loan: &mut Loan, actor: FamilyActor, kind: &LoanKind) -> Result<()
             payment_due_day: None,
             expected_payoff_date: loan.expected_payoff_date(),
             status: LoanStatus::Paused,
+            current_balance: None,
         },
         kind,
         Utc::now(),

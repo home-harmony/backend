@@ -173,8 +173,16 @@ where
             source_account_id,
             idempotency_key,
             &expected,
-            move |loan, payer, latest_paid_at| {
-                loan.record_payment_at(params.clone(), payer, latest_paid_at, now)
+            move |loan, payer, linked_card, latest_paid_date| match linked_card {
+                // `LN-26`: a payment on a linked loan is a card repayment into the card.
+                Some(card) => loan.record_linked_payment_at(
+                    params.clone(),
+                    payer,
+                    card,
+                    latest_paid_date,
+                    now,
+                ),
+                None => loan.record_payment_at(params.clone(), payer, latest_paid_date, now),
             },
         )
         .await?;
@@ -198,24 +206,31 @@ fn build_payment_attempt(
     let amount = parse_positive_money(&req.amount, "amount")?;
     let principal_portion = parse_non_negative_money(&req.principal_portion, "principal_portion")?;
     let interest_portion = parse_non_negative_money(&req.interest_portion, "interest_portion")?;
+    let source_amount = req
+        .source_amount
+        .as_ref()
+        .map(|money| parse_positive_money(money, "source_amount"))
+        .transpose()?;
     let expected = LoanPaymentIdempotencyPayload {
         loan_id,
         recorded_by: claims.member_id,
         source_account_id: req.source_account_id,
-        paid_at: req.paid_at,
+        paid_date: req.paid_date,
         amount: amount.clone(),
+        source_amount: source_amount.clone(),
         principal_portion: principal_portion.clone(),
         interest_portion: interest_portion.clone(),
         purpose: req.purpose,
     };
     let params = RecordLoanPaymentParams {
         actor: claims.actor(),
-        paid_at: req.paid_at,
+        paid_date: req.paid_date,
         amount,
         principal_portion,
         interest_portion,
         purpose: req.purpose,
         idempotency_key: req.idempotency_key,
+        source_amount,
     };
     Ok((expected, params))
 }
@@ -241,7 +256,7 @@ async fn list_payments_workflow<L: LoanRepository>(
 fn build_payment_page(rows: Vec<LoanPayment>, limit: PageLimit) -> Page<LoanPaymentResponse> {
     let page = Page::from_limited_query_result(rows, limit, |payment| {
         (
-            payment.paid_at().and_time(NaiveTime::MIN).and_utc(),
+            payment.paid_date().and_time(NaiveTime::MIN).and_utc(),
             payment.id().into_inner(),
         )
     });

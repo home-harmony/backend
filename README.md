@@ -79,8 +79,9 @@ backend/
     ├── accounts_service/       # Lambda: Payment Accounts REST API (6 endpoints)
     ├── cognito_pre_signup/     # Lambda: Cognito PreSignUp safe Google linking & takeover guard
     ├── debt_planner_service/   # Lambda: Debt Planner API (13 endpoints) + `debt_events` consumer & reconciliation sweep
+    ├── exchange_rate_fetcher/  # Lambda: daily official rates (BNM CSV + ECB via Frankfurter), insert-only store
     ├── family_service/         # Lambda: Identity & Family REST API (9 endpoints)
-    ├── ledger_service/         # Lambda: Ledger REST API (9 endpoints) + `ledger_events` consumer
+    ├── ledger_service/         # Lambda: Ledger REST API (10 endpoints, incl. `GET /exchange-rates`) + `ledger_events` consumer
     ├── migrate_runner/         # Lambda: applies SQL migrations & system seeders at deploy time
     └── snapshot_worker/        # Lambda: watermarked AccountBalanceSnapshot consumer & nightly/month-end sweeps
 ```
@@ -165,6 +166,7 @@ Run these steps after `git pull` on your full-toolchain machine before deploying
    cargo lambda build --release --arm64 --package ledger_service        # builds ledger_service + ledger_events
    cargo lambda build --release --arm64 --package debt_planner_service  # builds debt_planner_service + debt_events
    cargo lambda build --release --arm64 --package snapshot_worker
+   cargo lambda build --release --arm64 --package exchange_rate_fetcher
    ```
 6. **Step F — (Optional) Deploy & Verify Against Live AWS**: follow the [Deployment Hub](../documentation/deployment/README.md). A fresh cluster should report `"total_migrations": 44, "applied_now": 44, "active_async_jobs": 0` from `familyledger-migrate-{env}` (with `16` seeded system categories and `11` seeded system loan kinds).
 

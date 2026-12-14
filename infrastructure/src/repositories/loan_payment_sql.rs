@@ -8,8 +8,8 @@ use uuid::Uuid;
 use domain::{
     accounts::AccountKind,
     debt::{
-        Loan, LoanPayment, LoanPaymentIdempotencyPayload, LoanPaymentListFilter, LoanPaymentParams,
-        PaymentPurpose, RecordLoanPaymentOutcome,
+        LinkedCard, Loan, LoanPayment, LoanPaymentIdempotencyPayload, LoanPaymentListFilter,
+        LoanPaymentParams, PaymentPurpose, RecordLoanPaymentOutcome,
     },
     errors::DomainError,
     events::DomainEvent,
@@ -20,6 +20,7 @@ use domain::{
     },
 };
 
+use super::linked_card_balance::read_card_balance;
 use super::loan_repository::{
     LoanRow, SELECT_FOR_UPDATE_SQL, TxFailure, finish_tx, internal_err, parse_non_negative,
     parse_positive, reconstitute_loan, update_loan_row,
@@ -28,11 +29,12 @@ use super::loan_repository::{
 /// Column list shared by every `debt_loan_payments` read mapped onto [`LoanPaymentRow`].
 macro_rules! payment_columns {
     () => {
-        "id, loan_id, family_id, paid_at, amount_value, amount_currency, \
+        "id, loan_id, family_id, paid_date, amount_value, amount_currency, \
          principal_portion, interest_portion, remaining_balance, linked_transaction_id, \
          created_at, idempotency_key, source_account_id, recorded_by, purpose, \
          prev_next_payment_date, prev_payment_due_day, reversed_at, reversed_by, \
-         reversal_transaction_id, ledger_attempts, ledger_failed_at"
+         reversal_transaction_id, ledger_attempts, ledger_failed_at, destination_account_id, \
+         source_amount_value, source_amount_currency"
     };
 }
 pub(super) use payment_columns;
@@ -54,25 +56,37 @@ const LOCK_PAYER_ACCOUNT_SQL: &str = "\
 
 const INSERT_PAYMENT_SQL: &str = "\
     INSERT INTO debt_loan_payments ( \
-        id, loan_id, family_id, paid_at, amount_value, amount_currency, \
+        id, loan_id, family_id, paid_date, amount_value, amount_currency, \
         principal_portion, interest_portion, remaining_balance, linked_transaction_id, \
         created_at, idempotency_key, source_account_id, recorded_by, purpose, \
         prev_next_payment_date, prev_payment_due_day, reversed_at, reversed_by, \
-        reversal_transaction_id, ledger_attempts, last_republished_at, ledger_failed_at \
+        reversal_transaction_id, ledger_attempts, last_republished_at, ledger_failed_at, \
+        destination_account_id, source_amount_value, source_amount_currency \
     ) VALUES ( \
         $1, $2, $3, $4, $5, $6, \
         $7, $8, $9, $10, \
         $11, $12, $13, $14, $15, \
         $16, $17, $18, $19, \
-        $20, $21, NULL, $22 \
+        $20, $21, NULL, $22, \
+        $23, $24, $25 \
     )";
+
+/// Locks the linked card while a payment into it is recorded (`LN-26`).
+const LOCK_LINKED_CARD_SQL: &str = LOCK_PAYER_ACCOUNT_SQL;
+
+/// Locks a card row before linking it, so two concurrent links of one card conflict (`LN-23`).
+const LOCK_CARD_FOR_LINK_SQL: &str = "\
+    SELECT id, owner_member_id, kind, currency, deleted_at \
+    FROM payment_accounts \
+    WHERE family_id = $1 AND id = $2 \
+    FOR UPDATE";
 
 const LIST_PAYMENTS_HEAD_SQL: &str = concat!(
     "SELECT ",
     payment_columns!(),
     " FROM debt_loan_payments \
       WHERE family_id = $1 AND loan_id = $2 \
-      ORDER BY paid_at DESC, id DESC \
+      ORDER BY paid_date DESC, id DESC \
       LIMIT $3"
 );
 
@@ -80,8 +94,8 @@ const LIST_PAYMENTS_AFTER_CURSOR_SQL: &str = concat!(
     "SELECT ",
     payment_columns!(),
     " FROM debt_loan_payments \
-      WHERE family_id = $1 AND loan_id = $2 AND (paid_at, id) < ($3, $4) \
-      ORDER BY paid_at DESC, id DESC \
+      WHERE family_id = $1 AND loan_id = $2 AND (paid_date, id) < ($3, $4) \
+      ORDER BY paid_date DESC, id DESC \
       LIMIT $5"
 );
 
@@ -108,12 +122,12 @@ const SELECT_LATEST_NON_REVERSED_ID_SQL: &str = "\
     ORDER BY created_at DESC, id DESC \
     LIMIT 1";
 
-/// `LN-50`: the newest `paid_at` among non-reversed payments (reversed ones are ignored).
+/// `LN-50`: the newest `paid_date` among non-reversed payments (reversed ones are ignored).
 const SELECT_LATEST_NON_REVERSED_PAID_AT_SQL: &str = "\
-    SELECT paid_at \
+    SELECT paid_date \
     FROM debt_loan_payments \
     WHERE family_id = $1 AND loan_id = $2 AND reversed_at IS NULL \
-    ORDER BY paid_at DESC, id DESC \
+    ORDER BY paid_date DESC, id DESC \
     LIMIT 1";
 
 const MARK_PAYMENT_REVERSED_SQL: &str = "\
@@ -160,7 +174,7 @@ pub(super) struct LoanPaymentRow {
     pub(super) id: Uuid,
     pub(super) loan_id: Uuid,
     pub(super) family_id: Uuid,
-    pub(super) paid_at: NaiveDate,
+    pub(super) paid_date: NaiveDate,
     pub(super) amount_value: Decimal,
     pub(super) amount_currency: String,
     pub(super) principal_portion: Decimal,
@@ -179,6 +193,9 @@ pub(super) struct LoanPaymentRow {
     pub(super) reversal_transaction_id: Option<Uuid>,
     pub(super) ledger_attempts: i16,
     pub(super) ledger_failed_at: Option<DateTime<Utc>>,
+    pub(super) destination_account_id: Option<Uuid>,
+    pub(super) source_amount_value: Option<Decimal>,
+    pub(super) source_amount_currency: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -199,6 +216,7 @@ where
     F: Fn(
         &mut Loan,
         &AccountAccess,
+        Option<&LinkedCard>,
         Option<NaiveDate>,
     ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>,
 {
@@ -240,11 +258,11 @@ pub(super) async fn fetch_payments_keyset(
 
     let fetch_limit = i64::from(filter.fetch_limit.clamp(1, MAX_LIST_FETCH_LIMIT));
     let rows = match filter.cursor {
-        Some((paid_at, cursor_id)) => {
+        Some((paid_date, cursor_id)) => {
             sqlx::query_as::<_, LoanPaymentRow>(LIST_PAYMENTS_AFTER_CURSOR_SQL)
                 .bind(family_id.into_inner())
                 .bind(loan_id.into_inner())
-                .bind(paid_at)
+                .bind(paid_date)
                 .bind(cursor_id.into_inner())
                 .bind(fetch_limit)
                 .fetch_all(&mut *tx)
@@ -393,7 +411,7 @@ async fn fetch_latest_non_reversed_id(
     .transpose()
 }
 
-async fn fetch_latest_non_reversed_paid_at(
+async fn fetch_latest_non_reversed_paid_date(
     conn: &mut PgConnection,
     family_id: FamilyId,
     loan_id: LoanId,
@@ -435,6 +453,7 @@ where
     F: Fn(
         &mut Loan,
         &AccountAccess,
+        Option<&LinkedCard>,
         Option<NaiveDate>,
     ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError>,
 {
@@ -449,9 +468,18 @@ where
     let mut loan = lock_loan(conn, params.family_id, params.loan_id).await?;
     let payer_account =
         lock_payer_account(conn, params.family_id, params.source_account_id).await?;
-    let latest_paid_at =
-        fetch_latest_non_reversed_paid_at(conn, params.family_id, params.loan_id).await?;
-    let (payment, events) = op(&mut loan, &payer_account, latest_paid_at)?;
+    let linked_card = match loan.linked_account_id() {
+        Some(card_id) => Some(lock_linked_card(conn, params.family_id, card_id).await?),
+        None => None,
+    };
+    let latest_paid_date =
+        fetch_latest_non_reversed_paid_date(conn, params.family_id, params.loan_id).await?;
+    let (payment, events) = op(
+        &mut loan,
+        &payer_account,
+        linked_card.as_ref(),
+        latest_paid_date,
+    )?;
     update_loan_row(conn, params.family_id, &loan).await?;
     insert_payment_row(conn, &payment).await?;
     Ok((RecordLoanPaymentOutcome::Created(payment), events))
@@ -485,6 +513,48 @@ async fn lock_payer_account(
     Ok(reconstitute_payer_account(row)?)
 }
 
+/// Locks the linked card (`FOR KEY SHARE`) and reads its ledger-derived balance in the same
+/// transaction (`LN-26`).
+async fn lock_linked_card(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    card_id: AccountId,
+) -> Result<LinkedCard, TxFailure> {
+    let row = sqlx::query_as::<_, PayerAccountRow>(LOCK_LINKED_CARD_SQL)
+        .bind(family_id.into_inner())
+        .bind(card_id.into_inner())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(DomainError::AccountNotFound {
+            account_id: card_id,
+        })?;
+    let access = reconstitute_payer_account(row)?;
+    let balance =
+        read_card_balance(conn, family_id, card_id)
+            .await?
+            .ok_or(DomainError::AccountNotFound {
+                account_id: card_id,
+            })?;
+    Ok(LinkedCard { access, balance })
+}
+
+/// Locks a card account `FOR UPDATE` before linking it (`LN-23`, `LN-57`).
+pub(super) async fn lock_card_for_link(
+    conn: &mut PgConnection,
+    family_id: FamilyId,
+    card_id: AccountId,
+) -> Result<AccountAccess, TxFailure> {
+    let row = sqlx::query_as::<_, PayerAccountRow>(LOCK_CARD_FOR_LINK_SQL)
+        .bind(family_id.into_inner())
+        .bind(card_id.into_inner())
+        .fetch_optional(conn)
+        .await?
+        .ok_or(DomainError::AccountNotFound {
+            account_id: card_id,
+        })?;
+    Ok(reconstitute_payer_account(row)?)
+}
+
 async fn fetch_payment_by_idempotency(
     conn: &mut PgConnection,
     family_id: FamilyId,
@@ -505,7 +575,7 @@ async fn insert_payment_row(
         .bind(payment.id().into_inner())
         .bind(payment.loan_id().into_inner())
         .bind(payment.family_id().into_inner())
-        .bind(payment.paid_at())
+        .bind(payment.paid_date())
         .bind(payment.amount().amount())
         .bind(payment.amount().currency().as_str())
         .bind(payment.principal_portion().amount())
@@ -532,6 +602,13 @@ async fn insert_payment_row(
         )
         .bind(ledger_attempts_to_sql(payment.ledger_attempts()))
         .bind(payment.ledger_failed_at())
+        .bind(payment.destination_account_id().map(AccountId::into_inner))
+        .bind(payment.source_amount().map(PositiveMoney::amount))
+        .bind(
+            payment
+                .source_amount()
+                .map(|source| source.currency().as_str().to_owned()),
+        )
         .execute(conn)
         .await;
 
@@ -649,6 +726,20 @@ fn parse_payment_amounts(row: &LoanPaymentRow) -> Result<PaymentAmounts, DomainE
     Ok((amount, principal, interest, balance))
 }
 
+/// `source_amount` of a cross-currency payment (`LN-55`): both columns or neither.
+fn parse_source_amount(row: &LoanPaymentRow) -> Result<Option<PositiveMoney>, DomainError> {
+    match (
+        row.source_amount_value,
+        row.source_amount_currency.as_deref(),
+    ) {
+        (Some(value), Some(currency)) => parse_positive(value, currency, "source_amount").map(Some),
+        (None, None) => Ok(None),
+        _ => Err(DomainError::Internal {
+            message: "Corrupt persisted source_amount columns on debt_loan_payments".to_owned(),
+        }),
+    }
+}
+
 fn parse_reversal_links(row: &LoanPaymentRow) -> Result<ReversalLinks, DomainError> {
     let linked = row
         .linked_transaction_id
@@ -703,10 +794,16 @@ pub(super) fn reconstitute_loan_payment(row: LoanPaymentRow) -> Result<LoanPayme
             .map_err(|err| internal_err("Invalid persisted loan payment family_id", err))?,
         source_account_id: AccountId::try_from_uuid(row.source_account_id)
             .map_err(|err| internal_err("Invalid persisted source_account_id", err))?,
+        destination_account_id: row
+            .destination_account_id
+            .map(AccountId::try_from_uuid)
+            .transpose()
+            .map_err(|err| internal_err("Invalid persisted destination_account_id", err))?,
         recorded_by: MemberId::try_from_uuid(row.recorded_by)
             .map_err(|err| internal_err("Invalid persisted recorded_by", err))?,
-        paid_at: row.paid_at,
+        paid_date: row.paid_date,
         amount,
+        source_amount: parse_source_amount(&row)?,
         principal_portion,
         interest_portion,
         remaining_balance,
@@ -733,7 +830,7 @@ mod tests {
             id: LoanPaymentId::now_v7().into_inner(),
             loan_id: LoanId::new_v4().into_inner(),
             family_id: FamilyId::new_v4().into_inner(),
-            paid_at: NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+            paid_date: NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
             amount_value: Decimal::new(25_000, 2),
             amount_currency: "EUR ".to_owned(),
             principal_portion: Decimal::new(24_000, 2),
@@ -752,6 +849,9 @@ mod tests {
             reversal_transaction_id: None,
             ledger_attempts: 0,
             ledger_failed_at: None,
+            destination_account_id: None,
+            source_amount_value: None,
+            source_amount_currency: None,
         }
     }
 

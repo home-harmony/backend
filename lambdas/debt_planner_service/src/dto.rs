@@ -1,6 +1,7 @@
 //! Wire DTOs for Debt Planner HTTP endpoints (`/loan-kinds`, `/loans`).
 
 use chrono::{DateTime, NaiveDate, Utc};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -8,16 +9,14 @@ use domain::{
     debt::{
         ExcludedLoan, LenderName, Loan, LoanKind, LoanKindName, LoanMonthEntry, LoanName,
         LoanPayment, LoanPayoffSummary, LoanStatus, LoanWithKind, MonthlyProjection,
-        PaymentPurpose, PlanLoanStatus, PlanResult, PlanSummary, Strategy,
+        PaymentPurpose, PlanLoanStatus, PlanResult, PlanSummary, RepaymentPlan, Strategy,
     },
     errors::DomainError,
     shared_kernel::{
         AccountId, CurrencyCode, FamilyId, LoanId, LoanKindId, LoanPaymentId, MemberId,
-        NonNegativeMoney, PositiveMoney, SignedMoney, TransactionId, YearMonth,
+        NonNegativeMoney, PlanId, PositiveMoney, SignedMoney, TransactionId, YearMonth,
     },
 };
-
-const MANUAL_BALANCE_SOURCE: &str = "manual";
 
 /// Query parameters for `GET /loan-kinds`.
 #[derive(Debug, Clone, Deserialize)]
@@ -64,7 +63,9 @@ pub struct UpdateLoanKindRequest {
     pub name: String,
 }
 
-/// Request body for `POST /loans` (rejects `linked_account_id` until Sprint 5).
+/// Request body for `POST /loans`. With `linked_account_id` the loan is registered and linked to
+/// that card in one step and `current_balance` must be absent (`LN-57`); without it,
+/// `current_balance` is required.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateLoanRequest {
@@ -72,15 +73,18 @@ pub struct CreateLoanRequest {
     #[serde(default)]
     pub lender: Option<String>,
     pub loan_kind_id: LoanKindId,
+    #[serde(default)]
+    pub linked_account_id: Option<AccountId>,
     pub principal: MoneyInput,
-    pub current_balance: MoneyInput,
+    #[serde(default)]
+    pub current_balance: Option<MoneyInput>,
     pub annual_interest_rate_percent: String,
     pub monthly_payment: MoneyInput,
     pub next_payment_date: NaiveDate,
     /// `LN-49`: optional; defaults to `next_payment_date.day()`.
     #[serde(default)]
     pub payment_due_day: Option<u8>,
-    pub opened_at: NaiveDate,
+    pub opened_date: NaiveDate,
     #[serde(default)]
     pub expected_payoff_date: Option<NaiveDate>,
 }
@@ -102,6 +106,17 @@ pub struct UpdateLoanRequest {
     #[serde(default)]
     pub expected_payoff_date: Option<NaiveDate>,
     pub status: LoanStatus,
+    /// Accepted only to answer `422 LINKED_LOAN_BALANCE_DERIVED` on a linked loan (ADR-0014
+    /// revision change 3); an unlinked loan's balance changes only through payments.
+    #[serde(default)]
+    pub current_balance: Option<MoneyInput>,
+}
+
+/// Request body for `POST /loans/{id}/link` (`LN-22`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkLoanRequest {
+    pub account_id: AccountId,
 }
 
 /// Request body for `POST /loans/{id}/payments`.
@@ -111,7 +126,11 @@ pub struct RecordLoanPaymentRequest {
     pub amount: MoneyInput,
     pub principal_portion: MoneyInput,
     pub interest_portion: MoneyInput,
-    pub paid_at: NaiveDate,
+    /// `LN-55`: what left the payer account, in its currency. Required when the payer account
+    /// is in another currency than the loan; must be omitted otherwise.
+    #[serde(default)]
+    pub source_amount: Option<MoneyInput>,
+    pub paid_date: NaiveDate,
     pub source_account_id: AccountId,
     /// `LN-18`: required, `"installment"` or `"extra"`.
     pub purpose: PaymentPurpose,
@@ -144,13 +163,15 @@ pub struct LoanResponse {
     pub lender: Option<LenderName>,
     pub loan_kind_id: LoanKindId,
     pub loan_kind_name: LoanKindName,
+    /// Card account the loan is linked to (`LN-22`), else `null`.
+    pub linked_account_id: Option<AccountId>,
     pub principal: PositiveMoney,
     pub current_balance: NonNegativeMoney,
     pub annual_interest_rate_percent: String,
     pub monthly_payment: PositiveMoney,
     pub next_payment_date: NaiveDate,
     pub payment_due_day: u8,
-    pub opened_at: NaiveDate,
+    pub opened_date: NaiveDate,
     pub expected_payoff_date: Option<NaiveDate>,
     pub status: LoanStatus,
     pub balance_source: String,
@@ -186,12 +207,16 @@ pub struct LoanDetailResponse {
 pub struct LoanPaymentResponse {
     pub id: LoanPaymentId,
     pub loan_id: LoanId,
-    pub paid_at: NaiveDate,
+    pub paid_date: NaiveDate,
     pub amount: PositiveMoney,
+    /// What left the payer account for a cross-currency payment (`LN-56`), else `null`.
+    pub source_amount: Option<PositiveMoney>,
     pub principal_portion: NonNegativeMoney,
     pub interest_portion: NonNegativeMoney,
     pub remaining_balance: NonNegativeMoney,
     pub source_account_id: AccountId,
+    /// Linked card the payment went into (`LN-26`), else `null`.
+    pub destination_account_id: Option<AccountId>,
     pub recorded_by: MemberId,
     pub purpose: PaymentPurpose,
     /// `"pending"`, `"ledgerized"` or `"failed"` (`LN-51`).
@@ -212,6 +237,42 @@ pub struct GenerateRepaymentPlanRequest {
     pub extra_budget: MoneyInput,
 }
 
+/// Query parameters for `GET /loans/repayment-plan` (`strategy` required, `LN-54`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredPlanQuery {
+    pub strategy: Strategy,
+}
+
+/// Response of `POST /loans/repayment-plan/generate` and `GET /loans/repayment-plan`: the plan
+/// plus its storage metadata (`LN-52`, `LN-54`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct StoredRepaymentPlanResponse {
+    pub plan_id: PlanId,
+    pub generated_at: DateTime<Utc>,
+    pub is_stale: bool,
+    pub extra_budget: NonNegativeMoney,
+    #[serde(flatten)]
+    pub plan: RepaymentPlanResponse,
+}
+
+impl StoredRepaymentPlanResponse {
+    /// Builds the response for `plan`, marked stale or fresh by the caller (`LN-54`).
+    #[must_use]
+    pub fn new(plan: RepaymentPlan, is_stale: bool) -> Self {
+        let plan_id = plan.id();
+        let generated_at = plan.generated_at();
+        let extra_budget = plan.extra_budget().clone();
+        Self {
+            plan_id,
+            generated_at,
+            is_stale,
+            extra_budget,
+            plan: RepaymentPlanResponse::from(plan.into_result()),
+        }
+    }
+}
+
 /// Summary of either the requested strategy or the minimum-only baseline.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct PlanSummaryResponse {
@@ -229,7 +290,7 @@ pub struct LoanPayoffSummaryResponse {
     pub total_interest: NonNegativeMoney,
     pub total_paid: NonNegativeMoney,
     pub remaining_balance: NonNegativeMoney,
-    pub negative_amortization: bool,
+    pub has_negative_amortization: bool,
 }
 
 /// Per-loan breakdown for a single month inside [`MonthlyProjectionResponse`].
@@ -261,7 +322,15 @@ pub struct ExcludedLoanResponse {
     pub status: PlanLoanStatus,
 }
 
-/// Response body for `POST /loans/repayment-plan/generate` (`200 OK`, compute-only).
+/// One rate a plan converted with (`LN-45`): `1 quote_currency = rate plan_currency`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PlanExchangeRateResponse {
+    pub quote_currency: CurrencyCode,
+    pub rate: Decimal,
+    pub rate_date: NaiveDate,
+}
+
+/// Plan body shared by generate and stored-plan responses.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct RepaymentPlanResponse {
     pub strategy: Strategy,
@@ -273,6 +342,8 @@ pub struct RepaymentPlanResponse {
     pub loan_summaries: Vec<LoanPayoffSummaryResponse>,
     pub projections: Vec<MonthlyProjectionResponse>,
     pub excluded_loans: Vec<ExcludedLoanResponse>,
+    /// Rates used for foreign-currency loans, by quote currency (empty if none).
+    pub exchange_rates: Vec<PlanExchangeRateResponse>,
 }
 
 impl LoanResponse {
@@ -286,16 +357,17 @@ impl LoanResponse {
             lender: loan.lender().cloned(),
             loan_kind_id: loan.loan_kind_id(),
             loan_kind_name,
+            linked_account_id: loan.linked_account_id(),
             principal: loan.principal().clone(),
             current_balance: loan.current_balance().clone(),
             annual_interest_rate_percent: loan.annual_interest_rate().to_percent_string(),
             monthly_payment: loan.monthly_payment().clone(),
             next_payment_date: loan.next_payment_date(),
             payment_due_day: loan.payment_due_day(),
-            opened_at: loan.opened_at(),
+            opened_date: loan.opened_date(),
             expected_payoff_date: loan.expected_payoff_date(),
             status: loan.status(),
-            balance_source: MANUAL_BALANCE_SOURCE.to_owned(),
+            balance_source: loan.balance_source().as_str().to_owned(),
             created_at: loan.created_at(),
             deleted_at: loan.deleted_at(),
         }
@@ -324,12 +396,14 @@ impl From<&LoanPayment> for LoanPaymentResponse {
         Self {
             id: payment.id(),
             loan_id: payment.loan_id(),
-            paid_at: payment.paid_at(),
+            paid_date: payment.paid_date(),
             amount: payment.amount().clone(),
+            source_amount: payment.source_amount().cloned(),
             principal_portion: payment.principal_portion().clone(),
             interest_portion: payment.interest_portion().clone(),
             remaining_balance: payment.remaining_balance().clone(),
             source_account_id: payment.source_account_id(),
+            destination_account_id: payment.destination_account_id(),
             recorded_by: payment.recorded_by(),
             purpose: payment.purpose(),
             ledger_status: payment.ledger_status(),
@@ -375,7 +449,7 @@ impl From<LoanPayoffSummary> for LoanPayoffSummaryResponse {
             total_interest: s.total_interest,
             total_paid: s.total_paid,
             remaining_balance: s.remaining_balance,
-            negative_amortization: s.negative_amortization,
+            has_negative_amortization: s.has_negative_amortization,
         }
     }
 }
@@ -427,6 +501,15 @@ impl From<PlanResult> for RepaymentPlanResponse {
             loan_summaries: r.loan_summaries.into_iter().map(Into::into).collect(),
             projections: r.projections.into_iter().map(Into::into).collect(),
             excluded_loans: r.excluded_loans.into_iter().map(Into::into).collect(),
+            exchange_rates: r
+                .exchange_rates
+                .into_iter()
+                .map(|fx| PlanExchangeRateResponse {
+                    quote_currency: fx.quote_currency,
+                    rate: fx.rate,
+                    rate_date: fx.rate_date,
+                })
+                .collect(),
         }
     }
 }

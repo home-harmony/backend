@@ -16,6 +16,7 @@ use api::{
 };
 use domain::{
     family::MembershipReader,
+    fx::ExchangeRateRepository,
     ledger::{CategoryRepository, ExchangeRateReader, FamilyCurrencyReader, TransactionRepository},
     shared_kernel::{EventPublisher, FamilyMemberCapability},
 };
@@ -28,12 +29,21 @@ where
     C: CategoryRepository + Send + Sync + 'static,
     T: TransactionRepository + Send + Sync + 'static,
     M: MembershipReader + FamilyCurrencyReader + Send + Sync + 'static,
-    E: ExchangeRateReader + Send + Sync + 'static,
+    E: ExchangeRateReader + ExchangeRateRepository + Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let router = add_category_collection_routes(Router::new(), &state);
     let router = add_category_item_routes(router, &state);
     let router = add_transaction_collection_routes(router, &state);
+    // `FX-07`: official rates are open to every family member.
+    let router = router.route(
+        "/exchange-rates",
+        with_family_auth(
+            &state,
+            RouteAccessPolicy::Require(FamilyMemberCapability::ViewFamilyWorkspace),
+            get(handlers::get_exchange_rate::<C, T, M, E, P>),
+        ),
+    );
     add_transaction_item_routes(router, &state)
         .layer(middleware::from_fn(lambda_identity_middleware))
         .layer(nosniff_layer())

@@ -20,6 +20,7 @@ Prefixes are 2–4 uppercase ASCII letters, globally unique across all specifica
 | `AC` | Payment Accounts, Derived Balances & Snapshots | `domain` | `T` (Table) | [`domain/payment-accounts.md`](./domain/payment-accounts.md) | `domain/tests/ac_payment_accounts.rs` |
 | `LD` | Ledger Categories, Transactions, FX & Amendments | `domain` | `T` (Table) | [`domain/ledger-immutability.md`](./domain/ledger-immutability.md) | `domain/tests/ld_ledger_immutability.rs` |
 | `LN` | Loans, Loan Kinds, Payment Splits & Payoff Engine *(Sprint 4)* | `domain` | `T` / `P` | [`domain/loan-repayment.md`](./domain/loan-repayment.md) | `domain/tests/ln_loan_repayment.rs` (+ `infrastructure/tests`, `lambdas/debt_planner_service/tests` for Layer 2a/2b rules) |
+| `FX` | Exchange Rates: Providers, Storage & Lookup *(Sprint 5)* | `domain` | `T` (Table) | [`domain/exchange-rates.md`](./domain/exchange-rates.md) | `domain/tests/fx_exchange_rates.rs` (+ `infrastructure/tests`, `lambdas/{ledger_service,exchange_rate_fetcher}/tests` for Layer 2a/2b rules) |
 | `BG` | Monthly Budget Draft & Owner Approval *(Planned)* | `api` | `U` (Use Case) | `api/budget-approval.md` | `api/tests/bg_budget_approval.rs` |
 | `AU` | Cognito JWT & `X-Family-Id` Isolation | `api` | `U` (Use Case) | [`api/multi-family-auth.md`](./api/multi-family-auth.md) | `api/tests/au_multi_family_auth.rs` |
 | `IDP` | Cognito `PreSignUp` & Google Account Linking | `api` | `T` (Table) | [`api/cognito-account-linking.md`](./api/cognito-account-linking.md) | `lambdas/cognito_pre_signup/tests/idp_account_linking.rs` |

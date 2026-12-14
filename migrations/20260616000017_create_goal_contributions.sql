@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS goal_contributions (
   family_id             UUID          NOT NULL REFERENCES family_families(id),
   amount_value          NUMERIC(19,4) NOT NULL,
   amount_currency       CHAR(3)       NOT NULL,
-  contributed_at        DATE          NOT NULL,
+  contributed_date      DATE          NOT NULL,
   linked_transaction_id UUID,
   created_at            TIMESTAMPTZ   NOT NULL DEFAULT now(),
   idempotency_key       UUID          NOT NULL,

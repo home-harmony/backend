@@ -29,6 +29,7 @@ pub struct ListSnapshotsQuery {
 
 /// Request body for `POST /accounts`.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateAccountRequest {
     pub name: String,
     pub kind: AccountKind,
@@ -51,6 +52,7 @@ pub struct CreateAccountRequest {
 
 /// Request body for `PUT /accounts/{id}`.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateAccountRequest {
     pub name: String,
     #[serde(default)]

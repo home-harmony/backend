@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS budget_envelopes (
   limit_amount_value  NUMERIC(19,4) NOT NULL,
   limit_currency      CHAR(3)       NOT NULL,
   order_index         SMALLINT      NOT NULL DEFAULT 0,
-  alert_threshold     SMALLINT      NOT NULL DEFAULT 80, -- percentage (80 = 80%)
+  alert_threshold_percent SMALLINT  NOT NULL DEFAULT 80 CHECK (alert_threshold_percent BETWEEN 1 AND 100), -- ADR-0025 D6: unit in the name
   UNIQUE (budget_id, category_id),
   FOREIGN KEY (family_id, budget_id) REFERENCES budget_monthly_budgets(family_id, id)
 );

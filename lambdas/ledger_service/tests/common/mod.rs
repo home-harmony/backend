@@ -15,6 +15,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{HeaderMap, Method, Request, StatusCode, header},
 };
+use chrono::NaiveDate;
 use lambda_http::{
     aws_lambda_events::apigw::{
         ApiGatewayRequestAuthorizer, ApiGatewayRequestAuthorizerJwtDescription,
@@ -33,11 +34,12 @@ use domain::{
     errors::DomainError,
     events::DomainEvent,
     family::{MemberAccess, MembershipReader},
+    fx::{ExchangeRate, ExchangeRateRepository},
     ledger::{
         AccountAccess, AmendOutcome, AmendedPair, Category, CategoryIcon, CategoryKind,
-        CategoryName, CategoryParams, CategoryRepository, CreateCategoryParams, ExchangeRateReader,
-        FamilyCurrencyReader, ListedTransaction, MutationTargetState, RecordOutcome,
-        RecordTransactionContext, ReverseLoanPaymentOutcome, Transaction,
+        CategoryName, CategoryParams, CategoryRepository, CreateCategoryParams, DatedRate,
+        ExchangeRateReader, FamilyCurrencyReader, ListedTransaction, MutationTargetState,
+        RecordOutcome, RecordTransactionContext, ReverseLoanPaymentOutcome, Transaction,
         TransactionIdempotencyPayload, TransactionKind, TransactionListFilter,
         TransactionRepository, derive_loan_payment_idempotency_key,
         derive_reversal_idempotency_key,
@@ -116,6 +118,8 @@ pub struct FakeExchangeRateReader {
     queried_pairs: Mutex<Vec<(CurrencyCode, CurrencyCode)>>,
     calls: AtomicUsize,
     fail_all: Option<String>,
+    rows: Mutex<Vec<ExchangeRate>>,
+    candidate_dates: Mutex<Vec<NaiveDate>>,
 }
 
 impl InMemoryCategoryRepo {
@@ -733,18 +737,14 @@ impl FakeExchangeRateReader {
         }
         Ok(Self {
             rates: Mutex::new(map),
-            queried_pairs: Mutex::new(Vec::new()),
-            calls: AtomicUsize::new(0),
-            fail_all: None,
+            ..Self::default()
         })
     }
 
     pub fn failing(message: impl Into<String>) -> Self {
         Self {
-            rates: Mutex::new(HashMap::new()),
-            queried_pairs: Mutex::new(Vec::new()),
-            calls: AtomicUsize::new(0),
             fail_all: Some(message.into()),
+            ..Self::default()
         }
     }
 
@@ -755,14 +755,43 @@ impl FakeExchangeRateReader {
     pub async fn queried_pairs(&self) -> Vec<(CurrencyCode, CurrencyCode)> {
         self.queried_pairs.lock().await.clone()
     }
+
+    /// Stored official rows served by [`ExchangeRateRepository::find_candidates`] (`FX-07`).
+    pub async fn set_rows(&self, rows: Vec<ExchangeRate>) {
+        *self.rows.lock().await = rows;
+    }
+
+    /// `on_date` of every [`ExchangeRateRepository::find_candidates`] call, in order.
+    pub async fn candidate_dates(&self) -> Vec<NaiveDate> {
+        self.candidate_dates.lock().await.clone()
+    }
+}
+
+impl ExchangeRateRepository for FakeExchangeRateReader {
+    async fn store_all(&self, rates: &[ExchangeRate]) -> Result<u64, DomainError> {
+        let mut rows = self.rows.lock().await;
+        rows.extend_from_slice(rates);
+        Ok(rates.len() as u64)
+    }
+
+    async fn find_candidates(
+        &self,
+        _base_currency: &CurrencyCode,
+        _quote_currency: &CurrencyCode,
+        on_date: NaiveDate,
+    ) -> Result<Vec<ExchangeRate>, DomainError> {
+        self.candidate_dates.lock().await.push(on_date);
+        Ok(self.rows.lock().await.clone())
+    }
 }
 
 impl ExchangeRateReader for FakeExchangeRateReader {
-    async fn find_latest_rate(
+    async fn find_rate(
         &self,
         base_currency: &CurrencyCode,
         quote_currency: &CurrencyCode,
-    ) -> Result<Option<Decimal>, DomainError> {
+        on_date: NaiveDate,
+    ) -> Result<Option<DatedRate>, DomainError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.queried_pairs
             .lock()
@@ -778,7 +807,10 @@ impl ExchangeRateReader for FakeExchangeRateReader {
             .lock()
             .await
             .get(&(base_currency.clone(), quote_currency.clone()))
-            .copied())
+            .map(|&rate| DatedRate {
+                rate,
+                rate_date: on_date,
+            }))
     }
 }
 

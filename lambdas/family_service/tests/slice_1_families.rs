@@ -195,6 +195,36 @@ async fn post_families_returns_400_invalid_json_for_malformed_or_incomplete_body
     Ok(())
 }
 
+/// ADR-0025 rule 7: request DTOs reject unknown fields (`deny_unknown_fields`).
+#[tokio::test]
+async fn post_families_rejects_unknown_fields_with_400_invalid_json() -> Result<()> {
+    let repo = InMemoryFamilyRepo::default();
+    let spy = SpyPublisher::new();
+    let app = test_app(repo, spy.clone());
+    let uid = UserId::new_v4();
+
+    let req = post_json_with_context(
+        "/families",
+        &json!({
+            "name": "Home",
+            "home_currency": "EUR",
+            "owner_display_name": "Ana",
+            "plan": "premium"
+        }),
+        v2_jwt_context(uid, None, None),
+    )?;
+    let (status, _, body) = send_json(app, req).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "INVALID_JSON");
+    assert!(
+        body["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("unknown field `plan`"))
+    );
+    assert!(spy.events().await.is_empty());
+    Ok(())
+}
+
 #[tokio::test]
 async fn post_families_returns_201_when_eventbridge_publish_fails() -> Result<()> {
     let repo = Arc::new(InMemoryFamilyRepo::default());

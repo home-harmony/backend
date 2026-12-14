@@ -13,6 +13,7 @@
 //! ├── accounts/       — PaymentAccount, AccountBalanceSnapshot, account ports
 //! ├── ledger/         — Category, Transaction, ledger ports
 //! ├── debt/           — Loan kinds, loans, payments, payoff engine, debt ports
+//! ├── fx/             — Official exchange rates and the rate-lookup rule
 //! ├── events/         — Domain events emitted by aggregates
 //! ├── errors.rs       — Domain-level error types
 //! └── lib.rs          — Public API of the crate
@@ -21,7 +22,7 @@
 //! ## Dependency rule (enforced by `tests/module_boundaries.rs`)
 //!
 //! `shared_kernel` → nothing; `family` → kernel; `accounts` → kernel;
-//! `ledger` → kernel + accounts; `debt` → kernel + accounts + ledger;
+//! `ledger` → kernel + accounts; `debt` → kernel + accounts + ledger; `fx` → kernel;
 //! `debt::repayment` → kernel only. See ADR-0023.
 //!
 //! ## Non-Negotiable Rules
@@ -37,5 +38,6 @@ pub mod debt;
 pub mod errors;
 pub mod events;
 pub mod family;
+pub mod fx;
 pub mod ledger;
 pub mod shared_kernel;

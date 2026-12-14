@@ -18,7 +18,7 @@ use infrastructure::db::{
     seed::{SYSTEM_CATEGORIES, SYSTEM_LOAN_KINDS, seed_system_categories, seed_system_loan_kinds},
 };
 
-const EXPECTED_MIGRATION_COUNT: usize = 44;
+const EXPECTED_MIGRATION_COUNT: usize = 46;
 const EXPECTED_SYSTEM_CATEGORY_COUNT: u64 = 16;
 const EXPECTED_SYSTEM_LOAN_KIND_COUNT: u64 = 11;
 
@@ -43,7 +43,7 @@ const EXPECTED_TABLES: [&str; 18] = [
     "exchange_rates",
 ];
 
-const EXPECTED_INDEXES: [&str; 26] = [
+const EXPECTED_INDEXES: [&str; 28] = [
     "idx_members_family",
     "idx_accounts_family",
     "idx_balance_snapshots_account",
@@ -70,6 +70,8 @@ const EXPECTED_INDEXES: [&str; 26] = [
     "idx_tx_dst_deleted",
     "idx_loan_payments_pending_ledger",
     "idx_loan_payments_pending_reversal",
+    "idx_loans_linked_account",
+    "idx_repayment_plans_family",
 ];
 
 #[tokio::test]

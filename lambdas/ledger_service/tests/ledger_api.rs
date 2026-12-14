@@ -1226,6 +1226,31 @@ async fn post_transactions_enforces_positive_money_numeric_19_4_tags_and_descrip
     .await
     .unwrap();
 
+    // ADR-0025 rule 7: unknown fields are rejected, at the top level and inside `MoneyInput`.
+    let mut top_level_extra = expense_payload(AccountId::new_v4(), exp_cat.id(), "15.00");
+    top_level_extra["note"] = json!("x");
+    let mut nested_extra = expense_payload(AccountId::new_v4(), exp_cat.id(), "15.00");
+    nested_extra["amount"]["fee"] = json!("1.00");
+    for (payload, field) in [(top_level_extra, "note"), (nested_extra, "fee")] {
+        let req = post_req(
+            "/transactions",
+            fx.owner.user_id,
+            &fx.family_header(),
+            &payload.to_string(),
+        )
+        .unwrap();
+        let (status, _, body) = send_json(app.clone(), req).await.unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "INVALID_JSON");
+        let expected = format!("unknown field `{field}`");
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains(&expected)),
+            "detail should name `{field}`: {body}"
+        );
+    }
+
     // A well-formed UUID of the wrong version is rejected at deserialization (AccountId is v4).
     let wrong_version_account = json!({
         "kind": "expense", "amount": {"amount": "15.00", "currency": "USD"},

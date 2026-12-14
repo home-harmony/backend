@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS recurring_payment_records (
   family_id               UUID          NOT NULL REFERENCES family_families(id),
   actual_amount_value     NUMERIC(19,4) NOT NULL,
   actual_amount_currency  CHAR(3)       NOT NULL,
-  paid_at                 DATE          NOT NULL,
+  paid_date               DATE          NOT NULL,
   linked_transaction_id   UUID,
   created_at              TIMESTAMPTZ   NOT NULL DEFAULT now(),
   idempotency_key         UUID          NOT NULL,
