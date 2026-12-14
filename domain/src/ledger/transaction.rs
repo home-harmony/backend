@@ -33,6 +33,8 @@ use uuid::Uuid;
 
 use super::{
     category::Category,
+    errors::LedgerError,
+    events::LedgerEvent,
     ports::AccountAccess,
     value_objects::{CategoryKind, Tag, TransactionDescription, TransactionKind},
 };
@@ -421,12 +423,12 @@ impl Transaction {
                 ),
             },
         );
-        let ledgerized = DomainEvent::LoanPaymentLedgerized {
+        let ledgerized = DomainEvent::Ledger(LedgerEvent::LoanPaymentLedgerized {
             family_id: params.family_id,
             payment_id: params.payment_id,
             transaction_id: transaction.id,
             occurred_at: created_at,
-        };
+        });
         Ok((transaction, vec![recorded, ledgerized]))
     }
 
@@ -551,7 +553,7 @@ impl Transaction {
         guard_mutable_target(self, is_already_amended, target_accounts, actor)?;
         let deleted_at = normalize_timestamp(now);
         self.deleted_at = Some(deleted_at);
-        Ok(vec![DomainEvent::TransactionDeleted {
+        Ok(vec![DomainEvent::Ledger(LedgerEvent::TransactionDeleted {
             family_id: self.family_id,
             transaction_id: self.id,
             kind: self.kind,
@@ -563,7 +565,7 @@ impl Transaction {
             original_occurred_at: self.occurred_at,
             deleted_by: actor.member_id(),
             occurred_at: deleted_at,
-        }])
+        })])
     }
 
     /// Projects the mutation guard for `actor` onto this row without changing it (`LD-25`, `LD-26`).
@@ -727,13 +729,13 @@ impl Transaction {
         self.deleted_at.is_some()
     }
 
-    /// Rebuilds the [`DomainEvent::TransactionRecorded`] this row emitted when it was created.
+    /// Rebuilds the [`LedgerEvent::TransactionRecorded`] this row emitted when it was created.
     ///
     /// Deterministic (business `occurred_at`), so re-publishing it on a replay (`LD-29`) is
     /// idempotent for snapshot and projection consumers.
     #[must_use]
     pub fn to_recorded_event(&self) -> DomainEvent {
-        DomainEvent::TransactionRecorded {
+        DomainEvent::Ledger(LedgerEvent::TransactionRecorded {
             family_id: self.family_id,
             transaction_id: self.id,
             recorded_by: self.recorded_by,
@@ -745,7 +747,7 @@ impl Transaction {
             category_id: self.category_id,
             amendment_of_id: self.amendment_of_id,
             occurred_at: self.occurred_at,
-        }
+        })
     }
 
     fn matches_idempotency_payload(&self, candidate: &TransactionIdempotencyPayload) -> bool {
@@ -870,19 +872,25 @@ fn guard_mutable_target(
     actor: FamilyActor,
 ) -> Result<(), DomainError> {
     match target.kind {
-        TransactionKind::Reversal => return Err(DomainError::CannotAmendReversal),
-        TransactionKind::LoanPayment => return Err(DomainError::CannotMutateLoanPayment),
+        TransactionKind::Reversal => {
+            return Err(DomainError::Ledger(LedgerError::CannotAmendReversal));
+        }
+        TransactionKind::LoanPayment => {
+            return Err(DomainError::Ledger(LedgerError::CannotMutateLoanPayment));
+        }
         _ => {}
     }
     if target.is_deleted() {
-        return Err(DomainError::TransactionDeleted {
+        return Err(DomainError::Ledger(LedgerError::TransactionDeleted {
             transaction_id: target.id,
-        });
+        }));
     }
     if is_already_amended {
-        return Err(DomainError::TransactionAlreadyAmended {
-            transaction_id: target.id,
-        });
+        return Err(DomainError::Ledger(
+            LedgerError::TransactionAlreadyAmended {
+                transaction_id: target.id,
+            },
+        ));
     }
     authorize_transaction_mutation(target, target_accounts, actor)
 }
@@ -1063,7 +1071,9 @@ fn ensure_cash_withdrawal_kinds(
     if source_kind != AccountKind::Cash && destination_kind == AccountKind::Cash {
         return Ok(());
     }
-    Err(DomainError::InvalidCashWithdrawalAccounts)
+    Err(DomainError::Ledger(
+        LedgerError::InvalidCashWithdrawalAccounts,
+    ))
 }
 
 fn validate_required_category(
@@ -1120,12 +1130,16 @@ fn validate_transfer_amounts(
     validate_currency(source_currency, amount.currency())?;
     if source_currency == destination_currency {
         if destination_amount.is_some() {
-            return Err(DomainError::SameCurrencyDestinationForbidden);
+            return Err(DomainError::Ledger(
+                LedgerError::SameCurrencyDestinationForbidden,
+            ));
         }
         return Ok(());
     }
     let Some(dest_amount) = destination_amount else {
-        return Err(DomainError::CrossCurrencyDestinationRequired);
+        return Err(DomainError::Ledger(
+            LedgerError::CrossCurrencyDestinationRequired,
+        ));
     };
     validate_currency(destination_currency, dest_amount.currency())
 }
@@ -1152,14 +1166,16 @@ fn guard_loan_payment_reversal(
         });
     }
     if original.deleted_at.is_some() {
-        return Err(DomainError::TransactionDeleted {
+        return Err(DomainError::Ledger(LedgerError::TransactionDeleted {
             transaction_id: original.id,
-        });
+        }));
     }
     if is_already_amended {
-        return Err(DomainError::TransactionAlreadyAmended {
-            transaction_id: original.id,
-        });
+        return Err(DomainError::Ledger(
+            LedgerError::TransactionAlreadyAmended {
+                transaction_id: original.id,
+            },
+        ));
     }
     if original.idempotency_key
         != derive_loan_payment_idempotency_key(original.family_id, payment_id)
@@ -1179,7 +1195,7 @@ fn build_loan_payment_reversal_ledgerized_event(
     reversed_by: MemberId,
     created_at: DateTime<Utc>,
 ) -> DomainEvent {
-    DomainEvent::LoanPaymentReversalLedgerized {
+    DomainEvent::Ledger(LedgerEvent::LoanPaymentReversalLedgerized {
         family_id: original.family_id,
         payment_id,
         reversal_transaction_id: reversal.id,
@@ -1190,7 +1206,7 @@ fn build_loan_payment_reversal_ledgerized_event(
         original_occurred_at: original.occurred_at,
         reversed_by,
         occurred_at: created_at,
-    }
+    })
 }
 
 fn mint_ordered_transaction_ids() -> (TransactionId, TransactionId) {
@@ -1293,7 +1309,7 @@ fn build_reversed_event(
     amendment_of_id: TransactionId,
     original_kind: TransactionKind,
 ) -> DomainEvent {
-    DomainEvent::TransactionReversed {
+    DomainEvent::Ledger(LedgerEvent::TransactionReversed {
         family_id: reversal.family_id,
         reversal_transaction_id: reversal.id,
         corrected_transaction_id: corrected.id,
@@ -1308,7 +1324,7 @@ fn build_reversed_event(
         corrected_occurred_at: corrected.occurred_at,
         reversed_by: reversal.recorded_by,
         occurred_at: reversal.occurred_at,
-    }
+    })
 }
 
 fn build_recorded_transaction(spec: RecordedSpec) -> (Transaction, Vec<DomainEvent>) {
@@ -1345,7 +1361,7 @@ fn build_recorded_event(
     spec: &RecordedSpec,
     occurred_at: DateTime<Utc>,
 ) -> DomainEvent {
-    DomainEvent::TransactionRecorded {
+    DomainEvent::Ledger(LedgerEvent::TransactionRecorded {
         family_id: spec.family_id,
         transaction_id,
         recorded_by: spec.recorded_by,
@@ -1357,7 +1373,7 @@ fn build_recorded_event(
         category_id: spec.category_id,
         amendment_of_id: spec.amendment_of_id,
         occurred_at,
-    }
+    })
 }
 
 fn convert_leg_to_home(

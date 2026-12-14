@@ -7,21 +7,26 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const CONTEXTS: [&str; 6] = [
+const CONTEXTS: [&str; 9] = [
     "shared_kernel",
     "family",
     "accounts",
     "ledger",
     "debt",
     "fx",
+    "recurring",
+    "budget",
+    "planning",
 ];
 
 /// Contexts that `context` may import. Anything else is a boundary violation.
+/// The `recurring`, `budget` and `planning` rows are the ADR-0023 amendment 2026-12-14.
 fn allowed(context: &str) -> &'static [&'static str] {
     match context {
         "family" | "accounts" | "fx" => &["shared_kernel"],
         "ledger" => &["shared_kernel", "accounts"],
-        "debt" => &["shared_kernel", "accounts", "ledger"],
+        "debt" | "recurring" | "planning" => &["shared_kernel", "accounts", "ledger"],
+        "budget" => &["shared_kernel", "ledger", "recurring", "debt"],
         _ => &[],
     }
 }
@@ -136,9 +141,11 @@ fn debt_repayment_only_imports_shared_kernel() {
     for file in &files {
         let text = fs::read_to_string(file).unwrap_or_default();
         for root in crate_roots(&text) {
-            if !matches!(root.as_str(), "shared_kernel" | "errors") {
+            // ADR-0023 amendment 2026-12-14: the engine raises its own `RepaymentError`, so the
+            // 2026-12-09 exception for the root `errors` module is gone.
+            if root != "shared_kernel" {
                 violations.push(format!(
-                    "{} imports `crate::{root}` (only `shared_kernel` and `errors` allowed in `debt::repayment`)",
+                    "{} imports `crate::{root}` (only `shared_kernel` allowed in `debt::repayment`)",
                     file.display()
                 ));
             }
@@ -167,6 +174,62 @@ fn import_parser_finds_plain_and_grouped_crate_paths() {
         roots,
         ["ledger", "errors", "accounts", "shared_kernel", "family"]
     );
+}
+
+/// ADR-0023 amendment 2026-12-14: the root `errors` / `events` modules import a context module
+/// only for its wrapper variant (`crate::<context>::errors::*` / `crate::<context>::events::*`).
+#[test]
+fn root_errors_and_events_import_contexts_only_for_wrappers() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut violations = Vec::new();
+    for (file, allowed_child) in [("errors.rs", "errors"), ("events/mod.rs", "events")] {
+        let text = fs::read_to_string(src.join(file)).unwrap_or_default();
+        let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+        for line in code
+            .lines()
+            .filter(|line| line.trim_start().starts_with("use crate::"))
+        {
+            let path = line.trim_start().trim_start_matches("use crate::");
+            let root = leading_ident(path);
+            if !CONTEXTS.contains(&root.as_str()) || root == "shared_kernel" {
+                continue;
+            }
+            let child = leading_ident(path.get(root.len() + 2..).unwrap_or_default());
+            if child != allowed_child {
+                violations.push(format!("src/{file}: `{}`", line.trim()));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "root modules import context internals:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn every_context_has_a_module_directory() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for context in CONTEXTS {
+        assert!(
+            src.join(context).join("mod.rs").is_file(),
+            "missing src/{context}/mod.rs"
+        );
+    }
+}
+
+#[test]
+fn no_existing_context_imports_the_sprint_6_contexts() {
+    // ADR-0023 amendment 2026-12-14: `debt` never imports `recurring` (it reads linked insurance
+    // through its own `LinkedObligationsReader`) or `budget` (it reads TDS through `SurplusReader`).
+    for context in ["family", "accounts", "ledger", "debt", "fx"] {
+        for new_context in ["recurring", "budget", "planning"] {
+            assert!(
+                !allowed(context).contains(&new_context),
+                "`{context}` must not import `{new_context}`"
+            );
+        }
+    }
 }
 
 #[test]

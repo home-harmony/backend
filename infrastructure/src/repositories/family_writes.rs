@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use domain::{
     errors::DomainError,
-    family::{Family, FamilyMember, InviteToken},
+    family::{Family, FamilyError, FamilyMember, InviteToken},
 };
 
 const MAX_BATCH_ROWS: usize = 500;
@@ -310,9 +310,9 @@ fn map_member_insert_error(err: sqlx::Error, user_id: Uuid) -> TxFailure {
         .as_database_error()
         .is_some_and(|db| db.is_unique_violation());
     if is_unique {
-        return TxFailure::Domain(DomainError::MemberAlreadyExists {
+        return TxFailure::Domain(DomainError::Family(FamilyError::MemberAlreadyExists {
             user_id: domain::shared_kernel::UserId::from_uuid_unchecked(user_id),
-        });
+        }));
     }
     TxFailure::Db(err)
 }
@@ -384,7 +384,9 @@ async fn consume_token_row(
     .execute(conn)
     .await?;
     if result.rows_affected() == 0 {
-        return Err(TxFailure::Domain(DomainError::TokenAlreadyUsed));
+        return Err(TxFailure::Domain(DomainError::Family(
+            FamilyError::TokenAlreadyUsed,
+        )));
     }
     Ok(())
 }

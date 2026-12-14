@@ -14,10 +14,10 @@ use uuid::Uuid;
 use domain::{
     accounts::AccountKind,
     debt::{
-        AnnualInterestRate, ExcludedLoan, Loan, LoanKind, LoanKindName, LoanKindParams, LoanName,
-        LoanStatus, PaymentPurpose, PlanLoanInput, PlanLoanStatus, PlanResult,
-        RecordLoanPaymentParams, RegisterLoanParams, RepaymentPlanCalculator, RepaymentPlanInput,
-        Strategy, UpdateLoanParams, plan_loan_input_from_loan,
+        AnnualInterestRate, DebtError, DebtEvent, ExcludedLoan, Loan, LoanKind, LoanKindName,
+        LoanKindParams, LoanName, LoanStatus, PaymentPurpose, PlanLoanInput, PlanLoanStatus,
+        PlanResult, RecordLoanPaymentParams, RegisterLoanParams, RepaymentPlanCalculator,
+        RepaymentPlanInput, Strategy, UpdateLoanParams, plan_loan_input_from_loan,
     },
     errors::DomainError,
     events::DomainEvent,
@@ -36,15 +36,15 @@ fn ln_03_system_loan_kind_rejects_rename_and_soft_delete() {
 
     assert_eq!(
         kind.rename_at(owner, new_name, base_time()),
-        Err(DomainError::CannotModifySystemLoanKind {
+        Err(DomainError::Debt(DebtError::CannotModifySystemLoanKind {
             loan_kind_id: kind.id(),
-        })
+        }))
     );
     assert_eq!(
         kind.soft_delete_at(owner, base_time()),
-        Err(DomainError::CannotModifySystemLoanKind {
+        Err(DomainError::Debt(DebtError::CannotModifySystemLoanKind {
             loan_kind_id: kind.id(),
-        })
+        }))
     );
     assert_eq!(kind.name().as_str(), "Mortgage");
     assert!(!kind.is_deleted());
@@ -69,7 +69,7 @@ fn ln_04_create_custom_loan_kind_generates_code_and_emits_event() {
     );
     assert!(matches!(
         events.as_slice(),
-        [DomainEvent::LoanKindCreated { family_id: f, loan_kind_id, code, name: n, occurred_at }]
+        [DomainEvent::Debt(DebtEvent::LoanKindCreated { family_id: f, loan_kind_id, code, name: n, occurred_at })]
             if *f == family_id && *loan_kind_id == kind.id() && code == kind.code() && n == &name && *occurred_at == now
     ));
     assert_eq!(
@@ -111,15 +111,15 @@ fn ln_05_soft_deleted_loan_kind_preserves_loan_ref_blocks_new_uses_and_allows_un
     assert_eq!(loan.loan_kind_id(), kind.id());
     assert_eq!(
         Loan::register_at(sample_loan_params(family_id, owner).unwrap(), &kind, now),
-        Err(DomainError::LoanKindDeleted {
+        Err(DomainError::Debt(DebtError::LoanKindDeleted {
             loan_kind_id: kind.id(),
-        })
+        }))
     );
     assert_eq!(
         kind.rename_at(owner, LoanKindName::try_new("Renamed").unwrap(), now),
-        Err(DomainError::LoanKindDeleted {
+        Err(DomainError::Debt(DebtError::LoanKindDeleted {
             loan_kind_id: kind.id(),
-        })
+        }))
     );
 
     // (d) loan_kind_id unchanged: the deleted kind is not re-validated.
@@ -134,9 +134,9 @@ fn ln_05_soft_deleted_loan_kind_preserves_loan_ref_blocks_new_uses_and_allows_un
     // (e) switching another loan to the deleted kind is rejected.
     assert_eq!(
         loan2.update_at(update_status_params(owner, LoanStatus::Active), &kind, now),
-        Err(DomainError::LoanKindDeleted {
+        Err(DomainError::Debt(DebtError::LoanKindDeleted {
             loan_kind_id: kind.id(),
-        })
+        }))
     );
     assert_eq!(loan2.loan_kind_id(), k1.id());
 }
@@ -160,7 +160,7 @@ fn ln_06_register_loan_validates_currency_positive_balance_and_allows_capitalize
     assert_eq!(loan.payment_due_day(), 15);
     assert!(matches!(
         events.as_slice(),
-        [DomainEvent::LoanRegistered { family_id: f, loan_id, loan_kind_id, principal, occurred_at, .. }]
+        [DomainEvent::Debt(DebtEvent::LoanRegistered { family_id: f, loan_id, loan_kind_id, principal, occurred_at, .. })]
             if *f == family_id && *loan_id == loan.id() && *loan_kind_id == kind.id()
                 && principal.amount() == dec!(10000.00) && *occurred_at == now
     ));
@@ -283,19 +283,19 @@ fn ln_08_status_transitions_allow_active_paused_and_paidoff_field_edits_only() {
 
     assert_eq!(
         loan.update_at(update_status_params(owner, LoanStatus::PaidOff), &kind, now),
-        Err(DomainError::InvalidStatusTransition {
+        Err(DomainError::Debt(DebtError::InvalidStatusTransition {
             from: LoanStatus::Active,
             to: LoanStatus::PaidOff,
-        })
+        }))
     );
     loan.update_at(update_status_params(owner, LoanStatus::Paused), &kind, now)
         .unwrap();
     assert_eq!(
         loan.update_at(update_status_params(owner, LoanStatus::PaidOff), &kind, now),
-        Err(DomainError::InvalidStatusTransition {
+        Err(DomainError::Debt(DebtError::InvalidStatusTransition {
             from: LoanStatus::Paused,
             to: LoanStatus::PaidOff,
-        })
+        }))
     );
 
     // Pay off legitimately, then verify PaidOff cannot transition via update_at.
@@ -323,10 +323,10 @@ fn ln_08_status_transitions_allow_active_paused_and_paidoff_field_edits_only() {
         let before = loan.clone();
         assert_eq!(
             loan.update_at(update_status_params(owner, target), &kind, now),
-            Err(DomainError::InvalidStatusTransition {
+            Err(DomainError::Debt(DebtError::InvalidStatusTransition {
                 from: LoanStatus::PaidOff,
                 to: target,
-            })
+            }))
         );
         assert_eq!(loan, before);
     }
@@ -364,11 +364,15 @@ fn ln_10_soft_deleted_loan_rejects_subsequent_lifecycle_mutations() {
 
     assert_eq!(
         loan.update_at(update_status_params(owner, LoanStatus::Paused), &kind, now),
-        Err(DomainError::LoanDeleted { loan_id: loan.id() })
+        Err(DomainError::Debt(DebtError::LoanDeleted {
+            loan_id: loan.id()
+        }))
     );
     assert_eq!(
         loan.soft_delete_at(owner, now),
-        Err(DomainError::LoanDeleted { loan_id: loan.id() })
+        Err(DomainError::Debt(DebtError::LoanDeleted {
+            loan_id: loan.id()
+        }))
     );
 }
 
@@ -389,18 +393,18 @@ fn ln_11_foreign_loan_kind_rejected_on_register_and_update() {
 
     assert_eq!(
         Loan::register_at(sample_loan_params(f1, owner).unwrap(), &k2, now),
-        Err(DomainError::LoanKindNotFound {
+        Err(DomainError::Debt(DebtError::LoanKindNotFound {
             loan_kind_id: k2.id(),
-        })
+        }))
     );
 
     let (mut loan, _) =
         Loan::register_at(sample_loan_params(f1, owner).unwrap(), &sys, now).unwrap();
     assert_eq!(
         loan.update_at(update_status_params(owner, LoanStatus::Paused), &k2, now),
-        Err(DomainError::LoanKindNotFound {
+        Err(DomainError::Debt(DebtError::LoanKindNotFound {
             loan_kind_id: k2.id(),
-        })
+        }))
     );
 }
 
@@ -421,18 +425,18 @@ fn ln_49_register_validates_explicit_payment_due_day_against_next_payment_date()
     assert_eq!(register(Some(29), d(2027, 2, 28)), Ok(29));
     assert_eq!(
         register(Some(31), d(2026, 12, 15)),
-        Err(DomainError::InvalidPaymentDueDay {
+        Err(DomainError::Debt(DebtError::InvalidPaymentDueDay {
             payment_due_day: 31,
             next_payment_date: d(2026, 12, 15),
-        })
+        }))
     );
     for out_of_range in [0_u8, 32] {
         assert_eq!(
             register(Some(out_of_range), d(2026, 12, 15)),
-            Err(DomainError::InvalidPaymentDueDay {
+            Err(DomainError::Debt(DebtError::InvalidPaymentDueDay {
                 payment_due_day: out_of_range,
                 next_payment_date: d(2026, 12, 15),
-            })
+            }))
         );
     }
 }
@@ -468,10 +472,10 @@ fn ln_49_update_keeps_derives_or_validates_payment_due_day() {
     bad.next_payment_date = d(2027, 2, 28);
     assert_eq!(
         loan.update_at(bad, &kind, now),
-        Err(DomainError::InvalidPaymentDueDay {
+        Err(DomainError::Debt(DebtError::InvalidPaymentDueDay {
             payment_due_day: 15,
             next_payment_date: d(2027, 2, 28),
-        })
+        }))
     );
     assert_eq!(loan, base_loan);
 }
@@ -498,11 +502,11 @@ fn ln_13_payment_split_invariant_rejects_mismatched_sums_and_accepts_exact() {
             None,
             now
         ),
-        Err(DomainError::InvalidPaymentSplit {
+        Err(DomainError::Debt(DebtError::InvalidPaymentSplit {
             principal: dec!(400.00),
             interest: dec!(99.99),
             total: dec!(500.00),
-        })
+        }))
     );
     assert_eq!(
         loan.record_payment_at(
@@ -518,11 +522,11 @@ fn ln_13_payment_split_invariant_rejects_mismatched_sums_and_accepts_exact() {
             None,
             now
         ),
-        Err(DomainError::InvalidPaymentSplit {
+        Err(DomainError::Debt(DebtError::InvalidPaymentSplit {
             principal: dec!(400.00),
             interest: dec!(100.01),
             total: dec!(500.00),
-        })
+        }))
     );
     assert_eq!(loan.current_balance().amount(), dec!(1000.00));
 
@@ -566,10 +570,10 @@ fn ln_14_payment_rejects_principal_overpayment_and_accepts_exact_balance() {
             None,
             now,
         ),
-        Err(DomainError::LoanOverpayment {
+        Err(DomainError::Debt(DebtError::LoanOverpayment {
             principal: dec!(1000.01),
             balance: dec!(1000.00),
-        })
+        }))
     );
     let (_, events) = loan
         .record_payment_at(
@@ -696,7 +700,7 @@ fn ln_55_cross_currency_payment_requires_source_amount_in_payer_currency() {
     assert_eq!(payment.source_amount(), Some(&money(dec!(4875.00), &mdl)));
     assert!(matches!(
         events.first(),
-        Some(DomainEvent::LoanPaymentRecorded { source_amount: Some(source), .. })
+        Some(DomainEvent::Debt(DebtEvent::LoanPaymentRecorded { source_amount: Some(source), .. }))
             if source == &money(dec!(4875.00), &mdl)
     ));
 
@@ -704,7 +708,9 @@ fn ln_55_cross_currency_payment_requires_source_amount_in_payer_currency() {
     let mut loan = default_b3_loan();
     assert_eq!(
         loan.record_payment_at(with_source(None), &mdl_acct, None, now),
-        Err(DomainError::CrossCurrencySourceAmountRequired)
+        Err(DomainError::Debt(
+            DebtError::CrossCurrencySourceAmountRequired
+        ))
     );
 
     // (c) source_amount not in the payer's currency.
@@ -740,10 +746,10 @@ fn ln_55_cross_currency_payment_requires_source_amount_in_payer_currency() {
     assert_eq!(payment.source_amount(), None);
     assert!(matches!(
         events.first(),
-        Some(DomainEvent::LoanPaymentRecorded {
+        Some(DomainEvent::Debt(DebtEvent::LoanPaymentRecorded {
             source_amount: None,
             ..
-        })
+        }))
     ));
 }
 
@@ -784,7 +790,7 @@ fn ln_16_record_payment_reduces_balance_builds_v7_child_and_emits_event() {
     assert_eq!(payment.idempotency_key(), key);
     assert!(matches!(
         events.as_slice(),
-        [DomainEvent::LoanPaymentRecorded {
+        [DomainEvent::Debt(DebtEvent::LoanPaymentRecorded {
             family_id,
             loan_id,
             loan_name,
@@ -799,7 +805,7 @@ fn ln_16_record_payment_reduces_balance_builds_v7_child_and_emits_event() {
             interest_portion,
             remaining_balance,
             occurred_at,
-        }] if *family_id == loan.family_id()
+        })] if *family_id == loan.family_id()
             && *loan_id == loan.id()
             && loan_name == loan.name()
             && *payment_id == payment.id()
@@ -844,8 +850,8 @@ fn ln_17_final_payment_transitions_to_paidoff_and_emits_events_in_order() {
     assert!(matches!(
         events.as_slice(),
         [
-            DomainEvent::LoanPaymentRecorded { payment_id, .. },
-            DomainEvent::LoanPaidOff { family_id, loan_id, occurred_at },
+            DomainEvent::Debt(DebtEvent::LoanPaymentRecorded { payment_id, .. }),
+            DomainEvent::Debt(DebtEvent::LoanPaidOff { family_id, loan_id, occurred_at }),
         ] if *payment_id == payment.id()
             && *family_id == loan.family_id()
             && *loan_id == loan.id()
@@ -951,10 +957,10 @@ fn ln_19_payment_rejects_paused_paidoff_and_soft_deleted_loans() {
             None,
             now,
         ),
-        Err(DomainError::LoanNotActive {
+        Err(DomainError::Debt(DebtError::LoanNotActive {
             loan_id: paused.id(),
             status: LoanStatus::Paused,
-        })
+        }))
     );
 
     let mut paid_off = default_b3_loan();
@@ -987,10 +993,10 @@ fn ln_19_payment_rejects_paused_paidoff_and_soft_deleted_loans() {
             None,
             now,
         ),
-        Err(DomainError::LoanNotActive {
+        Err(DomainError::Debt(DebtError::LoanNotActive {
             loan_id: paid_off.id(),
             status: LoanStatus::PaidOff,
-        })
+        }))
     );
 
     let mut deleted = default_b3_loan();
@@ -1009,9 +1015,9 @@ fn ln_19_payment_rejects_paused_paidoff_and_soft_deleted_loans() {
             None,
             now,
         ),
-        Err(DomainError::LoanDeleted {
+        Err(DomainError::Debt(DebtError::LoanDeleted {
             loan_id: deleted.id(),
-        })
+        }))
     );
 }
 
@@ -1225,11 +1231,11 @@ fn ln_50_paid_date_must_lie_between_opened_or_latest_non_reversed_payment_and_to
         let (result, loan_after) = pay(bad_date, latest_non_reversed);
         assert_eq!(
             result,
-            Err(DomainError::InvalidPaymentDate {
+            Err(DomainError::Debt(DebtError::InvalidPaymentDate {
                 paid_date: bad_date,
                 earliest: d(2026, 11, 15),
                 latest: d(2026, 12, 11),
-            })
+            }))
         );
         assert_eq!(loan_after, base_loan);
     }
@@ -1246,7 +1252,7 @@ fn ln_50_paid_date_must_lie_between_opened_or_latest_non_reversed_payment_and_to
             None,
             now
         ),
-        Err(DomainError::LoanNotActive { .. })
+        Err(DomainError::Debt(DebtError::LoanNotActive { .. }))
     ));
     let usd = CurrencyCode::try_new("USD").unwrap();
     let mut loan = base_loan.clone();
@@ -1264,7 +1270,7 @@ fn ln_50_paid_date_must_lie_between_opened_or_latest_non_reversed_payment_and_to
             None,
             now
         ),
-        Err(DomainError::InvalidPaymentDate { .. })
+        Err(DomainError::Debt(DebtError::InvalidPaymentDate { .. }))
     ));
 }
 
@@ -1421,7 +1427,7 @@ fn ln_28_reverse_latest_payment_restores_balance_schedule_and_requires_payment_s
     assert_eq!(p2.reversed_by(), Some(m1.member_id()));
     assert_eq!(
         events,
-        vec![DomainEvent::LoanPaymentReversed {
+        vec![DomainEvent::Debt(DebtEvent::LoanPaymentReversed {
             family_id: loan.family_id(),
             loan_id: loan.id(),
             payment_id: p2.id(),
@@ -1430,7 +1436,7 @@ fn ln_28_reverse_latest_payment_restores_balance_schedule_and_requires_payment_s
             principal_portion: p2.principal_portion().clone(),
             reversed_by: m1.member_id(),
             occurred_at: t_rev,
-        }]
+        })]
     );
 
     // P1 is now the latest non-reversed payment and can be reversed next.
@@ -1487,9 +1493,9 @@ fn ln_29_reverse_rejects_non_latest_and_already_reversed_payments() {
 
     assert_eq!(
         loan.reverse_latest_payment_at(owner, &mut p1, Some(p2.id()), &acct, t_rev),
-        Err(DomainError::PaymentNotLatest {
+        Err(DomainError::Debt(DebtError::PaymentNotLatest {
             payment_id: p1.id()
-        })
+        }))
     );
     assert_eq!(loan.current_balance(), &bal_before);
     assert_eq!(loan.next_payment_date(), date_before);
@@ -1501,9 +1507,9 @@ fn ln_29_reverse_rejects_non_latest_and_already_reversed_payments() {
     let bal_after_p2 = loan.current_balance().clone();
     assert_eq!(
         loan.reverse_latest_payment_at(owner, &mut p2, Some(p1.id()), &acct, t_rev),
-        Err(DomainError::PaymentAlreadyReversed {
+        Err(DomainError::Debt(DebtError::PaymentAlreadyReversed {
             payment_id: p2.id()
-        })
+        }))
     );
     assert_eq!(loan.current_balance(), &bal_after_p2);
 }
@@ -1543,7 +1549,7 @@ fn ln_30_reverse_handles_paid_off_reopen_paused_preserved_and_deleted_rejected()
     assert_eq!(rev_events.len(), 1);
     assert!(matches!(
         rev_events[0],
-        DomainEvent::LoanPaymentReversed { .. }
+        DomainEvent::Debt(DebtEvent::LoanPaymentReversed { .. })
     ));
 
     // Paused loan -> reversal succeeds and status stays Paused.
@@ -1594,9 +1600,9 @@ fn ln_30_reverse_handles_paid_off_reopen_paused_preserved_and_deleted_rejected()
     let p_del_id = p_del.id();
     assert_eq!(
         deleted_loan.reverse_latest_payment_at(owner, &mut p_del, Some(p_del_id), &acct, now),
-        Err(DomainError::LoanDeleted {
+        Err(DomainError::Debt(DebtError::LoanDeleted {
             loan_id: deleted_loan.id(),
-        })
+        }))
     );
 }
 

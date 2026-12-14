@@ -11,9 +11,9 @@ use uuid::Uuid;
 use domain::{
     accounts::AccountKind,
     debt::{
-        AnnualInterestRate, BalanceSource, LinkedCard, Loan, LoanKind, LoanKindName,
-        LoanKindParams, LoanName, LoanStatus, PaymentPurpose, RecordLoanPaymentParams,
-        RegisterLoanParams, UpdateLoanParams, derive_linked_balance,
+        AnnualInterestRate, BalanceSource, DebtError, DebtEvent, LinkedCard, Loan, LoanKind,
+        LoanKindName, LoanKindParams, LoanName, LoanStatus, PaymentPurpose,
+        RecordLoanPaymentParams, RegisterLoanParams, UpdateLoanParams, derive_linked_balance,
     },
     errors::DomainError,
     events::DomainEvent,
@@ -57,9 +57,9 @@ fn ln_22_link_requires_credit_card_kind_active_card_in_loan_currency_and_manage_
             ),
             (
                 debit.clone(),
-                DomainError::AccountNotCreditCard {
+                DomainError::Debt(DebtError::AccountNotCreditCard {
                     account_id: debit.account_id,
-                },
+                }),
             ),
             (
                 mdl,
@@ -86,9 +86,9 @@ fn ln_22_link_requires_credit_card_kind_active_card_in_loan_currency_and_manage_
     let before = personal_loan.clone();
     assert_eq!(
         personal_loan.link_account_at(owner, &personal, &card, now()),
-        Err(DomainError::LoanKindNotLinkable {
+        Err(DomainError::Debt(DebtError::LoanKindNotLinkable {
             loan_kind_id: personal.id(),
-        })
+        }))
     );
     assert_eq!(personal_loan, before);
     let family_id = FamilyId::new_v4();
@@ -102,9 +102,9 @@ fn ln_22_link_requires_credit_card_kind_active_card_in_loan_currency_and_manage_
     let mut custom_loan = registered(family_id, &custom, owner);
     assert_eq!(
         custom_loan.link_account_at(owner, &custom, &card, now()),
-        Err(DomainError::LoanKindNotLinkable {
+        Err(DomainError::Debt(DebtError::LoanKindNotLinkable {
             loan_kind_id: custom.id(),
-        })
+        }))
     );
 
     // (e) soft-deleted loan.
@@ -112,9 +112,9 @@ fn ln_22_link_requires_credit_card_kind_active_card_in_loan_currency_and_manage_
     deleted_loan.soft_delete_at(owner, now()).unwrap();
     assert_eq!(
         deleted_loan.link_account_at(owner, &cc, &card, now()),
-        Err(DomainError::LoanDeleted {
+        Err(DomainError::Debt(DebtError::LoanDeleted {
             loan_id: deleted_loan.id(),
-        })
+        }))
     );
 
     // (f) callers without `ManageLoans`.
@@ -140,7 +140,9 @@ fn ln_22_link_requires_credit_card_kind_active_card_in_loan_currency_and_manage_
     let before = loan.clone();
     assert_eq!(
         loan.link_account_at(owner, &cc, &other, now()),
-        Err(DomainError::LoanAlreadyLinked { loan_id: loan.id() })
+        Err(DomainError::Debt(DebtError::LoanAlreadyLinked {
+            loan_id: loan.id()
+        }))
     );
     assert_eq!(loan, before);
 }
@@ -159,13 +161,17 @@ fn ln_24_linked_loan_locks_kind_rejects_balance_input_and_allows_other_edits() {
     let personal = system_kind("personal_loan", "Personal Loan");
     assert_eq!(
         loan.update_at(edit(owner, None), &personal, now()),
-        Err(DomainError::LinkedLoanKindLocked { loan_id: loan.id() })
+        Err(DomainError::Debt(DebtError::LinkedLoanKindLocked {
+            loan_id: loan.id()
+        }))
     );
     // (b) balance input.
     let balance = PositiveMoney::new(dec!(500.00), currency("EUR")).unwrap();
     assert_eq!(
         loan.update_at(edit(owner, Some(balance)), &cc, now()),
-        Err(DomainError::LinkedLoanBalanceDerived { loan_id: loan.id() })
+        Err(DomainError::Debt(DebtError::LinkedLoanBalanceDerived {
+            loan_id: loan.id()
+        }))
     );
     assert_eq!(loan, before);
 
@@ -218,9 +224,9 @@ fn ln_25_linked_balance_is_max_zero_of_negated_card_balance_and_never_pays_off()
     let mut manual = manual_loan(&cc, owner);
     assert_eq!(
         manual.apply_linked_card_balance(&signed(dec!(-10.00))),
-        Err(DomainError::LoanNotLinked {
+        Err(DomainError::Debt(DebtError::LoanNotLinked {
             loan_id: manual.id(),
-        })
+        }))
     );
 }
 
@@ -258,11 +264,11 @@ fn ln_26_linked_payment_is_principal_only_into_the_card_without_overpayment_or_p
     assert_eq!(events.len(), 1);
     assert!(matches!(
         &events[0],
-        DomainEvent::LoanPaymentRecorded {
+        DomainEvent::Debt(DebtEvent::LoanPaymentRecorded {
             source_account_id,
             destination_account_id: Some(dest),
             ..
-        } if *source_account_id == payer.account_id && *dest == card.account_id
+        }) if *source_account_id == payer.account_id && *dest == card.account_id
     ));
 
     // (b) 500 of 300: no overpayment check, floors at zero, never PaidOff.
@@ -281,7 +287,7 @@ fn ln_26_linked_payment_is_principal_only_into_the_card_without_overpayment_or_p
     assert!(
         !events_b
             .iter()
-            .any(|e| matches!(e, DomainEvent::LoanPaidOff { .. }))
+            .any(|e| matches!(e, DomainEvent::Debt(DebtEvent::LoanPaidOff { .. })))
     );
 
     // (c) interest portion.
@@ -294,7 +300,7 @@ fn ln_26_linked_payment_is_principal_only_into_the_card_without_overpayment_or_p
             None,
             now(),
         ),
-        Err(DomainError::InvalidPaymentSplit { .. })
+        Err(DomainError::Debt(DebtError::InvalidPaymentSplit { .. }))
     ));
     // (d) payer is the linked card.
     assert_eq!(
@@ -305,9 +311,9 @@ fn ln_26_linked_payment_is_principal_only_into_the_card_without_overpayment_or_p
             None,
             now(),
         ),
-        Err(DomainError::PayerIsLinkedAccount {
+        Err(DomainError::Debt(DebtError::PayerIsLinkedAccount {
             account_id: card.account_id,
-        })
+        }))
     );
     // (e) card soft-deleted.
     let deleted = LinkedCard {
@@ -425,7 +431,9 @@ fn ln_27_unlink_freezes_derived_balance_and_blocks_reversal_of_linked_payments()
     // Later card spending cannot reach an unlinked loan.
     assert_eq!(
         loan.apply_linked_card_balance(&signed(dec!(-900.00))),
-        Err(DomainError::LoanNotLinked { loan_id: loan.id() })
+        Err(DomainError::Debt(DebtError::LoanNotLinked {
+            loan_id: loan.id()
+        }))
     );
     assert_eq!(loan.current_balance(), &frozen);
 
@@ -433,14 +441,18 @@ fn ln_27_unlink_freezes_derived_balance_and_blocks_reversal_of_linked_payments()
     let payment_id = payment.id();
     assert_eq!(
         loan.reverse_latest_payment_at(owner, &mut payment, Some(payment_id), &payer, now()),
-        Err(DomainError::LinkedPaymentNotReversible { payment_id })
+        Err(DomainError::Debt(DebtError::LinkedPaymentNotReversible {
+            payment_id
+        }))
     );
     assert_eq!(loan, before);
     assert!(!payment.is_reversed());
 
     assert_eq!(
         loan.unlink_account_at(owner, frozen, now()),
-        Err(DomainError::LoanNotLinked { loan_id: loan.id() })
+        Err(DomainError::Debt(DebtError::LoanNotLinked {
+            loan_id: loan.id()
+        }))
     );
 }
 
@@ -461,7 +473,10 @@ fn ln_57_register_linked_starts_at_zero_derived_balance_and_emits_only_registere
     assert_eq!(loan.principal().amount(), dec!(5000.00));
     assert_eq!(loan.status(), LoanStatus::Active);
     assert_eq!(events.len(), 1);
-    assert!(matches!(&events[0], DomainEvent::LoanRegistered { .. }));
+    assert!(matches!(
+        &events[0],
+        DomainEvent::Debt(DebtEvent::LoanRegistered { .. })
+    ));
 
     // (b) a balance input.
     let balance = PositiveMoney::new(dec!(300.00), currency("EUR")).unwrap();
@@ -472,24 +487,26 @@ fn ln_57_register_linked_starts_at_zero_derived_balance_and_emits_only_registere
             &card,
             now()
         ),
-        Err(DomainError::LinkedLoanBalanceDerived { .. })
+        Err(DomainError::Debt(
+            DebtError::LinkedLoanBalanceDerived { .. }
+        ))
     ));
     // (d) a debit card, and a kind that is not `credit_card`.
     let debit = card_account(AccountKind::DebitCard, "EUR");
     assert_eq!(
         Loan::register_linked_at(card_params(family_id, owner, None), &cc, &debit, now())
             .map(|_| ()),
-        Err(DomainError::AccountNotCreditCard {
+        Err(DomainError::Debt(DebtError::AccountNotCreditCard {
             account_id: debit.account_id,
-        })
+        }))
     );
     let personal = system_kind("personal_loan", "Personal Loan");
     assert_eq!(
         Loan::register_linked_at(card_params(family_id, owner, None), &personal, &card, now())
             .map(|_| ()),
-        Err(DomainError::LoanKindNotLinkable {
+        Err(DomainError::Debt(DebtError::LoanKindNotLinkable {
             loan_kind_id: personal.id(),
-        })
+        }))
     );
     // A manual registration still requires the balance.
     assert!(matches!(

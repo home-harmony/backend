@@ -10,6 +10,7 @@ use serde_json::json;
 use domain::{
     errors::DomainError,
     events::DomainEvent,
+    family::FamilyEvent,
     shared_kernel::{FamilyId, MemberId},
 };
 use infrastructure::events::consumer::{EventHandler, batch_response, consume_batch};
@@ -38,7 +39,7 @@ impl FakeHandler {
 
 impl EventHandler for FakeHandler {
     async fn handle(&self, event: &DomainEvent) -> Result<(), DomainError> {
-        let DomainEvent::MemberRemoved { family_id, .. } = event else {
+        let DomainEvent::Family(FamilyEvent::MemberRemoved { family_id, .. }) = event else {
             return Ok(());
         };
         if let Ok(mut seen) = self.seen.lock() {
@@ -54,12 +55,12 @@ impl EventHandler for FakeHandler {
 }
 
 fn event_for(family_id: FamilyId) -> DomainEvent {
-    DomainEvent::MemberRemoved {
+    DomainEvent::Family(FamilyEvent::MemberRemoved {
         family_id,
         member_id: MemberId::new_v4(),
         removed_by: MemberId::new_v4(),
         occurred_at: DateTime::<Utc>::UNIX_EPOCH,
-    }
+    })
 }
 
 fn record(message_id: &str, event: &DomainEvent) -> SqsMessage {

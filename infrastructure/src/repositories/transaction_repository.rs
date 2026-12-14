@@ -13,11 +13,12 @@ use domain::{
     errors::DomainError,
     events::DomainEvent,
     ledger::{
-        AccountAccess, AccountAccessReader, AmendOutcome, AmendedPair, Category, ListedTransaction,
-        MutationTargetState, RecordOutcome, RecordTransactionContext, ReverseLoanPaymentOutcome,
-        Tag, Transaction, TransactionDescription, TransactionIdempotencyPayload, TransactionKind,
-        TransactionListFilter, TransactionParams, TransactionRepository,
-        derive_loan_payment_idempotency_key, derive_reversal_idempotency_key,
+        AccountAccess, AccountAccessReader, AmendOutcome, AmendedPair, Category, LedgerError,
+        ListedTransaction, MutationTargetState, RecordOutcome, RecordTransactionContext,
+        ReverseLoanPaymentOutcome, Tag, Transaction, TransactionDescription,
+        TransactionIdempotencyPayload, TransactionKind, TransactionListFilter, TransactionParams,
+        TransactionRepository, derive_loan_payment_idempotency_key,
+        derive_reversal_idempotency_key,
     },
     shared_kernel::{
         AccountId, CategoryId, CurrencyCode, FamilyId, LoanPaymentId, MemberId, PositiveMoney,
@@ -931,9 +932,9 @@ async fn lock_target_transaction(
         .bind(target_id.into_inner())
         .fetch_optional(conn)
         .await?
-        .ok_or(DomainError::TransactionNotFound {
+        .ok_or(DomainError::Ledger(LedgerError::TransactionNotFound {
             transaction_id: target_id,
-        })?;
+        }))?;
     Ok(reconstitute_transaction(row)?)
 }
 
@@ -964,9 +965,11 @@ async fn update_transaction_deleted_at(
         .execute(conn)
         .await?;
     if result.rows_affected() != 1 {
-        return Err(TxFailure::Domain(DomainError::TransactionDeleted {
-            transaction_id: target_id,
-        }));
+        return Err(TxFailure::Domain(DomainError::Ledger(
+            LedgerError::TransactionDeleted {
+                transaction_id: target_id,
+            },
+        )));
     }
     Ok(())
 }

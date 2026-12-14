@@ -10,7 +10,10 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::value_objects::{CategoryIcon, CategoryKind, CategoryName};
+use super::{
+    errors::LedgerError,
+    value_objects::{CategoryIcon, CategoryKind, CategoryName},
+};
 use crate::{
     errors::DomainError,
     events::DomainEvent,
@@ -181,9 +184,11 @@ impl Category {
 
     fn ensure_custom(&self) -> Result<(), DomainError> {
         if self.is_system() {
-            return Err(DomainError::CannotModifySystemCategory {
-                category_id: self.id,
-            });
+            return Err(DomainError::Ledger(
+                LedgerError::CannotModifySystemCategory {
+                    category_id: self.id,
+                },
+            ));
         }
         Ok(())
     }

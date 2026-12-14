@@ -1,12 +1,12 @@
-//! Blind static-table conformance tests for `backend/specs/domain/family-rbac.md` (`FM-01`..`FM-34`).
+//! Blind static-table conformance tests for `backend/specs/domain/family-rbac.md` (`FM-01`..`FM-43`).
 
 use chrono::{DateTime, Duration, Utc};
 
 use domain::errors::DomainError;
 use domain::events::DomainEvent;
 use domain::family::{
-    Family, FamilyMember, FamilyName, FamilyParams, InviteToken, InviteTtl, MemberDisplayName,
-    Relationship,
+    Family, FamilyError, FamilyEvent, FamilyMember, FamilyName, FamilyParams, InviteToken,
+    InviteTtl, MemberDisplayName, Relationship,
 };
 use domain::shared_kernel::{
     CurrencyCode, FamilyActor, FamilyMemberCapability, GuestPermission, InviteTokenId, MemberId,
@@ -602,7 +602,9 @@ fn create_test_family(owner_user_id: UserId) -> Result<(Family, MemberId), Domai
 
 /// The raw bearer secret of an invite created in this test (never absent for a fresh invite).
 fn raw_token(invite: &InviteToken) -> Result<InviteTokenId, DomainError> {
-    invite.token().ok_or(DomainError::InviteTokenNotFound)
+    invite
+        .token()
+        .ok_or(DomainError::Family(FamilyError::InviteTokenNotFound))
 }
 
 fn add_fixture_member(
@@ -714,9 +716,9 @@ fn assert_existing_active_rejected(
         .family
         .accept_invite_at(raw_token(&token)?, fx.member_user_id, name, now)
         .err();
-    let expected = Some(DomainError::MemberAlreadyExists {
+    let expected = Some(DomainError::Family(FamilyError::MemberAlreadyExists {
         user_id: fx.member_user_id,
-    });
+    }));
     assert_eq!(err, expected, "{id}");
     let stored = fx
         .family
@@ -753,7 +755,10 @@ fn assert_reactivated(
     assert_eq!(member.relationship(), Some(&rel), "{id}");
     assert_eq!(member.permissions(), perms, "{id}");
     assert!(
-        matches!(events.as_slice(), [DomainEvent::MemberJoined { .. }]),
+        matches!(
+            events.as_slice(),
+            [DomainEvent::Family(FamilyEvent::MemberJoined { .. })]
+        ),
         "{id}"
     );
     Ok(())
@@ -781,7 +786,7 @@ fn assert_dedup_role_change(
     assert!(
         matches!(
             events.as_slice(),
-            [DomainEvent::MemberRoleChanged { new_role: Role::Guest, permissions, .. }]
+            [DomainEvent::Family(FamilyEvent::MemberRoleChanged { new_role: Role::Guest, permissions, .. })]
                 if permissions == &[GuestPermission::ViewBudget]
         ),
         "{id}"
@@ -806,14 +811,38 @@ fn assert_error_rule_case(
 ) -> Result<(), DomainError> {
     let err = execute_error_action(case, fx, now)?;
     match (case.expected, err) {
-        (FamilyRuleExpected::ErrFamilyDeleted, Some(DomainError::FamilyDeleted))
-        | (FamilyRuleExpected::ErrTokenExpired, Some(DomainError::TokenExpired))
-        | (FamilyRuleExpected::ErrInviteTokenNotFound, Some(DomainError::InviteTokenNotFound))
-        | (FamilyRuleExpected::ErrTokenAlreadyUsed, Some(DomainError::TokenAlreadyUsed))
-        | (FamilyRuleExpected::ErrCannotRemoveOwner, Some(DomainError::CannotRemoveOwner))
-        | (FamilyRuleExpected::ErrDuplicateOwner, Some(DomainError::DuplicateOwner))
-        | (FamilyRuleExpected::ErrUserNotInFamily, Some(DomainError::UserNotInFamily { .. }))
-        | (FamilyRuleExpected::ErrMemberNotFound, Some(DomainError::MemberNotFound { .. }))
+        (
+            FamilyRuleExpected::ErrFamilyDeleted,
+            Some(DomainError::Family(FamilyError::FamilyDeleted)),
+        )
+        | (
+            FamilyRuleExpected::ErrTokenExpired,
+            Some(DomainError::Family(FamilyError::TokenExpired)),
+        )
+        | (
+            FamilyRuleExpected::ErrInviteTokenNotFound,
+            Some(DomainError::Family(FamilyError::InviteTokenNotFound)),
+        )
+        | (
+            FamilyRuleExpected::ErrTokenAlreadyUsed,
+            Some(DomainError::Family(FamilyError::TokenAlreadyUsed)),
+        )
+        | (
+            FamilyRuleExpected::ErrCannotRemoveOwner,
+            Some(DomainError::Family(FamilyError::CannotRemoveOwner)),
+        )
+        | (
+            FamilyRuleExpected::ErrDuplicateOwner,
+            Some(DomainError::Family(FamilyError::DuplicateOwner)),
+        )
+        | (
+            FamilyRuleExpected::ErrUserNotInFamily,
+            Some(DomainError::Family(FamilyError::UserNotInFamily { .. })),
+        )
+        | (
+            FamilyRuleExpected::ErrMemberNotFound,
+            Some(DomainError::Family(FamilyError::MemberNotFound { .. })),
+        )
         | (
             FamilyRuleExpected::ErrInvariantViolation,
             Some(DomainError::InvariantViolation { .. }),
@@ -1045,13 +1074,13 @@ fn fm_30_create_invite_populates_hash_and_emits_hashed_event() {
     assert_eq!(invite.token_hash(), &expected_hash);
     assert_eq!(events.len(), 1);
     match &events[0] {
-        DomainEvent::MemberInvited {
+        DomainEvent::Family(FamilyEvent::MemberInvited {
             invite_id,
             invite_token_hash,
             role,
             permissions,
             ..
-        } => {
+        }) => {
             assert_eq!(*invite_id, invite.id());
             assert_eq!(invite_token_hash, &expected_hash);
             assert_eq!(*role, Role::Guest);
@@ -1093,7 +1122,7 @@ fn fm_31_reconstituted_hashed_invite_verifies_presented_token() {
     let err = fam
         .accept_invite_at(InviteTokenId::new_v4(), UserId::new_v4(), bob.clone(), now)
         .unwrap_err();
-    assert_eq!(err, DomainError::InviteTokenNotFound);
+    assert_eq!(err, DomainError::Family(FamilyError::InviteTokenNotFound));
 
     let (member, events) = fam
         .accept_invite_at(presented, UserId::new_v4(), bob, now)
@@ -1102,7 +1131,7 @@ fn fm_31_reconstituted_hashed_invite_verifies_presented_token() {
     assert!(fam.invite_tokens().iter().all(InviteToken::is_used));
     assert!(matches!(
         events.as_slice(),
-        [DomainEvent::MemberJoined { .. }]
+        [DomainEvent::Family(FamilyEvent::MemberJoined { .. })]
     ));
 }
 
@@ -1177,4 +1206,183 @@ fn fm_34_manage_loans_implies_debt_read_access_and_guest_view_loans_is_read_only
     }
     assert!(Role::Guest.can_access_debt_features(view_only));
     assert!(!Role::Guest.can(view_only, FamilyMemberCapability::ManageLoans));
+}
+
+// ─── Sprint 6 capabilities (`FM-35`..`FM-43`, `S6-P0-12`) ─────────────────────
+
+const ALL_TEN_PERMS: &[GuestPermission] = &[
+    GuestPermission::RecordOwnTransactions,
+    GuestPermission::RecordAnyTransaction,
+    GuestPermission::ViewAllTransactions,
+    GuestPermission::ViewAllAccounts,
+    GuestPermission::ManageOwnAccounts,
+    GuestPermission::ViewLoans,
+    GuestPermission::ViewBudget,
+    GuestPermission::ViewReports,
+    GuestPermission::ViewRecurring,
+    GuestPermission::ViewGoals,
+];
+
+/// Asserts `Role::can` and `FamilyActor::require` agree with `expected` for one case.
+fn assert_capability(
+    id: &str,
+    role: Role,
+    custom: &[GuestPermission],
+    cap: FamilyMemberCapability,
+    expected: bool,
+) {
+    assert_eq!(
+        role.can(custom, cap),
+        expected,
+        "{id}: can {role:?} {custom:?} {cap:?}"
+    );
+    let expected_result = if expected {
+        Ok(())
+    } else {
+        Err(DomainError::InsufficientRole { role })
+    };
+    assert_eq!(
+        FamilyActor::new(MemberId::new_v4(), role, custom).require(cap),
+        expected_result,
+        "{id}: require {role:?} {custom:?} {cap:?}"
+    );
+}
+
+#[test]
+fn fm_35_view_recurring_owner_member_and_granted_guest() {
+    let cap = FamilyMemberCapability::ViewRecurring;
+    let view: &[GuestPermission] = &[GuestPermission::ViewRecurring];
+    assert_capability("FM-35 (a)", Role::Owner, &[], cap, true);
+    assert_capability("FM-35 (b)", Role::Member, &[], cap, true);
+    assert_capability("FM-35 (c)", Role::Child, view, cap, false);
+    assert_capability("FM-35 (d)", Role::Guest, &[], cap, false);
+    assert_capability("FM-35 (e)", Role::Guest, view, cap, true);
+}
+
+#[test]
+fn fm_36_manage_recurring_is_owner_and_member_only() {
+    let cap = FamilyMemberCapability::ManageRecurring;
+    assert_capability("FM-36 (a)", Role::Owner, &[], cap, true);
+    assert_capability("FM-36 (b)", Role::Member, &[], cap, true);
+    assert_capability("FM-36 (c)", Role::Child, &[], cap, false);
+    assert_capability("FM-36 (d)", Role::Guest, ALL_TEN_PERMS, cap, false);
+}
+
+#[test]
+fn fm_37_manage_budget_is_owner_only() {
+    let cap = FamilyMemberCapability::ManageBudget;
+    assert_capability("FM-37 (a)", Role::Owner, &[], cap, true);
+    assert_capability("FM-37 (b)", Role::Member, &[], cap, false);
+    assert_capability("FM-37 (c)", Role::Child, &[], cap, false);
+    assert_capability("FM-37 (d)", Role::Guest, ALL_TEN_PERMS, cap, false);
+}
+
+#[test]
+fn fm_38_view_goals_owner_member_child_and_granted_guest() {
+    let cap = FamilyMemberCapability::ViewGoals;
+    assert_capability("FM-38 (a)", Role::Owner, &[], cap, true);
+    assert_capability("FM-38 (b)", Role::Member, &[], cap, true);
+    assert_capability("FM-38 (c)", Role::Child, &[], cap, true);
+    assert_capability("FM-38 (d)", Role::Guest, &[], cap, false);
+    assert_capability(
+        "FM-38 (e)",
+        Role::Guest,
+        &[GuestPermission::ViewGoals],
+        cap,
+        true,
+    );
+}
+
+#[test]
+fn fm_39_manage_goals_is_owner_and_member_only() {
+    let cap = FamilyMemberCapability::ManageGoals;
+    assert_capability("FM-39 (a)", Role::Owner, &[], cap, true);
+    assert_capability("FM-39 (b)", Role::Member, &[], cap, true);
+    assert_capability("FM-39 (c)", Role::Child, &[], cap, false);
+    assert_capability("FM-39 (d)", Role::Guest, ALL_TEN_PERMS, cap, false);
+}
+
+#[test]
+fn fm_40_contribute_to_goal_owner_member_child_not_guest() {
+    let cap = FamilyMemberCapability::ContributeToGoal;
+    assert_capability("FM-40 (a)", Role::Owner, &[], cap, true);
+    assert_capability("FM-40 (b)", Role::Member, &[], cap, true);
+    assert_capability("FM-40 (c)", Role::Child, &[], cap, true);
+    assert_capability("FM-40 (d)", Role::Guest, ALL_TEN_PERMS, cap, false);
+}
+
+#[test]
+fn fm_41_guest_permission_set_has_ten_flags_with_new_view_flags() {
+    let all = GuestPermission::all();
+    assert_eq!(all.len(), 10);
+    for flag in ALL_TEN_PERMS {
+        assert!(all.contains(flag), "{flag:?} missing from all()");
+    }
+    for (flag, wire, cap) in [
+        (
+            GuestPermission::ViewRecurring,
+            "\"view_recurring\"",
+            FamilyMemberCapability::ViewRecurring,
+        ),
+        (
+            GuestPermission::ViewGoals,
+            "\"view_goals\"",
+            FamilyMemberCapability::ViewGoals,
+        ),
+    ] {
+        assert_eq!(serde_json::to_string(&flag).ok().as_deref(), Some(wire));
+        assert_eq!(
+            serde_json::from_str::<GuestPermission>(wire).ok(),
+            Some(flag)
+        );
+        assert_eq!(flag.into_capability(), cap);
+    }
+}
+
+#[test]
+fn fm_42_role_locked_sprint_6_capabilities_are_not_guest_permissions() {
+    for wire in [
+        "\"manage_recurring\"",
+        "\"manage_budget\"",
+        "\"manage_goals\"",
+        "\"contribute_to_goal\"",
+    ] {
+        assert!(
+            serde_json::from_str::<GuestPermission>(wire).is_err(),
+            "{wire} must not deserialize as a GuestPermission"
+        );
+    }
+}
+
+#[test]
+fn fm_43_view_budget_unchanged_and_new_view_flags_independent() {
+    use FamilyMemberCapability::{ViewBudget, ViewGoals, ViewRecurring};
+    let budget_only: &[GuestPermission] = &[GuestPermission::ViewBudget];
+    let new_flags: &[GuestPermission] =
+        &[GuestPermission::ViewRecurring, GuestPermission::ViewGoals];
+    for (id, role, custom, expected) in [
+        ("FM-43 (a)", Role::Owner, &[] as &[GuestPermission], true),
+        ("FM-43 (b)", Role::Member, &[], true),
+        ("FM-43 (c)", Role::Child, &[], false),
+        ("FM-43 (d)", Role::Guest, budget_only, true),
+        ("FM-43 (e)", Role::Guest, new_flags, false),
+    ] {
+        assert_eq!(role.can(custom, ViewBudget), expected, "{id}: ViewBudget");
+    }
+    assert!(
+        !Role::Guest.can(budget_only, ViewRecurring),
+        "FM-43 (d): ViewRecurring"
+    );
+    assert!(
+        !Role::Guest.can(budget_only, ViewGoals),
+        "FM-43 (d): ViewGoals"
+    );
+    assert!(
+        Role::Guest.can(new_flags, ViewRecurring),
+        "FM-43 (e): ViewRecurring"
+    );
+    assert!(
+        Role::Guest.can(new_flags, ViewGoals),
+        "FM-43 (e): ViewGoals"
+    );
 }

@@ -3,6 +3,8 @@
 //! Dependency rule (`ADR-0023`): `debt` may import `shared_kernel`, `accounts`, and `ledger`;
 //! `debt::repayment` may import only `shared_kernel`.
 
+pub mod errors;
+pub mod events;
 pub mod loan;
 pub mod loan_kind;
 pub mod loan_payment;
@@ -11,6 +13,8 @@ pub mod repayment;
 pub mod repayment_plan;
 pub mod value_objects;
 
+pub use errors::{DebtError, compute_monthly_interest};
+pub use events::DebtEvent;
 pub use loan::{
     BalanceSource, LINKABLE_LOAN_KIND_CODE, LinkedCard, Loan, LoanParams, RegisterLoanParams,
     UpdateLoanParams, derive_linked_balance,
@@ -21,15 +25,15 @@ pub use loan_payment::{
     PaymentPurpose, RecordLoanPaymentParams, SuggestedPaymentSplit,
 };
 pub use ports::{
-    LedgerSweepClaim, LinkedAccountBalanceReader, LinkedObligationsReader, LoanKindRepository,
-    LoanPaymentListFilter, LoanRepository, LoanWithKind, PendingLedgerizationPayment,
-    RecordLoanPaymentOutcome, RepaymentPlanRepository, ZeroLinkedObligationsReader,
-    apply_linked_balances,
+    CurrencyPair, LedgerSweepClaim, LinkedAccountBalanceReader, LinkedObligationsReader,
+    LoanKindRepository, LoanPaymentListFilter, LoanRepository, LoanWithKind,
+    PendingLedgerizationPayment, RecordLoanPaymentOutcome, RepaymentPlanRepository, SurplusReader,
+    SurplusSource, SurplusView, ZeroLinkedObligationsReader, apply_linked_balances,
 };
 pub use repayment::{
     ExcludedLoan, LoanMonthEntry, LoanPayoffSummary, MAX_HORIZON_MONTHS, MonthlyProjection,
-    PlanExchangeRate, PlanLoanInput, PlanLoanStatus, PlanResult, PlanSummary,
-    RepaymentPlanCalculator, RepaymentPlanInput, Strategy, compute_monthly_interest,
+    PlanExchangeRate, PlanLoanInput, PlanLoanStatus, PlanResult, PlanSummary, RepaymentError,
+    RepaymentPlanCalculator, RepaymentPlanInput, Strategy,
 };
 pub use repayment_plan::{
     PortfolioHash, PortfolioHashInput, PortfolioLoan, RepaymentPlan, RepaymentPlanParams,

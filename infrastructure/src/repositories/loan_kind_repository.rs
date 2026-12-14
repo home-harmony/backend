@@ -6,7 +6,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use domain::{
-    debt::{LoanKind, LoanKindName, LoanKindParams, LoanKindRepository},
+    debt::{DebtError, LoanKind, LoanKindName, LoanKindParams, LoanKindRepository},
     errors::DomainError,
     events::DomainEvent,
     shared_kernel::{FamilyId, LoanKindId, Updated},
@@ -137,9 +137,9 @@ impl LoanKindRepository for DsqlLoanKindRepository {
 
     async fn insert_new(&self, loan_kind: &LoanKind) -> Result<(), DomainError> {
         if loan_kind.is_system() {
-            return Err(DomainError::CannotModifySystemLoanKind {
+            return Err(DomainError::Debt(DebtError::CannotModifySystemLoanKind {
                 loan_kind_id: loan_kind.id(),
-            });
+            }));
         }
 
         retry_on_occ(&self.occ_config, || attempt_insert(&self.pool, loan_kind))
@@ -212,9 +212,11 @@ async fn insert_loan_kind_row(
     loan_kind: &LoanKind,
 ) -> Result<(), TxFailure> {
     let Some(family_id) = loan_kind.family_id() else {
-        return Err(TxFailure::Domain(DomainError::CannotModifySystemLoanKind {
-            loan_kind_id: loan_kind.id(),
-        }));
+        return Err(TxFailure::Domain(DomainError::Debt(
+            DebtError::CannotModifySystemLoanKind {
+                loan_kind_id: loan_kind.id(),
+            },
+        )));
     };
 
     sqlx::query(
@@ -259,13 +261,17 @@ where
 {
     let row = fetch_loan_kind_row_for_update(conn, family_id, loan_kind_id)
         .await?
-        .ok_or(DomainError::LoanKindNotFound { loan_kind_id })?;
+        .ok_or(DomainError::Debt(DebtError::LoanKindNotFound {
+            loan_kind_id,
+        }))?;
     let mut loan_kind = reconstitute_loan_kind(row)?;
     let (value, events) = op(&mut loan_kind)?;
     if loan_kind.is_system() {
-        return Err(TxFailure::Domain(DomainError::CannotModifySystemLoanKind {
-            loan_kind_id: loan_kind.id(),
-        }));
+        return Err(TxFailure::Domain(DomainError::Debt(
+            DebtError::CannotModifySystemLoanKind {
+                loan_kind_id: loan_kind.id(),
+            },
+        )));
     }
     update_loan_kind_row(conn, family_id, &loan_kind).await?;
     Ok(Updated { value, events })

@@ -21,7 +21,7 @@ use common::{
     test_app_with_ledger,
 };
 use domain::{
-    accounts::{AccountKind, RebuildScope},
+    accounts::{AccountKind, AccountsError, AccountsEvent, RebuildScope},
     errors::DomainError,
     events::DomainEvent,
     shared_kernel::{AccountId, MemberId, YearMonth},
@@ -87,14 +87,14 @@ async fn post_accounts_registers_credit_card_with_negative_balance_and_emits_eve
     let expected_id: AccountId = body["id"].as_str().unwrap().parse().unwrap();
     assert!(matches!(
         &events[0],
-        DomainEvent::AccountRegistered {
+        DomainEvent::Accounts(AccountsEvent::AccountRegistered {
             family_id,
             account_id,
             owner_member_id,
             kind: AccountKind::CreditCard,
             currency,
             ..
-        } if *family_id == fx.family_id
+        }) if *family_id == fx.family_id
             && *account_id == expected_id
             && *owner_member_id == fx.member.member_id
             && currency.as_str() == "USD"
@@ -1795,7 +1795,7 @@ async fn snapshot_service_computes_persists_idempotently_and_emits_events_for_ac
     assert_eq!(events.len(), 2);
     assert!(events.iter().all(|e| matches!(
         e,
-        DomainEvent::AccountBalanceSnapshotted { family_id, year_month, .. }
+        DomainEvent::Accounts(AccountsEvent::AccountBalanceSnapshotted { family_id, year_month, .. })
             if *family_id == fx.family_id && *year_month == oct
     )));
 
@@ -1816,7 +1816,7 @@ async fn snapshot_service_computes_persists_idempotently_and_emits_events_for_ac
     assert_eq!(recomputed[0].closing_balance().amount(), dec!(800.00));
     assert!(matches!(
         spy.events().await.last(),
-        Some(DomainEvent::AccountBalanceSnapshotted { snapshot_id, .. }) if *snapshot_id == s1.id()
+        Some(DomainEvent::Accounts(AccountsEvent::AccountBalanceSnapshotted { snapshot_id, .. })) if *snapshot_id == s1.id()
     ));
     assert_eq!(snapshot_repo.all_snapshots().await.len(), 2);
 
@@ -1851,9 +1851,9 @@ async fn snapshot_service_computes_persists_idempotently_and_emits_events_for_ac
     .unwrap_err();
     assert_eq!(
         err,
-        DomainError::MonthNotClosed {
+        DomainError::Accounts(AccountsError::MonthNotClosed {
             year_month: dec_2026
-        }
+        })
     );
     assert_eq!(snapshot_repo.all_snapshots().await.len(), 3);
 

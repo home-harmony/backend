@@ -22,7 +22,7 @@ use common::{
 use domain::{
     accounts::AccountKind,
     events::DomainEvent,
-    ledger::{CategoryKind, Transaction, TransactionKind, TransactionParams},
+    ledger::{CategoryKind, LedgerEvent, Transaction, TransactionKind, TransactionParams},
     shared_kernel::{
         AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, MemberId, PositiveMoney,
         SignedMoney, TransactionId,
@@ -690,12 +690,12 @@ async fn post_transactions_records_income_expense_transfer_and_cash_withdrawal()
     assert_eq!(events.len(), 5);
     assert!(matches!(
         &events[0],
-        DomainEvent::TransactionRecorded {
+        DomainEvent::Ledger(LedgerEvent::TransactionRecorded {
             family_id,
             transaction_id,
             kind: TransactionKind::Income,
             ..
-        } if *family_id == fx.family_id && *transaction_id == tx_id
+        }) if *family_id == fx.family_id && *transaction_id == tx_id
     ));
 }
 
@@ -2702,25 +2702,25 @@ async fn post_amend_single_currency_preserves_original_emits_pair_and_updates_au
     assert_eq!(events.len(), 2);
     assert!(matches!(
         &events[0],
-        DomainEvent::TransactionReversed {
+        DomainEvent::Ledger(LedgerEvent::TransactionReversed {
             family_id,
             amendment_of_id,
             reversal_transaction_id,
             corrected_transaction_id,
             ..
-        } if *family_id == fx.family_id
+        }) if *family_id == fx.family_id
             && *amendment_of_id == original.id()
             && *reversal_transaction_id == rev_id
             && *corrected_transaction_id == cor_id
     ));
     assert!(matches!(
         &events[1],
-        DomainEvent::TransactionRecorded {
+        DomainEvent::Ledger(LedgerEvent::TransactionRecorded {
             family_id,
             transaction_id,
             kind: TransactionKind::Expense,
             ..
-        } if *family_id == fx.family_id && *transaction_id == cor_id
+        }) if *family_id == fx.family_id && *transaction_id == cor_id
     ));
 
     // Default GET /transactions hides original & reversal, showing only corrected
@@ -3592,14 +3592,14 @@ async fn delete_transaction_soft_deletes_emits_event_and_enforces_guards_and_rba
     assert_eq!(events.len(), 1);
     assert!(matches!(
         &events[0],
-        DomainEvent::TransactionDeleted {
+        DomainEvent::Ledger(LedgerEvent::TransactionDeleted {
             family_id,
             transaction_id,
             source_account_id,
             destination_account_id,
             deleted_by,
             ..
-        } if *family_id == fx.family_id
+        }) if *family_id == fx.family_id
             && *transaction_id == tx_to_delete.id()
             && *source_account_id == Some(owner_acc.account_id)
             && destination_account_id.is_none()

@@ -18,7 +18,9 @@ use domain::{
     },
     errors::DomainError,
     events::DomainEvent,
-    family::{Family, FamilyName, FamilyRepository, InviteTtl, MemberDisplayName, TokenScope},
+    family::{
+        Family, FamilyError, FamilyName, FamilyRepository, InviteTtl, MemberDisplayName, TokenScope,
+    },
     shared_kernel::{
         AccountId, CurrencyCode, FamilyActor, FamilyId, HexColor, MemberId, PositiveMoney, Role,
         SignedMoney, UserId,
@@ -190,9 +192,9 @@ async fn insert_new_rejects_soft_deleted_and_unknown_owner_member_with_member_no
         .expect_err("soft-deleted owner must be rejected");
     assert_eq!(
         removed_err,
-        DomainError::MemberNotFound {
+        DomainError::Family(FamilyError::MemberNotFound {
             member_id: fixture.member_id
-        }
+        })
     );
 
     let unknown_id = MemberId::new_v4();
@@ -203,9 +205,9 @@ async fn insert_new_rejects_soft_deleted_and_unknown_owner_member_with_member_no
         .expect_err("unknown owner must be rejected");
     assert_eq!(
         unknown_err,
-        DomainError::MemberNotFound {
+        DomainError::Family(FamilyError::MemberNotFound {
             member_id: unknown_id
-        }
+        })
     );
     assert!(
         acct_repo

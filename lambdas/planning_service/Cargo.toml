@@ -1,0 +1,27 @@
+[package]
+name = "planning_service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FamilyLedger — Savings Goals HTTP Lambda service (Sprint 6; B0 skeleton: routes answer 501)."
+
+[[bin]]
+name = "planning_service"
+path = "src/main.rs"
+
+[dependencies]
+api = { path = "../../api" }
+infrastructure = { path = "../../infrastructure" }
+
+# ── HTTP / Lambda ──────────────────────────────────────────────────────────────
+lambda_http = { workspace = true }
+tower = { workspace = true }
+
+# ── Async runtime ──────────────────────────────────────────────────────────────
+tokio = { workspace = true }
+
+# ── Observability ──────────────────────────────────────────────────────────────
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true

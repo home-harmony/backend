@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use domain::{
     events::DomainEvent,
-    family::FamilyRepository,
+    family::{FamilyEvent, FamilyRepository},
     shared_kernel::{FamilyId, Role, UserId},
 };
 use family_service::{AppState, build_router};
@@ -51,8 +51,14 @@ async fn post_families_creates_family_persists_owner_and_publishes_events() -> R
 
     let events = spy.events().await;
     assert_eq!(events.len(), 2);
-    assert!(matches!(events[0], DomainEvent::FamilyCreated { .. }));
-    assert!(matches!(events[1], DomainEvent::MemberJoined { .. }));
+    assert!(matches!(
+        events[0],
+        DomainEvent::Family(FamilyEvent::FamilyCreated { .. })
+    ));
+    assert!(matches!(
+        events[1],
+        DomainEvent::Family(FamilyEvent::MemberJoined { .. })
+    ));
     Ok(())
 }
 

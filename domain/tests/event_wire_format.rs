@@ -9,11 +9,11 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use domain::{
-    accounts::AccountKind,
-    debt::{LoanKindName, LoanName},
+    accounts::{AccountKind, AccountsEvent},
+    debt::{DebtEvent, LoanKindName, LoanName},
     events::DomainEvent,
-    family::{FamilyName, InviteTokenHash},
-    ledger::TransactionKind,
+    family::{FamilyEvent, FamilyName, InviteTokenHash},
+    ledger::{LedgerEvent, TransactionKind},
     shared_kernel::{
         AccountId, CategoryId, CurrencyCode, FamilyId, InviteId, InviteTokenId, LoanId, LoanKindId,
         LoanPaymentId, MemberId, NonNegativeMoney, PositiveMoney, Role, SignedMoney, SnapshotId,
@@ -78,16 +78,16 @@ fn family_events() -> Vec<(&'static str, DomainEvent)> {
     vec![
         (
             "FamilyCreated",
-            DomainEvent::FamilyCreated {
+            DomainEvent::Family(FamilyEvent::FamilyCreated {
                 family_id: family(),
                 name: FamilyName::try_new("Smith").unwrap_or_else(|_| panic!("name")),
                 home_currency: usd(),
                 occurred_at: at(),
-            },
+            }),
         ),
         (
             "MemberInvited",
-            DomainEvent::MemberInvited {
+            DomainEvent::Family(FamilyEvent::MemberInvited {
                 family_id: family(),
                 invite_id: InviteId::from_uuid_unchecked(v4(3)),
                 // Only the hash is on the wire, so the token keeps the value the pinned hash
@@ -99,21 +99,21 @@ fn family_events() -> Vec<(&'static str, DomainEvent)> {
                 permissions: vec![],
                 created_by: member(),
                 occurred_at: at(),
-            },
+            }),
         ),
         (
             "MemberJoined",
-            DomainEvent::MemberJoined {
+            DomainEvent::Family(FamilyEvent::MemberJoined {
                 family_id: family(),
                 member_id: member(),
                 user_id: UserId::from_uuid_unchecked(v4(5)),
                 role: Role::Member,
                 occurred_at: at(),
-            },
+            }),
         ),
         (
             "MemberRoleChanged",
-            DomainEvent::MemberRoleChanged {
+            DomainEvent::Family(FamilyEvent::MemberRoleChanged {
                 family_id: family(),
                 member_id: member(),
                 old_role: Role::Member,
@@ -121,16 +121,16 @@ fn family_events() -> Vec<(&'static str, DomainEvent)> {
                 permissions: vec![],
                 changed_by: member(),
                 occurred_at: at(),
-            },
+            }),
         ),
         (
             "MemberRemoved",
-            DomainEvent::MemberRemoved {
+            DomainEvent::Family(FamilyEvent::MemberRemoved {
                 family_id: family(),
                 member_id: member(),
                 removed_by: member(),
                 occurred_at: at(),
-            },
+            }),
         ),
     ]
 }
@@ -139,18 +139,18 @@ fn account_events() -> Vec<(&'static str, DomainEvent)> {
     vec![
         (
             "AccountRegistered",
-            DomainEvent::AccountRegistered {
+            DomainEvent::Accounts(AccountsEvent::AccountRegistered {
                 family_id: family(),
                 account_id: AccountId::from_uuid_unchecked(v4(6)),
                 owner_member_id: member(),
                 kind: AccountKind::BankAccount,
                 currency: usd(),
                 occurred_at: at(),
-            },
+            }),
         ),
         (
             "AccountBalanceSnapshotted",
-            DomainEvent::AccountBalanceSnapshotted {
+            DomainEvent::Accounts(AccountsEvent::AccountBalanceSnapshotted {
                 family_id: family(),
                 account_id: AccountId::from_uuid_unchecked(v4(6)),
                 snapshot_id: SnapshotId::from_uuid_unchecked(v7(7)),
@@ -158,7 +158,7 @@ fn account_events() -> Vec<(&'static str, DomainEvent)> {
                 closing_balance: SignedMoney::zero(usd()),
                 as_of: at(),
                 occurred_at: at(),
-            },
+            }),
         ),
     ]
 }
@@ -167,7 +167,7 @@ fn ledger_events() -> Vec<(&'static str, DomainEvent)> {
     vec![
         (
             "TransactionRecorded",
-            DomainEvent::TransactionRecorded {
+            DomainEvent::Ledger(LedgerEvent::TransactionRecorded {
                 family_id: family(),
                 transaction_id: TransactionId::from_uuid_unchecked(v7(8)),
                 recorded_by: member(),
@@ -179,11 +179,11 @@ fn ledger_events() -> Vec<(&'static str, DomainEvent)> {
                 category_id: Some(CategoryId::from_uuid_unchecked(v4(9))),
                 amendment_of_id: None,
                 occurred_at: at(),
-            },
+            }),
         ),
         (
             "TransactionReversed",
-            DomainEvent::TransactionReversed {
+            DomainEvent::Ledger(LedgerEvent::TransactionReversed {
                 family_id: family(),
                 reversal_transaction_id: TransactionId::from_uuid_unchecked(v7(10)),
                 corrected_transaction_id: TransactionId::from_uuid_unchecked(v7(11)),
@@ -198,11 +198,11 @@ fn ledger_events() -> Vec<(&'static str, DomainEvent)> {
                 corrected_occurred_at: at(),
                 reversed_by: member(),
                 occurred_at: at(),
-            },
+            }),
         ),
         (
             "TransactionDeleted",
-            DomainEvent::TransactionDeleted {
+            DomainEvent::Ledger(LedgerEvent::TransactionDeleted {
                 family_id: family(),
                 transaction_id: TransactionId::from_uuid_unchecked(v7(8)),
                 kind: TransactionKind::Expense,
@@ -214,7 +214,7 @@ fn ledger_events() -> Vec<(&'static str, DomainEvent)> {
                 original_occurred_at: at(),
                 deleted_by: member(),
                 occurred_at: at(),
-            },
+            }),
         ),
     ]
 }
@@ -229,28 +229,28 @@ fn debt_events() -> Vec<(&'static str, DomainEvent)> {
     vec![
         (
             "LoanKindCreated",
-            DomainEvent::LoanKindCreated {
+            DomainEvent::Debt(DebtEvent::LoanKindCreated {
                 family_id: family(),
                 loan_kind_id,
                 code: "custom_0123456789ab".to_owned(),
                 name: LoanKindName::try_new("Credit Prima Casa").unwrap_or_else(|_| panic!("kind")),
                 occurred_at: at(),
-            },
+            }),
         ),
         (
             "LoanRegistered",
-            DomainEvent::LoanRegistered {
+            DomainEvent::Debt(DebtEvent::LoanRegistered {
                 family_id: family(),
                 loan_id,
                 name: loan_name.clone(),
                 loan_kind_id,
                 principal: money(10000),
                 occurred_at: at(),
-            },
+            }),
         ),
         (
             "LoanPaymentRecorded",
-            DomainEvent::LoanPaymentRecorded {
+            DomainEvent::Debt(DebtEvent::LoanPaymentRecorded {
                 family_id: family(),
                 loan_id,
                 loan_name,
@@ -265,28 +265,28 @@ fn debt_events() -> Vec<(&'static str, DomainEvent)> {
                 interest_portion: non_neg(50),
                 remaining_balance: non_neg(9800),
                 occurred_at: at(),
-            },
+            }),
         ),
         (
             "LoanPaymentLedgerized",
-            DomainEvent::LoanPaymentLedgerized {
+            DomainEvent::Ledger(LedgerEvent::LoanPaymentLedgerized {
                 family_id: family(),
                 payment_id,
                 transaction_id: TransactionId::from_uuid_unchecked(v7(8)),
                 occurred_at: at(),
-            },
+            }),
         ),
         (
             "LoanPaidOff",
-            DomainEvent::LoanPaidOff {
+            DomainEvent::Debt(DebtEvent::LoanPaidOff {
                 family_id: family(),
                 loan_id,
                 occurred_at: at(),
-            },
+            }),
         ),
         (
             "LoanPaymentReversed",
-            DomainEvent::LoanPaymentReversed {
+            DomainEvent::Debt(DebtEvent::LoanPaymentReversed {
                 family_id: family(),
                 loan_id,
                 payment_id,
@@ -295,11 +295,11 @@ fn debt_events() -> Vec<(&'static str, DomainEvent)> {
                 principal_portion: non_neg(200),
                 reversed_by: member(),
                 occurred_at: at(),
-            },
+            }),
         ),
         (
             "LoanPaymentReversalLedgerized",
-            DomainEvent::LoanPaymentReversalLedgerized {
+            DomainEvent::Ledger(LedgerEvent::LoanPaymentReversalLedgerized {
                 family_id: family(),
                 payment_id,
                 reversal_transaction_id: TransactionId::from_uuid_unchecked(v7(15)),
@@ -310,7 +310,7 @@ fn debt_events() -> Vec<(&'static str, DomainEvent)> {
                 original_occurred_at: at(),
                 reversed_by: member(),
                 occurred_at: at(),
-            },
+            }),
         ),
     ]
 }
@@ -483,10 +483,10 @@ fn loan_payment_recorded_without_source_amount_reads_as_none() {
         .unwrap_or_else(|err| panic!("legacy LoanPaymentRecorded no longer parses: {err}"));
     assert!(matches!(
         parsed,
-        DomainEvent::LoanPaymentRecorded {
+        DomainEvent::Debt(DebtEvent::LoanPaymentRecorded {
             source_amount: None,
             ..
-        }
+        })
     ));
 }
 

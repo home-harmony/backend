@@ -30,15 +30,15 @@ use domain::{
         PaymentAccountRepository, RegisterAccountParams, derive_current_balance,
     },
     debt::{
-        AnnualInterestRate, LedgerSweepClaim, LenderName, Loan, LoanKind, LoanKindRepository,
-        LoanName, LoanPaymentIdempotencyPayload, LoanPaymentListFilter, LoanRepository,
-        PaymentPurpose, PendingLedgerizationPayment, RecordLoanPaymentOutcome,
+        AnnualInterestRate, DebtError, DebtEvent, LedgerSweepClaim, LenderName, Loan, LoanKind,
+        LoanKindRepository, LoanName, LoanPaymentIdempotencyPayload, LoanPaymentListFilter,
+        LoanRepository, PaymentPurpose, PendingLedgerizationPayment, RecordLoanPaymentOutcome,
         RecordLoanPaymentParams, RegisterLoanParams,
     },
     errors::DomainError,
     events::DomainEvent,
     family::{Family, FamilyName, FamilyRepository, MemberDisplayName},
-    ledger::AccountAccess,
+    ledger::{AccountAccess, LedgerEvent},
     shared_kernel::{
         AccountId, CurrencyCode, FamilyActor, FamilyId, LoanId, LoanKindId, LoanPaymentId,
         MemberId, NonNegativeMoney, PositiveMoney, Role, SignedMoney, TransactionId, UserId,
@@ -103,7 +103,7 @@ impl LoanRepository for EmptyLoanRepo {
     where
         F: Fn(&mut Loan, &AccountAccess) -> Result<Vec<DomainEvent>, DomainError> + Send + Sync,
     {
-        Err(DomainError::LoanNotFound { loan_id })
+        Err(DomainError::Debt(DebtError::LoanNotFound { loan_id }))
     }
 
     async fn update<T, F>(
@@ -116,7 +116,7 @@ impl LoanRepository for EmptyLoanRepo {
         T: Send,
         F: Fn(&mut Loan) -> Result<(T, Vec<DomainEvent>), DomainError> + Send + Sync,
     {
-        Err(DomainError::LoanNotFound { loan_id })
+        Err(DomainError::Debt(DebtError::LoanNotFound { loan_id }))
     }
 
     async fn record_payment<F>(
@@ -138,7 +138,7 @@ impl LoanRepository for EmptyLoanRepo {
             + Send
             + Sync,
     {
-        Err(DomainError::LoanNotFound { loan_id })
+        Err(DomainError::Debt(DebtError::LoanNotFound { loan_id }))
     }
 
     async fn list_payments_keyset(
@@ -190,7 +190,7 @@ impl LoanRepository for EmptyLoanRepo {
             + Send
             + Sync,
     {
-        Err(DomainError::LoanNotFound { loan_id })
+        Err(DomainError::Debt(DebtError::LoanNotFound { loan_id }))
     }
 
     async fn link_payment_reversal_transaction(
@@ -242,11 +242,11 @@ fn parse_input_routes_scheduled_job_vs_sqs_batch() {
 async fn debt_events_acknowledges_unrelated_events_and_reports_malformed_or_link_failures() {
     let ok_repo = EmptyLoanRepo { fail_link: false };
     let consumer = DebtEventConsumer { loans: &ok_repo };
-    let unrelated = DomainEvent::LoanPaidOff {
+    let unrelated = DomainEvent::Debt(DebtEvent::LoanPaidOff {
         family_id: FamilyId::new_v4(),
         loan_id: LoanId::new_v4(),
         occurred_at: Utc::now(),
-    };
+    });
     assert!(consumer.handle_event(&unrelated).await.is_ok());
 
     let sqs = sqs_event(vec![
@@ -262,13 +262,13 @@ async fn debt_events_acknowledges_unrelated_events_and_reports_malformed_or_link
     assert_eq!(failed, vec!["bad-json"]);
 
     let failing_repo = EmptyLoanRepo { fail_link: true };
-    let ledgerized = DomainEvent::LoanPaymentLedgerized {
+    let ledgerized = DomainEvent::Ledger(LedgerEvent::LoanPaymentLedgerized {
         family_id: FamilyId::new_v4(),
         payment_id: LoanPaymentId::now_v7(),
         transaction_id: TransactionId::now_v7(),
         occurred_at: Utc::now(),
-    };
-    let rev_ledgerized = DomainEvent::LoanPaymentReversalLedgerized {
+    });
+    let rev_ledgerized = DomainEvent::Ledger(LedgerEvent::LoanPaymentReversalLedgerized {
         family_id: FamilyId::new_v4(),
         payment_id: LoanPaymentId::now_v7(),
         reversal_transaction_id: TransactionId::now_v7(),
@@ -283,7 +283,7 @@ async fn debt_events_acknowledges_unrelated_events_and_reports_malformed_or_link
         original_occurred_at: Utc::now(),
         reversed_by: MemberId::new_v4(),
         occurred_at: Utc::now(),
-    };
+    });
     let link_sqs = sqs_event(vec![
         sqs_record("ok-unrelated", &eventbridge_envelope(&unrelated)),
         sqs_record("link-fail", &eventbridge_envelope(&ledgerized)),
@@ -345,7 +345,7 @@ impl LoanRepository for PendingReversalStubRepo {
     where
         F: Fn(&mut Loan, &AccountAccess) -> Result<Vec<DomainEvent>, DomainError> + Send + Sync,
     {
-        Err(DomainError::LoanNotFound { loan_id })
+        Err(DomainError::Debt(DebtError::LoanNotFound { loan_id }))
     }
 
     async fn update<T, F>(
@@ -358,7 +358,7 @@ impl LoanRepository for PendingReversalStubRepo {
         T: Send,
         F: Fn(&mut Loan) -> Result<(T, Vec<DomainEvent>), DomainError> + Send + Sync,
     {
-        Err(DomainError::LoanNotFound { loan_id })
+        Err(DomainError::Debt(DebtError::LoanNotFound { loan_id }))
     }
 
     async fn record_payment<F>(
@@ -380,7 +380,7 @@ impl LoanRepository for PendingReversalStubRepo {
             + Send
             + Sync,
     {
-        Err(DomainError::LoanNotFound { loan_id })
+        Err(DomainError::Debt(DebtError::LoanNotFound { loan_id }))
     }
 
     async fn list_payments_keyset(
@@ -427,7 +427,7 @@ impl LoanRepository for PendingReversalStubRepo {
             + Send
             + Sync,
     {
-        Err(DomainError::LoanNotFound { loan_id })
+        Err(DomainError::Debt(DebtError::LoanNotFound { loan_id }))
     }
 
     async fn link_payment_reversal_transaction(
@@ -587,7 +587,7 @@ async fn ln_48_debt_events_links_transaction_idempotently_and_keeps_first_link()
 
     let recorded_event = events
         .into_iter()
-        .find(|e| matches!(e, DomainEvent::LoanPaymentRecorded { .. }))
+        .find(|e| matches!(e, DomainEvent::Debt(DebtEvent::LoanPaymentRecorded { .. })))
         .context("LoanPaymentRecorded emitted")?;
     let ledger_spy = SpyPublisher::new();
     let ledger_sqs = sqs_event(vec![sqs_record(
@@ -603,19 +603,26 @@ async fn ln_48_debt_events_links_transaction_idempotently_and_keeps_first_link()
         .events()
         .await
         .into_iter()
-        .find(|e| matches!(e, DomainEvent::LoanPaymentLedgerized { .. }))
+        .find(|e| {
+            matches!(
+                e,
+                DomainEvent::Ledger(LedgerEvent::LoanPaymentLedgerized { .. })
+            )
+        })
         .context("LoanPaymentLedgerized emitted")?;
     let t1 = match ledgerized_t1 {
-        DomainEvent::LoanPaymentLedgerized { transaction_id, .. } => transaction_id,
+        DomainEvent::Ledger(LedgerEvent::LoanPaymentLedgerized { transaction_id, .. }) => {
+            transaction_id
+        }
         _ => unreachable!(),
     };
     let t2 = TransactionId::now_v7();
-    let ledgerized_t2 = DomainEvent::LoanPaymentLedgerized {
+    let ledgerized_t2 = DomainEvent::Ledger(LedgerEvent::LoanPaymentLedgerized {
         family_id,
         payment_id: payment.id(),
         transaction_id: t2,
         occurred_at: Utc::now().trunc_subsecs(6),
-    };
+    });
 
     for (idx, event) in [&ledgerized_t1, &ledgerized_t1, &ledgerized_t2]
         .into_iter()
@@ -728,7 +735,7 @@ async fn ln_21_reconciliation_sweep_republishes_eligible_pending_and_counts_stal
     // Ledgerize & link P3 so the sweep skips linked rows even when old.
     let p3_recorded = p3_events
         .into_iter()
-        .find(|e| matches!(e, DomainEvent::LoanPaymentRecorded { .. }))
+        .find(|e| matches!(e, DomainEvent::Debt(DebtEvent::LoanPaymentRecorded { .. })))
         .context("P3 event")?;
     let ledger_spy = SpyPublisher::new();
     let _ = ledger_service::events::handle_sqs_batch(
@@ -745,7 +752,12 @@ async fn ln_21_reconciliation_sweep_republishes_eligible_pending_and_counts_stal
         .events()
         .await
         .into_iter()
-        .find(|e| matches!(e, DomainEvent::LoanPaymentLedgerized { .. }))
+        .find(|e| {
+            matches!(
+                e,
+                DomainEvent::Ledger(LedgerEvent::LoanPaymentLedgerized { .. })
+            )
+        })
         .context("P3 ledgerized")?;
     let _ = handle_sqs_batch(
         &loan_repo,
@@ -798,11 +810,11 @@ async fn ln_21_reconciliation_sweep_republishes_eligible_pending_and_counts_stal
     let published_ids: BTreeSet<LoanPaymentId> = republished
         .iter()
         .filter_map(|e| match e {
-            DomainEvent::LoanPaymentRecorded {
+            DomainEvent::Debt(DebtEvent::LoanPaymentRecorded {
                 payment_id,
                 loan_name,
                 ..
-            } => {
+            }) => {
                 assert_eq!(loan_name.as_str(), "Auto Loan");
                 Some(*payment_id)
             }
@@ -874,7 +886,7 @@ async fn end_to_end_loan_payment_ledgerization_and_lost_publish_sweep_updates_ac
         .events()
         .await
         .into_iter()
-        .find(|e| matches!(e, DomainEvent::LoanPaymentRecorded { .. }))
+        .find(|e| matches!(e, DomainEvent::Debt(DebtEvent::LoanPaymentRecorded { .. })))
         .context("sweep republished LoanPaymentRecorded")?;
 
     // Step 3: ledger_events processes LoanPaymentRecorded -> creates loan_payment row + emits LoanPaymentLedgerized.
@@ -892,10 +904,17 @@ async fn end_to_end_loan_payment_ledgerization_and_lost_publish_sweep_updates_ac
         .events()
         .await
         .into_iter()
-        .find(|e| matches!(e, DomainEvent::LoanPaymentLedgerized { .. }))
+        .find(|e| {
+            matches!(
+                e,
+                DomainEvent::Ledger(LedgerEvent::LoanPaymentLedgerized { .. })
+            )
+        })
         .context("ledger_events emitted LoanPaymentLedgerized")?;
     let expected_tx_id = match &ledgerized_event {
-        DomainEvent::LoanPaymentLedgerized { transaction_id, .. } => *transaction_id,
+        DomainEvent::Ledger(LedgerEvent::LoanPaymentLedgerized { transaction_id, .. }) => {
+            *transaction_id
+        }
         _ => unreachable!(),
     };
 
@@ -1184,7 +1203,12 @@ async fn ledgerize_and_link(
         .events()
         .await
         .into_iter()
-        .find(|e| matches!(e, DomainEvent::LoanPaymentLedgerized { .. }))
+        .find(|e| {
+            matches!(
+                e,
+                DomainEvent::Ledger(LedgerEvent::LoanPaymentLedgerized { .. })
+            )
+        })
         .context("LoanPaymentLedgerized")?;
     let link = sqs_event(vec![sqs_record("link", &eventbridge_envelope(&ledgerized))]);
     assert!(
@@ -1199,7 +1223,7 @@ async fn ledgerize_and_link(
 fn recorded_event(events: Vec<DomainEvent>) -> Result<DomainEvent> {
     events
         .into_iter()
-        .find(|e| matches!(e, DomainEvent::LoanPaymentRecorded { .. }))
+        .find(|e| matches!(e, DomainEvent::Debt(DebtEvent::LoanPaymentRecorded { .. })))
         .context("LoanPaymentRecorded emitted")
 }
 
@@ -1439,7 +1463,12 @@ async fn ln_31_reconciliation_sweep_and_debt_events_handle_pending_reversal_idem
         .events()
         .await
         .into_iter()
-        .find(|e| matches!(e, DomainEvent::LoanPaymentLedgerized { .. }))
+        .find(|e| {
+            matches!(
+                e,
+                DomainEvent::Ledger(LedgerEvent::LoanPaymentLedgerized { .. })
+            )
+        })
         .context("LoanPaymentLedgerized")?;
     handle_sqs_batch(
         &loan_repo,
@@ -1473,13 +1502,18 @@ async fn ln_31_reconciliation_sweep_and_debt_events_handle_pending_reversal_idem
         .events()
         .await
         .into_iter()
-        .find(|e| matches!(e, DomainEvent::LoanPaymentReversalLedgerized { .. }))
+        .find(|e| {
+            matches!(
+                e,
+                DomainEvent::Ledger(LedgerEvent::LoanPaymentReversalLedgerized { .. })
+            )
+        })
         .context("LoanPaymentReversalLedgerized")?;
     let r_id = match rev_ledgerized {
-        DomainEvent::LoanPaymentReversalLedgerized {
+        DomainEvent::Ledger(LedgerEvent::LoanPaymentReversalLedgerized {
             reversal_transaction_id,
             ..
-        } => reversal_transaction_id,
+        }) => reversal_transaction_id,
         _ => unreachable!(),
     };
 

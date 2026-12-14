@@ -14,6 +14,9 @@
 //! ├── ledger/         — Category, Transaction, ledger ports
 //! ├── debt/           — Loan kinds, loans, payments, payoff engine, debt ports
 //! ├── fx/             — Official exchange rates and the rate-lookup rule
+//! ├── recurring/      — Recurring payments, schedules, records (Sprint 6)
+//! ├── budget/         — Monthly budgets, envelopes, TDS (Sprint 6)
+//! ├── planning/       — Savings goals and contributions (Sprint 6)
 //! ├── events/         — Domain events emitted by aggregates
 //! ├── errors.rs       — Domain-level error types
 //! └── lib.rs          — Public API of the crate
@@ -23,7 +26,8 @@
 //!
 //! `shared_kernel` → nothing; `family` → kernel; `accounts` → kernel;
 //! `ledger` → kernel + accounts; `debt` → kernel + accounts + ledger; `fx` → kernel;
-//! `debt::repayment` → kernel only. See ADR-0023.
+//! `recurring` → kernel + accounts + ledger; `budget` → kernel + ledger + recurring + debt;
+//! `planning` → kernel + accounts + ledger; `debt::repayment` → kernel only. See ADR-0023.
 //!
 //! ## Non-Negotiable Rules
 //!
@@ -34,10 +38,13 @@
 //!   `X-Family-Id` and verified against active `family_members` membership (ADR-0011)
 
 pub mod accounts;
+pub mod budget;
 pub mod debt;
 pub mod errors;
 pub mod events;
 pub mod family;
 pub mod fx;
 pub mod ledger;
+pub mod planning;
+pub mod recurring;
 pub mod shared_kernel;

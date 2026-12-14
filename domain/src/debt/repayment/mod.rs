@@ -1,7 +1,9 @@
 //! Pure payoff simulation engine (`LN-32`..`LN-43`, Slice B7).
 //!
-//! Dependency rule (enforced by tests): this module imports only `crate::shared_kernel` and
-//! `crate::errors`.
+//! Dependency rule (enforced by tests): this module imports only `crate::shared_kernel`
+//! (ADR-0023 amendment 2026-12-14). It raises its own [`RepaymentError`]; `debt` converts it to
+//! the crate error with the same API codes, and wraps [`RepaymentPlanCalculator::run`] /
+//! [`monthly_interest`] as `RepaymentPlanCalculator::simulate` / `debt::compute_monthly_interest`.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeSet;
@@ -10,9 +12,34 @@ use std::fmt;
 use chrono::NaiveDate;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
-use crate::errors::DomainError;
 use crate::shared_kernel::{CurrencyCode, LoanId, NonNegativeMoney, SignedMoney, YearMonth};
+
+/// Errors of the payoff engine (`S6-P0-4`). Each maps to the crate error with the same API code.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RepaymentError {
+    #[error("Cannot mix currencies: expected {expected}, got {actual}")]
+    CurrencyMismatch {
+        expected: CurrencyCode,
+        actual: CurrencyCode,
+    },
+
+    #[error("Amount must be strictly positive: {amount}")]
+    NonPositiveAmount { amount: Decimal },
+
+    #[error("Amount cannot be negative: {amount}")]
+    NegativeAmount { amount: Decimal },
+
+    #[error("Arithmetic overflow during {operation}")]
+    ArithmeticOverflow { operation: &'static str },
+
+    #[error("Invalid annual interest rate: {reason}")]
+    InvalidInterestRate { reason: String },
+
+    #[error("Invariant violation: {message}")]
+    InvariantViolation { message: String },
+}
 
 /// Maximum number of months simulated before terminating with unpaid balances (`LN-38`).
 pub const MAX_HORIZON_MONTHS: u32 = 600;
@@ -209,7 +236,7 @@ impl fmt::Display for PlanLoanStatus {
 
 impl RepaymentPlanCalculator {
     /// Simulates the requested strategy alongside a minimum-only baseline (`LN-32`..`LN-43`).
-    pub fn simulate(input: &RepaymentPlanInput) -> Result<PlanResult, DomainError> {
+    pub fn run(input: &RepaymentPlanInput) -> Result<PlanResult, RepaymentError> {
         ensure_currency(&input.plan_currency, input.extra_budget.currency())?;
         let (mut active, excluded_loans) =
             partition_and_validate_loans(&input.plan_currency, &input.loans)?;
@@ -238,27 +265,27 @@ impl RepaymentPlanCalculator {
 }
 
 /// Computes exact monthly interest using Banker's rounding (`round_half_even` to 2 dp, `LN-32`).
-pub fn compute_monthly_interest(
+pub fn monthly_interest(
     balance: Decimal,
     annual_rate_fraction: Decimal,
-) -> Result<Decimal, DomainError> {
+) -> Result<Decimal, RepaymentError> {
     let annual =
         balance
             .checked_mul(annual_rate_fraction)
-            .ok_or(DomainError::ArithmeticOverflow {
+            .ok_or(RepaymentError::ArithmeticOverflow {
                 operation: "monthly interest multiplication",
             })?;
     let monthly = annual
         .checked_div(TWELVE)
-        .ok_or(DomainError::ArithmeticOverflow {
+        .ok_or(RepaymentError::ArithmeticOverflow {
             operation: "monthly interest division",
         })?;
     Ok(monthly.round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven))
 }
 
-fn ensure_currency(expected: &CurrencyCode, actual: &CurrencyCode) -> Result<(), DomainError> {
+fn ensure_currency(expected: &CurrencyCode, actual: &CurrencyCode) -> Result<(), RepaymentError> {
     if actual != expected {
-        return Err(DomainError::CurrencyMismatch {
+        return Err(RepaymentError::CurrencyMismatch {
             expected: expected.clone(),
             actual: actual.clone(),
         });
@@ -266,15 +293,15 @@ fn ensure_currency(expected: &CurrencyCode, actual: &CurrencyCode) -> Result<(),
     Ok(())
 }
 
-fn validate_rate_fraction(fraction: Decimal) -> Result<Decimal, DomainError> {
+fn validate_rate_fraction(fraction: Decimal) -> Result<Decimal, RepaymentError> {
     if fraction < Decimal::ZERO || fraction > MAX_RATE_FRACTION {
-        return Err(DomainError::InvalidInterestRate {
+        return Err(RepaymentError::InvalidInterestRate {
             reason: format!("interest rate fraction {fraction} must be within 0..=9.999999"),
         });
     }
     let normalized = fraction.normalize();
     if normalized.scale() > MAX_RATE_SCALE {
-        return Err(DomainError::InvalidInterestRate {
+        return Err(RepaymentError::InvalidInterestRate {
             reason: format!("interest rate fraction {fraction} exceeds {MAX_RATE_SCALE} dp"),
         });
     }
@@ -284,14 +311,14 @@ fn validate_rate_fraction(fraction: Decimal) -> Result<Decimal, DomainError> {
 fn partition_and_validate_loans(
     plan_currency: &CurrencyCode,
     loans: &[PlanLoanInput],
-) -> Result<(Vec<SimLoanState>, Vec<ExcludedLoan>), DomainError> {
+) -> Result<(Vec<SimLoanState>, Vec<ExcludedLoan>), RepaymentError> {
     let mut seen_ids = BTreeSet::new();
     let mut active = Vec::new();
     let mut excluded = Vec::new();
 
     for loan in loans {
         if !seen_ids.insert(loan.loan_id) {
-            return Err(DomainError::InvariantViolation {
+            return Err(RepaymentError::InvariantViolation {
                 message: format!(
                     "Duplicate loan_id in repayment plan input: {}",
                     loan.loan_id
@@ -315,11 +342,11 @@ fn partition_and_validate_loans(
 fn build_active_state(
     plan_currency: &CurrencyCode,
     loan: &PlanLoanInput,
-) -> Result<SimLoanState, DomainError> {
+) -> Result<SimLoanState, RepaymentError> {
     ensure_currency(plan_currency, loan.balance.currency())?;
     ensure_currency(plan_currency, loan.minimum.currency())?;
     if loan.balance.amount() <= Decimal::ZERO {
-        return Err(DomainError::NonPositiveAmount {
+        return Err(RepaymentError::NonPositiveAmount {
             amount: loan.balance.amount(),
         });
     }
@@ -358,7 +385,7 @@ fn run_simulation(
     start_month: YearMonth,
     extra_budget: Decimal,
     use_rollover: bool,
-) -> Result<SimRun, DomainError> {
+) -> Result<SimRun, RepaymentError> {
     let mut projections = Vec::new();
     let mut total_interest = Decimal::ZERO;
     let mut current_ym = start_month;
@@ -378,9 +405,11 @@ fn run_simulation(
         total_interest = checked_add(total_interest, projection.total_interest.amount())?;
         projections.push(projection);
         if month_index < MAX_HORIZON_MONTHS && !states.iter().all(|s| s.balance == Decimal::ZERO) {
-            current_ym = current_ym.next().ok_or(DomainError::ArithmeticOverflow {
-                operation: "repayment plan month overflow",
-            })?;
+            current_ym = current_ym
+                .next()
+                .ok_or(RepaymentError::ArithmeticOverflow {
+                    operation: "repayment plan month overflow",
+                })?;
         }
     }
 
@@ -392,16 +421,17 @@ fn finish_simulation_run(
     currency: &CurrencyCode,
     projections: Vec<MonthlyProjection>,
     total_interest: Decimal,
-) -> Result<SimRun, DomainError> {
+) -> Result<SimRun, RepaymentError> {
     // `IMP-15`: a plan in which nothing pays off is still `Ok`; such loans keep
     // `payoff_month == None` and the summary's `payoff_month` stays `None` (`LN-38`).
     let all_paid_off = states.iter().all(|s| s.balance == Decimal::ZERO);
     let payoff_month = all_paid_off
         .then(|| projections.last().map(|p| p.year_month))
         .flatten();
-    let months = u32::try_from(projections.len()).map_err(|_| DomainError::ArithmeticOverflow {
-        operation: "projection month count",
-    })?;
+    let months =
+        u32::try_from(projections.len()).map_err(|_| RepaymentError::ArithmeticOverflow {
+            operation: "projection month count",
+        })?;
     let summary = PlanSummary {
         months,
         total_interest: NonNegativeMoney::new(total_interest, currency.clone())?,
@@ -422,7 +452,7 @@ fn simulate_single_month(
     year_month: YearMonth,
     extra_budget: Decimal,
     use_rollover: bool,
-) -> Result<MonthlyProjection, DomainError> {
+) -> Result<MonthlyProjection, RepaymentError> {
     let (mut drafts, pool) = prepare_minimums(states, extra_budget, use_rollover)?;
     if use_rollover && pool > Decimal::ZERO {
         allocate_snowflake_pool(&mut drafts, pool)?;
@@ -452,7 +482,7 @@ fn prepare_minimums(
     states: &[SimLoanState],
     extra_budget: Decimal,
     use_rollover: bool,
-) -> Result<(Vec<MonthDraft>, Decimal), DomainError> {
+) -> Result<(Vec<MonthDraft>, Decimal), RepaymentError> {
     let mut drafts = Vec::with_capacity(states.len());
     let mut pool = if use_rollover {
         extra_budget
@@ -472,7 +502,7 @@ fn prepare_minimums(
 fn draft_loan_month(
     loan: &SimLoanState,
     use_rollover: bool,
-) -> Result<(MonthDraft, Decimal), DomainError> {
+) -> Result<(MonthDraft, Decimal), RepaymentError> {
     if loan.balance == Decimal::ZERO {
         let addition = if use_rollover {
             loan.minimum
@@ -508,7 +538,7 @@ fn draft_loan_month(
 fn allocate_snowflake_pool(
     drafts: &mut [MonthDraft],
     mut pool: Decimal,
-) -> Result<(), DomainError> {
+) -> Result<(), RepaymentError> {
     for draft in drafts.iter_mut() {
         if pool == Decimal::ZERO {
             break;
@@ -530,7 +560,7 @@ fn finalize_loan_month(
     currency: &CurrencyCode,
     month_index: u32,
     year_month: YearMonth,
-) -> Result<LoanMonthEntry, DomainError> {
+) -> Result<LoanMonthEntry, RepaymentError> {
     let starting_balance = loan.balance;
     let payment = checked_add(draft.min_pay, draft.extra_pay)?;
     let ending_balance = checked_sub(draft.due, payment)?;
@@ -563,7 +593,7 @@ fn finalize_loan_month(
 fn build_loan_summaries(
     states: Vec<SimLoanState>,
     currency: &CurrencyCode,
-) -> Result<Vec<LoanPayoffSummary>, DomainError> {
+) -> Result<Vec<LoanPayoffSummary>, RepaymentError> {
     let mut indexed: Vec<(usize, SimLoanState)> = states.into_iter().enumerate().collect();
     indexed.sort_by_key(|(idx, s)| (s.payoff_month_index.unwrap_or(u32::MAX), *idx));
     indexed
@@ -587,18 +617,18 @@ fn assemble_plan_result(
     strategy_run: SimRun,
     baseline_run: SimRun,
     excluded_loans: Vec<ExcludedLoan>,
-) -> Result<PlanResult, DomainError> {
+) -> Result<PlanResult, RepaymentError> {
     let saved = checked_sub(
         baseline_run.summary.total_interest.amount(),
         strategy_run.summary.total_interest.amount(),
     )?;
     let baseline_months = i32::try_from(baseline_run.summary.months).map_err(|_| {
-        DomainError::ArithmeticOverflow {
+        RepaymentError::ArithmeticOverflow {
             operation: "baseline month count conversion",
         }
     })?;
     let strategy_months = i32::try_from(strategy_run.summary.months).map_err(|_| {
-        DomainError::ArithmeticOverflow {
+        RepaymentError::ArithmeticOverflow {
             operation: "strategy month count conversion",
         }
     })?;
@@ -619,7 +649,7 @@ fn assemble_plan_result(
 fn build_empty_result(
     input: &RepaymentPlanInput,
     excluded_loans: Vec<ExcludedLoan>,
-) -> Result<PlanResult, DomainError> {
+) -> Result<PlanResult, RepaymentError> {
     let zero_non_neg = NonNegativeMoney::zero(input.plan_currency.clone());
     let summary = PlanSummary {
         months: 0,
@@ -641,20 +671,20 @@ fn build_empty_result(
 }
 
 fn capped_monthly_interest(balance: Decimal, annual_rate_fraction: Decimal) -> Decimal {
-    match compute_monthly_interest(balance, annual_rate_fraction) {
+    match monthly_interest(balance, annual_rate_fraction) {
         Ok(interest) => interest.min(MAX_MONTHLY_INTEREST),
         Err(_) => MAX_MONTHLY_INTEREST,
     }
 }
 
-fn checked_add(a: Decimal, b: Decimal) -> Result<Decimal, DomainError> {
-    a.checked_add(b).ok_or(DomainError::ArithmeticOverflow {
+fn checked_add(a: Decimal, b: Decimal) -> Result<Decimal, RepaymentError> {
+    a.checked_add(b).ok_or(RepaymentError::ArithmeticOverflow {
         operation: "repayment plan addition",
     })
 }
 
-fn checked_sub(a: Decimal, b: Decimal) -> Result<Decimal, DomainError> {
-    a.checked_sub(b).ok_or(DomainError::ArithmeticOverflow {
+fn checked_sub(a: Decimal, b: Decimal) -> Result<Decimal, RepaymentError> {
+    a.checked_sub(b).ok_or(RepaymentError::ArithmeticOverflow {
         operation: "repayment plan subtraction",
     })
 }

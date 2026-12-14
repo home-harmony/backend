@@ -9,7 +9,7 @@ use rust_decimal_macros::dec;
 
 use domain::{
     errors::DomainError,
-    fx::{ExchangeRate, LookedUpRate, RateProvider, lookup_rate, pair_label},
+    fx::{ExchangeRate, FxError, LookedUpRate, RateProvider, lookup_rate, pair_label},
     shared_kernel::CurrencyCode,
 };
 
@@ -23,12 +23,12 @@ fn fx_01_exchange_rate_requires_a_positive_rate_distinct_currencies_and_8_decima
     for bad in [dec!(0), dec!(-1.5)] {
         assert!(matches!(
             ExchangeRate::new(RateProvider::Bnm, c("MDL"), c("EUR"), bad, d(10)),
-            Err(DomainError::InvalidExchangeRate { .. })
+            Err(DomainError::Fx(FxError::InvalidExchangeRate { .. }))
         ));
     }
     assert!(matches!(
         ExchangeRate::new(RateProvider::Ecb, c("EUR"), c("EUR"), dec!(1), d(10)),
-        Err(DomainError::InvalidExchangeRate { .. })
+        Err(DomainError::Fx(FxError::InvalidExchangeRate { .. }))
     ));
 
     let rounded = ExchangeRate::new(
@@ -100,7 +100,7 @@ fn rate_provider_round_trips_wire_strings_and_rejects_unknown() {
     assert_eq!(RateProvider::try_from_str(" ecb "), Ok(RateProvider::Ecb));
     assert!(matches!(
         RateProvider::try_from_str("fed"),
-        Err(DomainError::InvalidExchangeRate { .. })
+        Err(DomainError::Fx(FxError::InvalidExchangeRate { .. }))
     ));
 }
 

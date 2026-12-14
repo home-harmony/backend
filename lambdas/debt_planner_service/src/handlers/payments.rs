@@ -14,8 +14,8 @@ use api::{
 };
 use domain::{
     debt::{
-        LoanPayment, LoanPaymentIdempotencyPayload, LoanPaymentListFilter, LoanRepository,
-        RecordLoanPaymentOutcome, RecordLoanPaymentParams,
+        DebtError, LoanPayment, LoanPaymentIdempotencyPayload, LoanPaymentListFilter,
+        LoanRepository, RecordLoanPaymentOutcome, RecordLoanPaymentParams,
     },
     errors::DomainError,
     shared_kernel::{EventPublisher, LoanId, LoanPaymentId},
@@ -244,7 +244,7 @@ async fn list_payments_workflow<L: LoanRepository>(
     let pair = repo
         .find_by_id(claims.family_id, loan_id)
         .await?
-        .ok_or(DomainError::LoanNotFound { loan_id })?;
+        .ok_or(DomainError::Debt(DebtError::LoanNotFound { loan_id }))?;
     pair.loan.ensure_active()?;
 
     let rows = repo

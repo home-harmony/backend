@@ -17,7 +17,7 @@ use common::{
     seed_custom_kind, seed_system_kind, send, send_json, test_app,
 };
 use domain::{
-    debt::LoanKindRepository,
+    debt::{DebtEvent, LoanKindRepository},
     events::DomainEvent,
     shared_kernel::{FamilyActor, FamilyId, LoanKindId, MemberId, Role},
 };
@@ -303,7 +303,7 @@ async fn assert_custom_code_and_event(
     anyhow::ensure!(events.len() == 1);
     anyhow::ensure!(matches!(
         &events[0],
-        DomainEvent::LoanKindCreated { family_id, loan_kind_id, .. }
+        DomainEvent::Debt(DebtEvent::LoanKindCreated { family_id, loan_kind_id, .. })
             if *family_id == fx.family_id && *loan_kind_id == kind_id
     ));
     Ok(kind_id)

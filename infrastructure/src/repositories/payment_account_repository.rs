@@ -12,6 +12,7 @@ use domain::{
     },
     errors::DomainError,
     events::DomainEvent,
+    family::FamilyError,
     shared_kernel::{
         AccountId, CurrencyCode, FamilyId, HexColor, MemberId, PositiveMoney, SignedMoney, Updated,
     },
@@ -213,9 +214,11 @@ async fn verify_active_owner(
     .await?;
 
     if active.is_none() {
-        return Err(TxFailure::Domain(DomainError::MemberNotFound {
-            member_id: owner_member_id,
-        }));
+        return Err(TxFailure::Domain(DomainError::Family(
+            FamilyError::MemberNotFound {
+                member_id: owner_member_id,
+            },
+        )));
     }
     Ok(())
 }

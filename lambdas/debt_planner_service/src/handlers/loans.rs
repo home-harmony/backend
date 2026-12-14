@@ -15,9 +15,10 @@ use api::{
 };
 use domain::{
     debt::{
-        AnnualInterestRate, LINKABLE_LOAN_KIND_CODE, LenderName, LinkedAccountBalanceReader, Loan,
-        LoanKind, LoanKindRepository, LoanName, LoanRepository, LoanWithKind, RegisterLoanParams,
-        UpdateLoanParams, apply_linked_balances, derive_linked_balance,
+        AnnualInterestRate, DebtError, LINKABLE_LOAN_KIND_CODE, LenderName,
+        LinkedAccountBalanceReader, Loan, LoanKind, LoanKindRepository, LoanName, LoanRepository,
+        LoanWithKind, RegisterLoanParams, UpdateLoanParams, apply_linked_balances,
+        derive_linked_balance,
     },
     errors::DomainError,
     shared_kernel::{AccountId, EventPublisher, LoanId, LoanKindId},
@@ -356,9 +357,9 @@ where
             if loan.loan_kind_id() != kind.id() {
                 // `LN-22` (d): only a loan of the system `credit_card` kind can be linked.
                 loan.ensure_active()?;
-                return Err(DomainError::LoanKindNotLinkable {
+                return Err(DomainError::Debt(DebtError::LoanKindNotLinkable {
                     loan_kind_id: loan.loan_kind_id(),
-                });
+                }));
             }
             loan.link_account_at(claims.actor(), &kind, card, now)
         })
@@ -383,7 +384,7 @@ where
     let card_id = pair
         .loan
         .linked_account_id()
-        .ok_or(DomainError::LoanNotLinked { loan_id })?;
+        .ok_or(DomainError::Debt(DebtError::LoanNotLinked { loan_id }))?;
     let balances = state
         .loan_repo
         .read_card_balances(claims.family_id, &[card_id])
@@ -420,7 +421,7 @@ async fn find_loan<L: LoanRepository>(
 ) -> Result<LoanWithKind, DomainError> {
     repo.find_by_id(claims.family_id, loan_id)
         .await?
-        .ok_or(DomainError::LoanNotFound { loan_id })
+        .ok_or(DomainError::Debt(DebtError::LoanNotFound { loan_id }))
 }
 
 async fn is_linked<L: LoanRepository>(
@@ -439,7 +440,9 @@ async fn find_visible_kind<K: LoanKindRepository>(
 ) -> Result<LoanKind, DomainError> {
     repo.find_visible_by_id(claims.family_id, loan_kind_id)
         .await?
-        .ok_or(DomainError::LoanKindNotFound { loan_kind_id })
+        .ok_or(DomainError::Debt(DebtError::LoanKindNotFound {
+            loan_kind_id,
+        }))
 }
 
 /// The seeded system `credit_card` kind, the only kind a loan can be linked under (`LN-22`).

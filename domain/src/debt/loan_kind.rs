@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::value_objects::LoanKindName;
+use super::{errors::DebtError, value_objects::LoanKindName};
 use crate::{
     errors::DomainError,
     events::DomainEvent,
@@ -62,7 +62,8 @@ impl LoanKind {
         }
     }
 
-    /// Creates a new family-scoped custom loan kind and emits [`DomainEvent::LoanKindCreated`].
+    /// Creates a new family-scoped custom loan kind and emits
+    /// [`DebtEvent::LoanKindCreated`](super::DebtEvent::LoanKindCreated).
     pub fn create_custom(
         family_id: FamilyId,
         actor: FamilyActor,
@@ -90,13 +91,13 @@ impl LoanKind {
             sort_order: 0,
             deleted_at: None,
         };
-        let event = DomainEvent::LoanKindCreated {
+        let event = DomainEvent::Debt(super::DebtEvent::LoanKindCreated {
             family_id,
             loan_kind_id: id,
             code,
             name,
             occurred_at: now,
-        };
+        });
         Ok((kind, vec![event]))
     }
 
@@ -144,9 +145,9 @@ impl LoanKind {
     /// Ensures this loan kind has not been soft-deleted before linking a loan to it.
     pub fn ensure_active(&self) -> Result<(), DomainError> {
         if self.is_deleted() {
-            return Err(DomainError::LoanKindDeleted {
+            return Err(DomainError::Debt(DebtError::LoanKindDeleted {
                 loan_kind_id: self.id,
-            });
+            }));
         }
         Ok(())
     }
@@ -193,9 +194,9 @@ impl LoanKind {
 
     fn ensure_custom(&self) -> Result<(), DomainError> {
         if self.is_system {
-            return Err(DomainError::CannotModifySystemLoanKind {
+            return Err(DomainError::Debt(DebtError::CannotModifySystemLoanKind {
                 loan_kind_id: self.id,
-            });
+            }));
         }
         Ok(())
     }
@@ -261,7 +262,7 @@ mod tests {
         );
         assert!(matches!(
             events.as_slice(),
-            [DomainEvent::LoanKindCreated { family_id: f, loan_kind_id, code, name: n, occurred_at }]
+            [DomainEvent::Debt(crate::debt::DebtEvent::LoanKindCreated { family_id: f, loan_kind_id, code, name: n, occurred_at })]
                 if *f == family_id && *loan_kind_id == kind.id() && code == kind.code() && n == &name && *occurred_at == t0()
         ));
     }
@@ -289,15 +290,15 @@ mod tests {
 
         assert_eq!(
             kind.rename_at(owner, new_name, t0()),
-            Err(DomainError::CannotModifySystemLoanKind {
+            Err(DomainError::Debt(DebtError::CannotModifySystemLoanKind {
                 loan_kind_id: kind.id(),
-            })
+            }))
         );
         assert_eq!(
             kind.soft_delete_at(owner, t0()),
-            Err(DomainError::CannotModifySystemLoanKind {
+            Err(DomainError::Debt(DebtError::CannotModifySystemLoanKind {
                 loan_kind_id: kind.id(),
-            })
+            }))
         );
         assert_eq!(kind.name().as_str(), "Mortgage");
         assert!(!kind.is_deleted());
@@ -327,15 +328,15 @@ mod tests {
         assert_eq!(kind.deleted_at(), Some(t_del));
         assert!(matches!(
             kind.ensure_active(),
-            Err(DomainError::LoanKindDeleted { .. })
+            Err(DomainError::Debt(DebtError::LoanKindDeleted { .. }))
         ));
         assert!(matches!(
             kind.rename_at(owner, LoanKindName::try_new("Again").unwrap(), t_del),
-            Err(DomainError::LoanKindDeleted { .. })
+            Err(DomainError::Debt(DebtError::LoanKindDeleted { .. }))
         ));
         assert!(matches!(
             kind.soft_delete_at(owner, t_del),
-            Err(DomainError::LoanKindDeleted { .. })
+            Err(DomainError::Debt(DebtError::LoanKindDeleted { .. }))
         ));
     }
 

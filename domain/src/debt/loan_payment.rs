@@ -207,13 +207,14 @@ impl LoanPayment {
         self.reversed_by = Some(reversed_by);
     }
 
-    /// Builds [`DomainEvent::LoanPaymentReversed`] when this payment has been reversed (`LN-31`).
+    /// Builds [`DebtEvent::LoanPaymentReversed`](super::DebtEvent::LoanPaymentReversed) when this
+    /// payment has been reversed (`LN-31`).
     #[must_use]
     pub fn to_reversed_event(&self) -> Option<DomainEvent> {
         let (Some(reversed_at), Some(reversed_by)) = (self.reversed_at, self.reversed_by) else {
             return None;
         };
-        Some(DomainEvent::LoanPaymentReversed {
+        Some(DomainEvent::Debt(super::DebtEvent::LoanPaymentReversed {
             family_id: self.family_id,
             loan_id: self.loan_id,
             payment_id: self.id,
@@ -222,7 +223,7 @@ impl LoanPayment {
             principal_portion: self.principal_portion.clone(),
             reversed_by,
             occurred_at: reversed_at,
-        })
+        }))
     }
 
     /// Returns `true` once a payment has been reversed (`LN-28`, `LN-29`).

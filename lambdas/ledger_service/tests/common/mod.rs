@@ -38,9 +38,9 @@ use domain::{
     ledger::{
         AccountAccess, AmendOutcome, AmendedPair, Category, CategoryIcon, CategoryKind,
         CategoryName, CategoryParams, CategoryRepository, CreateCategoryParams, DatedRate,
-        ExchangeRateReader, FamilyCurrencyReader, ListedTransaction, MutationTargetState,
-        RecordOutcome, RecordTransactionContext, ReverseLoanPaymentOutcome, Transaction,
-        TransactionIdempotencyPayload, TransactionKind, TransactionListFilter,
+        ExchangeRateReader, FamilyCurrencyReader, LedgerError, ListedTransaction,
+        MutationTargetState, RecordOutcome, RecordTransactionContext, ReverseLoanPaymentOutcome,
+        Transaction, TransactionIdempotencyPayload, TransactionKind, TransactionListFilter,
         TransactionRepository, derive_loan_payment_idempotency_key,
         derive_reversal_idempotency_key,
     },
@@ -539,9 +539,9 @@ impl TransactionRepository for InMemoryTransactionRepo {
                 .iter()
                 .find(|t| t.family_id() == family_id && t.id() == target_id)
                 .cloned()
-                .ok_or(DomainError::TransactionNotFound {
+                .ok_or(DomainError::Ledger(LedgerError::TransactionNotFound {
                     transaction_id: target_id,
-                })?;
+                }))?;
             let is_already_amended = has_active_amendment(&guard, &original);
             (original, is_already_amended)
         };
@@ -582,9 +582,9 @@ impl TransactionRepository for InMemoryTransactionRepo {
         let idx = guard
             .iter()
             .position(|t| t.family_id() == family_id && t.id() == target_id)
-            .ok_or(DomainError::TransactionNotFound {
+            .ok_or(DomainError::Ledger(LedgerError::TransactionNotFound {
                 transaction_id: target_id,
-            })?;
+            }))?;
         let mut working = guard[idx].clone();
         let state = self.mutation_target_state(&guard, &working).await;
         let events = op(&mut working, &state)?;

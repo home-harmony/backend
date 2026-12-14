@@ -413,6 +413,126 @@ pub const DEBT_ROUTE_POLICIES: &[RoutePolicy] = &[
     },
 ];
 
+/// Route entry policy for recording or reversing a recurring payment (`RC-32` (c)):
+/// requires `ManageRecurring` plus at least one ledger recording right (the item's account is
+/// checked in the domain via `ledger::authorize_account_recording`).
+pub const RECORD_RECURRING_PAYMENT_POLICY: RouteAccessPolicy = RouteAccessPolicy::RequireAndAnyOf {
+    required: FamilyMemberCapability::ManageRecurring,
+    any_of: &[
+        FamilyMemberCapability::RecordOwnTransactions,
+        FamilyMemberCapability::RecordAnyTransaction,
+    ],
+};
+
+/// Shorthand for a family-scoped route gated by one capability.
+const fn require(
+    method: &'static str,
+    path: &'static str,
+    capability: FamilyMemberCapability,
+) -> RoutePolicy {
+    RoutePolicy {
+        method,
+        path,
+        scope: RouteScope::FamilyScoped {
+            policy: RouteAccessPolicy::Require(capability),
+        },
+    }
+}
+
+/// Static policy table governing all Recurring Payments routes (`recurring_service`, `S6-P0-12`, `RC-32`).
+pub const RECURRING_ROUTE_POLICIES: &[RoutePolicy] = &[
+    require("GET", "/recurring", FamilyMemberCapability::ViewRecurring),
+    require(
+        "POST",
+        "/recurring",
+        FamilyMemberCapability::ManageRecurring,
+    ),
+    require(
+        "GET",
+        "/recurring/{id}",
+        FamilyMemberCapability::ViewRecurring,
+    ),
+    require(
+        "PUT",
+        "/recurring/{id}",
+        FamilyMemberCapability::ManageRecurring,
+    ),
+    require(
+        "DELETE",
+        "/recurring/{id}",
+        FamilyMemberCapability::ManageRecurring,
+    ),
+    require(
+        "GET",
+        "/recurring/{id}/records",
+        FamilyMemberCapability::ViewRecurring,
+    ),
+    RoutePolicy {
+        method: "POST",
+        path: "/recurring/{id}/records",
+        scope: RouteScope::FamilyScoped {
+            policy: RECORD_RECURRING_PAYMENT_POLICY,
+        },
+    },
+    RoutePolicy {
+        method: "POST",
+        path: "/recurring/{id}/records/{record_id}/reverse",
+        scope: RouteScope::FamilyScoped {
+            policy: RECORD_RECURRING_PAYMENT_POLICY,
+        },
+    },
+];
+
+/// Static policy table governing all Monthly Budget routes (`budget_service`, ADR-0013, `BG-29..31`).
+/// The capability check runs before the month is validated (`BG-30`, `BG-31`).
+pub const BUDGET_ROUTE_POLICIES: &[RoutePolicy] = &[
+    require(
+        "POST",
+        "/budget/{year}/{month}",
+        FamilyMemberCapability::ManageBudget,
+    ),
+    require(
+        "GET",
+        "/budget/{year}/{month}",
+        FamilyMemberCapability::ViewBudget,
+    ),
+    require(
+        "PUT",
+        "/budget/{year}/{month}/envelopes",
+        FamilyMemberCapability::ManageBudget,
+    ),
+    require(
+        "POST",
+        "/budget/{year}/{month}/approve",
+        FamilyMemberCapability::ManageBudget,
+    ),
+];
+
+/// Static policy table governing all Savings Goals routes (`planning_service`, `SG-30..33`).
+/// A contribution's source account is checked in the domain (`authorize_account_recording`).
+pub const GOALS_ROUTE_POLICIES: &[RoutePolicy] = &[
+    require("GET", "/goals", FamilyMemberCapability::ViewGoals),
+    require("POST", "/goals", FamilyMemberCapability::ManageGoals),
+    require("GET", "/goals/{id}", FamilyMemberCapability::ViewGoals),
+    require("PUT", "/goals/{id}", FamilyMemberCapability::ManageGoals),
+    require("DELETE", "/goals/{id}", FamilyMemberCapability::ManageGoals),
+    require(
+        "GET",
+        "/goals/{id}/contributions",
+        FamilyMemberCapability::ViewGoals,
+    ),
+    require(
+        "POST",
+        "/goals/{id}/contributions",
+        FamilyMemberCapability::ContributeToGoal,
+    ),
+    require(
+        "POST",
+        "/goals/{id}/contributions/{contribution_id}/reverse",
+        FamilyMemberCapability::ContributeToGoal,
+    ),
+];
+
 /// Parsed state of the `X-Family-Id` HTTP header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FamilyHeaderState {
@@ -1368,6 +1488,111 @@ mod tests {
             assert_eq!(
                 policy.is_satisfied_by(guest_view_rec_own),
                 is_read || is_payment_write
+            );
+        }
+    }
+
+    fn family_policy(row: &RoutePolicy) -> RouteAccessPolicy {
+        let RouteScope::FamilyScoped { policy } = row.scope else {
+            panic!("route {} {} must be family-scoped", row.method, row.path);
+        };
+        policy
+    }
+
+    #[test]
+    fn recurring_route_policies_gate_reads_writes_and_records() {
+        assert_eq!(RECURRING_ROUTE_POLICIES.len(), 8);
+        let id = MemberId::new_v4();
+        let owner = FamilyActor::new(id, Role::Owner, &[]);
+        let member = FamilyActor::new(id, Role::Member, &[]);
+        let child = FamilyActor::new(id, Role::Child, &GuestPermission::all());
+        let guest_view = FamilyActor::new(id, Role::Guest, &[GuestPermission::ViewRecurring]);
+        let guest_all = FamilyActor::new(id, Role::Guest, &GuestPermission::all());
+        let guest_none = FamilyActor::new(id, Role::Guest, &[]);
+
+        for row in RECURRING_ROUTE_POLICIES {
+            let policy = family_policy(row);
+            let is_read = row.method == "GET";
+            assert!(policy.is_satisfied_by(owner), "{} {}", row.method, row.path);
+            assert!(
+                policy.is_satisfied_by(member),
+                "{} {}",
+                row.method,
+                row.path
+            );
+            assert!(
+                !policy.is_satisfied_by(child),
+                "{} {}",
+                row.method,
+                row.path
+            );
+            assert!(
+                !policy.is_satisfied_by(guest_none),
+                "{} {}",
+                row.method,
+                row.path
+            );
+            assert_eq!(policy.is_satisfied_by(guest_view), is_read);
+            assert_eq!(policy.is_satisfied_by(guest_all), is_read);
+        }
+    }
+
+    #[test]
+    fn budget_route_policies_let_only_owner_write() {
+        assert_eq!(BUDGET_ROUTE_POLICIES.len(), 4);
+        let id = MemberId::new_v4();
+        let owner = FamilyActor::new(id, Role::Owner, &[]);
+        let member = FamilyActor::new(id, Role::Member, &[]);
+        let child = FamilyActor::new(id, Role::Child, &GuestPermission::all());
+        let guest_budget = FamilyActor::new(id, Role::Guest, &[GuestPermission::ViewBudget]);
+        let guest_all = FamilyActor::new(id, Role::Guest, &GuestPermission::all());
+
+        for row in BUDGET_ROUTE_POLICIES {
+            let policy = family_policy(row);
+            let is_read = row.method == "GET";
+            assert!(policy.is_satisfied_by(owner), "{} {}", row.method, row.path);
+            assert_eq!(policy.is_satisfied_by(member), is_read);
+            assert!(
+                !policy.is_satisfied_by(child),
+                "{} {}",
+                row.method,
+                row.path
+            );
+            assert_eq!(policy.is_satisfied_by(guest_budget), is_read);
+            assert_eq!(policy.is_satisfied_by(guest_all), is_read);
+        }
+    }
+
+    #[test]
+    fn goals_route_policies_let_child_read_and_contribute() {
+        assert_eq!(GOALS_ROUTE_POLICIES.len(), 8);
+        let id = MemberId::new_v4();
+        let owner = FamilyActor::new(id, Role::Owner, &[]);
+        let member = FamilyActor::new(id, Role::Member, &[]);
+        let child = FamilyActor::new(id, Role::Child, &[]);
+        let guest_goals = FamilyActor::new(id, Role::Guest, &[GuestPermission::ViewGoals]);
+        let guest_all = FamilyActor::new(id, Role::Guest, &GuestPermission::all());
+        let guest_none = FamilyActor::new(id, Role::Guest, &[]);
+
+        for row in GOALS_ROUTE_POLICIES {
+            let policy = family_policy(row);
+            let is_read = row.method == "GET";
+            let is_contribution = row.method == "POST" && row.path.contains("/contributions");
+            assert!(policy.is_satisfied_by(owner), "{} {}", row.method, row.path);
+            assert!(
+                policy.is_satisfied_by(member),
+                "{} {}",
+                row.method,
+                row.path
+            );
+            assert_eq!(policy.is_satisfied_by(child), is_read || is_contribution);
+            assert_eq!(policy.is_satisfied_by(guest_goals), is_read);
+            assert_eq!(policy.is_satisfied_by(guest_all), is_read);
+            assert!(
+                !policy.is_satisfied_by(guest_none),
+                "{} {}",
+                row.method,
+                row.path
             );
         }
     }

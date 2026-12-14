@@ -4,9 +4,14 @@
 //! Dependency rule: `ledger` imports `shared_kernel` and `accounts` only.
 
 pub mod category;
+pub mod errors;
+pub mod events;
 pub mod ports;
 pub mod transaction;
 pub mod value_objects;
+
+pub use errors::LedgerError;
+pub use events::LedgerEvent;
 
 pub use category::{Category, CategoryParams, CreateCategoryParams, UpdateCategoryParams};
 pub use ports::{

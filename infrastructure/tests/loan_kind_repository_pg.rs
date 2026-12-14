@@ -13,7 +13,7 @@ use testcontainers_modules::{
 };
 
 use domain::{
-    debt::{LoanKind, LoanKindName, LoanKindRepository},
+    debt::{DebtError, LoanKind, LoanKindName, LoanKindRepository},
     errors::DomainError,
     family::{Family, FamilyName, FamilyRepository, MemberDisplayName},
     shared_kernel::{CurrencyCode, FamilyActor, FamilyId, LoanId, LoanKindId, Role, UserId},
@@ -96,9 +96,9 @@ async fn custom_kind_crud_system_protection_and_loan_fk_preservation() -> Result
     let sys_err = rename_kind(&kind_repo, fid, sys_id, owner, "Hacked", now).await;
     assert_eq!(
         sys_err.unwrap_err(),
-        DomainError::CannotModifySystemLoanKind {
+        DomainError::Debt(DebtError::CannotModifySystemLoanKind {
             loan_kind_id: sys_id,
-        }
+        })
     );
 
     let loan_id = insert_raw_loan_referencing_kind(&pool, fid, custom.id()).await?;
@@ -108,9 +108,9 @@ async fn custom_kind_crud_system_protection_and_loan_fk_preservation() -> Result
     let del_err = rename_kind(&kind_repo, fid, custom.id(), owner, "After Del", now).await;
     assert_eq!(
         del_err.unwrap_err(),
-        DomainError::LoanKindDeleted {
+        DomainError::Debt(DebtError::LoanKindDeleted {
             loan_kind_id: custom.id(),
-        }
+        })
     );
     Ok(())
 }

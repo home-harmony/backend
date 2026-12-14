@@ -4,8 +4,13 @@
 //! Dependency rule: `family` imports only `shared_kernel`.
 
 pub mod entity;
+pub mod errors;
+pub mod events;
 pub mod ports;
 pub mod value_objects;
+
+pub use errors::FamilyError;
+pub use events::FamilyEvent;
 
 pub use entity::{
     Family, FamilyMember, FamilyMemberParams, FamilyParams, HashedInviteTokenParams, InviteToken,

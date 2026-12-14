@@ -5,9 +5,9 @@ use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
 
 use domain::accounts::{
-    AccountBalanceSnapshot, AccountBalanceSnapshotParams, AccountKind, AccountName, BankName,
-    LastFour, LedgerMovement, PaymentAccount, PaymentAccountParams, RegisterAccountParams,
-    UpdateAccountParams, compute_snapshots_forward, derive_current_balance,
+    AccountBalanceSnapshot, AccountBalanceSnapshotParams, AccountKind, AccountName, AccountsError,
+    AccountsEvent, BankName, LastFour, LedgerMovement, PaymentAccount, PaymentAccountParams,
+    RegisterAccountParams, UpdateAccountParams, compute_snapshots_forward, derive_current_balance,
 };
 use domain::errors::DomainError;
 use domain::events::DomainEvent;
@@ -577,7 +577,12 @@ fn assert_ac_01_credit_card_registration(
         "AC-01"
     );
     assert!(
-        matches!(events.as_slice(), [DomainEvent::AccountRegistered { .. }]),
+        matches!(
+            events.as_slice(),
+            [DomainEvent::Accounts(
+                AccountsEvent::AccountRegistered { .. }
+            )]
+        ),
         "AC-01: expected [AccountRegistered], got {events:?}"
     );
     Ok(())
@@ -600,7 +605,12 @@ fn assert_register_all_kinds_succeeds() -> Result<(), DomainError> {
         assert_eq!(account.kind(), kind, "AC-01");
         assert!(account.credit_limit().is_none(), "AC-01");
         assert!(
-            matches!(events.as_slice(), [DomainEvent::AccountRegistered { .. }]),
+            matches!(
+                events.as_slice(),
+                [DomainEvent::Accounts(
+                    AccountsEvent::AccountRegistered { .. }
+                )]
+            ),
             "AC-01"
         );
     }
@@ -614,7 +624,9 @@ fn assert_ac_02_rejects_kind(kind: AccountKind) -> Result<(), DomainError> {
     bad_reg.credit_limit = Some(pos_money(100_000, usd()?)?);
     assert_eq!(
         PaymentAccount::register(bad_reg).err(),
-        Some(DomainError::CreditLimitNotAllowed { kind }),
+        Some(DomainError::Accounts(
+            AccountsError::CreditLimitNotAllowed { kind }
+        )),
         "AC-02: register must reject credit_limit on {kind:?}"
     );
 
@@ -635,7 +647,9 @@ fn assert_ac_02_rejects_kind(kind: AccountKind) -> Result<(), DomainError> {
     };
     assert_eq!(
         account.update_details(bad_update),
-        Err(DomainError::CreditLimitNotAllowed { kind }),
+        Err(DomainError::Accounts(
+            AccountsError::CreditLimitNotAllowed { kind }
+        )),
         "AC-02: update_details must reject credit_limit on {kind:?}"
     );
     assert_eq!(
@@ -722,7 +736,12 @@ fn assert_ac_04_owner_can_register_for_other_member() -> Result<(), DomainError>
     let (account, events) = PaymentAccount::register_at(params, base_time())?;
     assert_eq!(account.owner_member_id(), target_owner_id, "AC-04");
     assert!(
-        matches!(events.as_slice(), [DomainEvent::AccountRegistered { .. }]),
+        matches!(
+            events.as_slice(),
+            [DomainEvent::Accounts(
+                AccountsEvent::AccountRegistered { .. }
+            )]
+        ),
         "AC-04"
     );
     Ok(())
@@ -1520,14 +1539,16 @@ fn assert_ac_18_forward_rebuild() -> Result<(), DomainError> {
     }
     let expected_events: Vec<DomainEvent> = snapshots
         .iter()
-        .map(|snap| DomainEvent::AccountBalanceSnapshotted {
-            family_id: account.family_id(),
-            account_id: account.id(),
-            snapshot_id: snap.id(),
-            year_month: snap.year_month(),
-            closing_balance: snap.closing_balance().clone(),
-            as_of,
-            occurred_at: snap.computed_at(),
+        .map(|snap| {
+            DomainEvent::Accounts(AccountsEvent::AccountBalanceSnapshotted {
+                family_id: account.family_id(),
+                account_id: account.id(),
+                snapshot_id: snap.id(),
+                year_month: snap.year_month(),
+                closing_balance: snap.closing_balance().clone(),
+                as_of,
+                occurred_at: snap.computed_at(),
+            })
         })
         .collect();
     assert_eq!(
@@ -1545,7 +1566,9 @@ fn assert_ac_19_month_not_closed() -> Result<(), DomainError> {
     let too_early = utc_rfc3339("2026-12-01T00:05:00Z")?;
     assert_eq!(
         compute_snapshots_forward(&account, nov, nov, &[], as_of, too_early).map(|_| ()),
-        Err(DomainError::MonthNotClosed { year_month: nov }),
+        Err(DomainError::Accounts(AccountsError::MonthNotClosed {
+            year_month: nov
+        })),
         "AC-19: EOM + lag >= now"
     );
     let closed = utc_rfc3339("2026-12-01T00:06:00Z")?;

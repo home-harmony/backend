@@ -19,7 +19,7 @@ use crate::handlers::publish_best_effort;
 /// Rebuilds one account's snapshots for `scope` from the full ledger, persists them, and
 /// publishes one `AccountBalanceSnapshotted` per **persisted** row (`R6`).
 ///
-/// Fails with [`DomainError::MonthNotClosed`] for a month-end close of a month that has not
+/// Fails with [`domain::accounts::AccountsError::MonthNotClosed`] for a month-end close of a month that has not
 /// ended plus `WATERMARK_LAG` (`D7`). Returns an empty `Vec` when `scope` selects no month.
 #[allow(clippy::too_many_arguments)]
 pub async fn rebuild_account_snapshots<R, S, P>(

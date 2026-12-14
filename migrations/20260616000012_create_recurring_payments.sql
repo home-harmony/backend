@@ -11,8 +11,8 @@ CREATE TABLE IF NOT EXISTS recurring_payments (
   amount_currency      CHAR(3)       NOT NULL,
   is_variable_amount   BOOLEAN       NOT NULL DEFAULT false,
   frequency            VARCHAR(20)   NOT NULL CHECK (frequency IN ('monthly','quarterly','annual','irregular')),
-  frequency_config     JSONB         NOT NULL DEFAULT '{}'::jsonb,  -- JSON config
-  payment_account_id   UUID,
+  frequency_config     JSONB         NOT NULL DEFAULT '{}'::jsonb,  -- {"due_day": 1..28 | "last", "anchor_month"?: 1..12}; '{}' for irregular (S6-P0-6)
+  payment_account_id   UUID          NOT NULL,                       -- recording needs an account (RC Q1)
   category_id          UUID          NOT NULL REFERENCES ledger_categories(id),
   linked_loan_id       UUID,
   next_due_date        DATE,

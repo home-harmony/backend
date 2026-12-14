@@ -7,6 +7,10 @@
 //! Rate convention: one stored rate means `1 quote_currency = rate base_currency`, where
 //! `base_currency` is usually the family's home currency (e.g. MDL).
 
+pub mod errors;
+
+pub use errors::FxError;
+
 use std::cmp::Ordering;
 use std::future::Future;
 
@@ -87,9 +91,9 @@ impl RateProvider {
         match value.trim() {
             "bnm" => Ok(Self::Bnm),
             "ecb" => Ok(Self::Ecb),
-            other => Err(DomainError::InvalidExchangeRate {
+            other => Err(DomainError::Fx(FxError::InvalidExchangeRate {
                 reason: format!("unknown provider '{other}'"),
-            }),
+            })),
         }
     }
 
@@ -113,15 +117,15 @@ impl ExchangeRate {
         rate_date: NaiveDate,
     ) -> Result<Self, DomainError> {
         if base_currency == quote_currency {
-            return Err(DomainError::InvalidExchangeRate {
+            return Err(DomainError::Fx(FxError::InvalidExchangeRate {
                 reason: format!("base and quote are both {base_currency}"),
-            });
+            }));
         }
         let rate = round_rate(rate);
         if rate <= Decimal::ZERO {
-            return Err(DomainError::InvalidExchangeRate {
+            return Err(DomainError::Fx(FxError::InvalidExchangeRate {
                 reason: format!("rate must be positive, got {rate}"),
-            });
+            }));
         }
         Ok(Self {
             provider,

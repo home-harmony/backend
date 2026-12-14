@@ -11,6 +11,9 @@ members = [
     "lambdas/cognito_pre_signup",
     "lambdas/snapshot_worker",
     "lambdas/exchange_rate_fetcher",
+    "lambdas/recurring_service",
+    "lambdas/budget_service",
+    "lambdas/planning_service",
 ]
 resolver = "2"
 

@@ -15,7 +15,7 @@ use api::{
 };
 use domain::{
     errors::DomainError,
-    fx::{ExchangeRateRepository, RATE_SCALE, lookup_rate, pair_label},
+    fx::{ExchangeRateRepository, FxError, RATE_SCALE, lookup_rate, pair_label},
 };
 
 use crate::{
@@ -61,9 +61,9 @@ async fn exchange_rate_workflow<E: ExchangeRateRepository>(
     let (base, quote) = (params.base_currency, params.quote_currency);
     let rows = repo.find_candidates(&base, &quote, on_date).await?;
     let Some(found) = lookup_rate(&rows, &base, &quote, on_date) else {
-        return Err(DomainError::ExchangeRateUnavailable {
+        return Err(DomainError::Fx(FxError::ExchangeRateUnavailable {
             missing_pairs: vec![pair_label(&base, &quote)],
-        });
+        }));
     };
     let mut rate = found.rate;
     rate.rescale(RATE_SCALE);

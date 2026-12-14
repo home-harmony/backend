@@ -343,6 +343,24 @@ Resources:
             ApiId: !Ref FamilyLedgerApi
             Path: /loans/repayment-plan/generate
             Method: POST
+        GetRepaymentPlan:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans/repayment-plan
+            Method: GET
+        LinkLoan:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans/{id}/link
+            Method: POST
+        UnlinkLoan:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /loans/{id}/unlink
+            Method: POST
         GetLoan:
           Type: HttpApi
           Properties:
@@ -378,6 +396,183 @@ Resources:
           Properties:
             ApiId: !Ref FamilyLedgerApi
             Path: /loans/{id}/payments/{payment_id}/reverse
+            Method: POST
+
+  # ─── Recurring Payments Microservice Lambda (Sprint 6, S6-P0-2) ─────────────
+  # B0 skeleton: routes are authorized by RECURRING_ROUTE_POLICIES and answer 501 until B1–B2.
+  FamilyLedgerRecurringServiceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "familyledger-recurring-service-${Environment}"
+      Description: "Recurring Payments bounded context API (bills, subscriptions, rent, loan-bound insurance, records)"
+      CodeUri: ../../target/lambda/recurring_service/
+      Handler: bootstrap
+      Role:
+        Fn::ImportValue: !Sub "${DataStackName}-ServiceRoleArn"
+      Environment:
+        Variables:
+          DSQL_ENDPOINT: !Sub "${DsqlClusterIdentifier}.dsql.${AWS::Region}.on.aws"
+          DSQL_USER: !Ref DsqlUser
+          EVENT_BUS_NAME:
+            Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
+      Events:
+        ListRecurringPayments:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /recurring
+            Method: GET
+        CreateRecurringPayment:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /recurring
+            Method: POST
+        GetRecurringPayment:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /recurring/{id}
+            Method: GET
+        UpdateRecurringPayment:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /recurring/{id}
+            Method: PUT
+        DeleteRecurringPayment:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /recurring/{id}
+            Method: DELETE
+        ListRecurringPaymentRecords:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /recurring/{id}/records
+            Method: GET
+        RecordRecurringPayment:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /recurring/{id}/records
+            Method: POST
+        ReverseRecurringPaymentRecord:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /recurring/{id}/records/{record_id}/reverse
+            Method: POST
+
+  # ─── Monthly Budget Microservice Lambda (Sprint 6, S6-P0-2, ADR-0013) ───────
+  # B0 skeleton: routes are authorized by BUDGET_ROUTE_POLICIES and answer 501 until B3–B4.
+  FamilyLedgerBudgetServiceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "familyledger-budget-service-${Environment}"
+      Description: "Budget & Limits bounded context API (monthly draft, envelopes, Owner approval, TDS)"
+      CodeUri: ../../target/lambda/budget_service/
+      Handler: bootstrap
+      Role:
+        Fn::ImportValue: !Sub "${DataStackName}-ServiceRoleArn"
+      Environment:
+        Variables:
+          DSQL_ENDPOINT: !Sub "${DsqlClusterIdentifier}.dsql.${AWS::Region}.on.aws"
+          DSQL_USER: !Ref DsqlUser
+          EVENT_BUS_NAME:
+            Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
+      Events:
+        CreateBudgetDraft:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /budget/{year}/{month}
+            Method: POST
+        GetBudget:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /budget/{year}/{month}
+            Method: GET
+        ReplaceBudgetEnvelopes:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /budget/{year}/{month}/envelopes
+            Method: PUT
+        ApproveBudget:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /budget/{year}/{month}/approve
+            Method: POST
+
+  # ─── Savings Goals Microservice Lambda (Sprint 6, S6-P0-2) ──────────────────
+  # B0 skeleton: routes are authorized by GOALS_ROUTE_POLICIES and answer 501 until B5.
+  FamilyLedgerPlanningServiceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "familyledger-planning-service-${Environment}"
+      Description: "Future Planning bounded context API (savings goals, contributions, pace)"
+      CodeUri: ../../target/lambda/planning_service/
+      Handler: bootstrap
+      Role:
+        Fn::ImportValue: !Sub "${DataStackName}-ServiceRoleArn"
+      Environment:
+        Variables:
+          DSQL_ENDPOINT: !Sub "${DsqlClusterIdentifier}.dsql.${AWS::Region}.on.aws"
+          DSQL_USER: !Ref DsqlUser
+          EVENT_BUS_NAME:
+            Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
+      Events:
+        ListGoals:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /goals
+            Method: GET
+        CreateGoal:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /goals
+            Method: POST
+        GetGoal:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /goals/{id}
+            Method: GET
+        UpdateGoal:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /goals/{id}
+            Method: PUT
+        DeleteGoal:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /goals/{id}
+            Method: DELETE
+        ListGoalContributions:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /goals/{id}/contributions
+            Method: GET
+        RecordGoalContribution:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /goals/{id}/contributions
+            Method: POST
+        ReverseGoalContribution:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FamilyLedgerApi
+            Path: /goals/{id}/contributions/{contribution_id}/reverse
             Method: POST
 
   # ─── Snapshot Worker (ADR-0006 §A6) ─────────────────────────────────────────
@@ -950,6 +1145,18 @@ Outputs:
     Value: !Ref FamilyLedgerDebtPlannerServiceFunction
   DebtPlannerServiceFunctionArn:
     Value: !GetAtt FamilyLedgerDebtPlannerServiceFunction.Arn
+  RecurringServiceFunctionName:
+    Value: !Ref FamilyLedgerRecurringServiceFunction
+  RecurringServiceFunctionArn:
+    Value: !GetAtt FamilyLedgerRecurringServiceFunction.Arn
+  BudgetServiceFunctionName:
+    Value: !Ref FamilyLedgerBudgetServiceFunction
+  BudgetServiceFunctionArn:
+    Value: !GetAtt FamilyLedgerBudgetServiceFunction.Arn
+  PlanningServiceFunctionName:
+    Value: !Ref FamilyLedgerPlanningServiceFunction
+  PlanningServiceFunctionArn:
+    Value: !GetAtt FamilyLedgerPlanningServiceFunction.Arn
   SnapshotWorkerFunctionName:
     Value: !Ref FamilyLedgerSnapshotWorkerFunction
   SnapshotWorkerFunctionArn:

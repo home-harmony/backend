@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 
 use domain::{
     events::DomainEvent,
-    ledger::TransactionKind,
+    family::FamilyEvent,
+    ledger::{LedgerEvent, TransactionKind},
     shared_kernel::{
         AccountId, CategoryId, CurrencyCode, FamilyId, MemberId, PositiveMoney, TransactionId,
         YearMonth,
@@ -36,7 +37,7 @@ fn usd(cents: i64) -> PositiveMoney {
 }
 
 fn deleted_event(family_id: FamilyId, account: AccountId, original: DateTime<Utc>) -> DomainEvent {
-    DomainEvent::TransactionDeleted {
+    DomainEvent::Ledger(LedgerEvent::TransactionDeleted {
         family_id,
         transaction_id: TransactionId::now_v7(),
         kind: TransactionKind::Expense,
@@ -48,7 +49,7 @@ fn deleted_event(family_id: FamilyId, account: AccountId, original: DateTime<Utc
         original_occurred_at: original,
         deleted_by: MemberId::new_v4(),
         occurred_at: utc(2026, 12, 3),
-    }
+    })
 }
 
 fn recorded_transfer(
@@ -57,7 +58,7 @@ fn recorded_transfer(
     dst: AccountId,
     at: DateTime<Utc>,
 ) -> DomainEvent {
-    DomainEvent::TransactionRecorded {
+    DomainEvent::Ledger(LedgerEvent::TransactionRecorded {
         family_id,
         transaction_id: TransactionId::now_v7(),
         recorded_by: MemberId::new_v4(),
@@ -69,7 +70,7 @@ fn recorded_transfer(
         category_id: None,
         amendment_of_id: None,
         occurred_at: at,
-    }
+    })
 }
 
 fn sqs_record(message_id: &str, event: &DomainEvent) -> Value {
@@ -129,7 +130,7 @@ fn affected_accounts_uses_original_business_month_for_deletes_and_both_legs_for_
         ])
     );
 
-    let reversal_ledgerized = DomainEvent::LoanPaymentReversalLedgerized {
+    let reversal_ledgerized = DomainEvent::Ledger(LedgerEvent::LoanPaymentReversalLedgerized {
         family_id,
         payment_id: domain::shared_kernel::LoanPaymentId::now_v7(),
         reversal_transaction_id: TransactionId::now_v7(),
@@ -140,18 +141,18 @@ fn affected_accounts_uses_original_business_month_for_deletes_and_both_legs_for_
         original_occurred_at: utc(2026, 9, 10),
         reversed_by: MemberId::new_v4(),
         occurred_at: utc(2026, 12, 3),
-    };
+    });
     assert_eq!(
         affected_accounts(&reversal_ledgerized).ok(),
         Some(vec![((family_id, a), ym("2026-09"))])
     );
 
-    let unrelated = DomainEvent::MemberRemoved {
+    let unrelated = DomainEvent::Family(FamilyEvent::MemberRemoved {
         family_id,
         member_id: MemberId::new_v4(),
         removed_by: MemberId::new_v4(),
         occurred_at: utc(2026, 11, 2),
-    };
+    });
     assert_eq!(affected_accounts(&unrelated).ok(), Some(Vec::new()));
 }
 

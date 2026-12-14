@@ -14,7 +14,10 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::value_objects::{AccountKind, AccountName, BankName, LastFour};
+use super::{
+    errors::AccountsError,
+    value_objects::{AccountKind, AccountName, BankName, LastFour},
+};
 use crate::{
     errors::DomainError,
     events::DomainEvent,
@@ -315,7 +318,9 @@ fn validate_credit_limit(
         return Ok(());
     };
     if kind != AccountKind::CreditCard {
-        return Err(DomainError::CreditLimitNotAllowed { kind });
+        return Err(DomainError::Accounts(
+            AccountsError::CreditLimitNotAllowed { kind },
+        ));
     }
     validate_currency(expected_currency, limit.currency())
 }
@@ -338,14 +343,14 @@ fn build_registered_event(
     currency: &CurrencyCode,
     occurred_at: DateTime<Utc>,
 ) -> DomainEvent {
-    DomainEvent::AccountRegistered {
+    DomainEvent::Accounts(super::AccountsEvent::AccountRegistered {
         family_id,
         account_id,
         owner_member_id,
         kind,
         currency: currency.clone(),
         occurred_at,
-    }
+    })
 }
 
 fn build_account(

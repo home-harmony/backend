@@ -26,9 +26,9 @@ use domain::{
     errors::DomainError,
     events::DomainEvent,
     family::{
-        Family, FamilyMember, FamilyName, FamilyParams, FamilyRepository, FamilySummary, InviteTtl,
-        MemberAccess, MemberDisplayName, MemberSummary, MembershipReader, Relationship, TokenScope,
-        UserFamilySummary,
+        Family, FamilyError, FamilyMember, FamilyName, FamilyParams, FamilyRepository,
+        FamilySummary, InviteTtl, MemberAccess, MemberDisplayName, MemberSummary, MembershipReader,
+        Relationship, TokenScope, UserFamilySummary,
     },
     shared_kernel::{
         CurrencyCode, FamilyId, GuestPermission, InviteTokenId, MemberId, Role, Updated, UserId,
@@ -162,7 +162,9 @@ impl FamilyRepository for InMemoryFamilyRepo {
         let idx = guard
             .iter()
             .position(|f| f.id() == family_id)
-            .ok_or(DomainError::FamilyNotFound { family_id })?;
+            .ok_or(DomainError::Family(FamilyError::FamilyNotFound {
+                family_id,
+            }))?;
         let mut working = clone_with_scope(&guard[idx], scope);
         let (value, events) = op(&mut working)?;
         if !events.is_empty() || profile_changed(&guard[idx], &working) {
@@ -229,7 +231,9 @@ impl FamilyRepository for StubMissingFamilyRepo {
         T: Send,
         F: Fn(&mut Family) -> Result<(T, Vec<DomainEvent>), DomainError> + Send + Sync,
     {
-        Err(DomainError::FamilyNotFound { family_id })
+        Err(DomainError::Family(FamilyError::FamilyNotFound {
+            family_id,
+        }))
     }
 }
 

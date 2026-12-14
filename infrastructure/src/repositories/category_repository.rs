@@ -10,6 +10,7 @@ use domain::{
     events::DomainEvent,
     ledger::{
         Category, CategoryIcon, CategoryKind, CategoryName, CategoryParams, CategoryRepository,
+        LedgerError,
     },
     shared_kernel::{CategoryId, FamilyId, HexColor, Updated},
 };
@@ -145,9 +146,11 @@ impl CategoryRepository for DsqlCategoryRepository {
 
     async fn insert_new(&self, category: &Category) -> Result<(), DomainError> {
         if category.is_system() {
-            return Err(DomainError::CannotModifySystemCategory {
-                category_id: category.id(),
-            });
+            return Err(DomainError::Ledger(
+                LedgerError::CannotModifySystemCategory {
+                    category_id: category.id(),
+                },
+            ));
         }
 
         retry_on_occ(&self.occ_config, || attempt_insert(&self.pool, category))
@@ -236,9 +239,11 @@ async fn insert_category_row(
     category: &Category,
 ) -> Result<(), TxFailure> {
     let Some(family_id) = category.family_id() else {
-        return Err(TxFailure::Domain(DomainError::CannotModifySystemCategory {
-            category_id: category.id(),
-        }));
+        return Err(TxFailure::Domain(DomainError::Ledger(
+            LedgerError::CannotModifySystemCategory {
+                category_id: category.id(),
+            },
+        )));
     };
 
     sqlx::query(
@@ -287,9 +292,11 @@ where
     let mut category = reconstitute_category(row)?;
     let (value, events) = op(&mut category)?;
     if category.is_system() {
-        return Err(TxFailure::Domain(DomainError::CannotModifySystemCategory {
-            category_id: category.id(),
-        }));
+        return Err(TxFailure::Domain(DomainError::Ledger(
+            LedgerError::CannotModifySystemCategory {
+                category_id: category.id(),
+            },
+        )));
     }
     update_category_row(conn, family_id, &category).await?;
     Ok(Updated { value, events })

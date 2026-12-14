@@ -17,7 +17,7 @@ use common::{
 };
 use domain::{
     accounts::AccountKind,
-    debt::{AnnualInterestRate, LenderName, Loan, LoanName, LoanParams, LoanStatus},
+    debt::{AnnualInterestRate, DebtEvent, LenderName, Loan, LoanName, LoanParams, LoanStatus},
     events::DomainEvent,
     ledger::AccountAccess,
     shared_kernel::{
@@ -383,15 +383,15 @@ async fn post_loan_payment_records_partial_and_payoff_and_emits_expected_events(
     assert_eq!(events.len(), 3);
     assert!(matches!(
         &events[0],
-        DomainEvent::LoanPaymentRecorded { loan_name, destination_account_id: None, .. }
+        DomainEvent::Debt(DebtEvent::LoanPaymentRecorded { loan_name, destination_account_id: None, .. })
             if loan_name.as_str() == "Car Loan"
     ));
     assert!(matches!(
         &events[1],
-        DomainEvent::LoanPaymentRecorded { .. }
+        DomainEvent::Debt(DebtEvent::LoanPaymentRecorded { .. })
     ));
     assert!(
-        matches!(&events[2], DomainEvent::LoanPaidOff { loan_id, .. } if *loan_id == loan.id())
+        matches!(&events[2], DomainEvent::Debt(DebtEvent::LoanPaidOff { loan_id, .. }) if *loan_id == loan.id())
     );
 }
 
@@ -1039,7 +1039,7 @@ async fn reverse_loan_payment_enforces_seven_actor_rbac_validation_and_reopens_p
         spy.events()
             .await
             .iter()
-            .any(|e| matches!(e, DomainEvent::LoanPaymentReversed { .. }))
+            .any(|e| matches!(e, DomainEvent::Debt(DebtEvent::LoanPaymentReversed { .. })))
     );
 }
 
@@ -1246,7 +1246,7 @@ async fn ln_56_cross_currency_payment_lists_replays_and_reverses_by_source_amoun
     );
     assert!(matches!(
         spy.events().await.first(),
-        Some(DomainEvent::LoanPaymentRecorded { source_amount: Some(source), .. })
+        Some(DomainEvent::Debt(DebtEvent::LoanPaymentRecorded { source_amount: Some(source), .. }))
             if source.amount() == dec!(4875.00) && source.currency().as_str() == "MDL"
     ));
 

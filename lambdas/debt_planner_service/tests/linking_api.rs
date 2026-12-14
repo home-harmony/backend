@@ -21,7 +21,7 @@ use common::{
 };
 use domain::{
     accounts::AccountKind,
-    debt::LoanKind,
+    debt::{DebtEvent, LoanKind},
     events::DomainEvent,
     ledger::AccountAccess,
     shared_kernel::{AccountId, CurrencyCode, LoanKindId, MemberId, SignedMoney},
@@ -462,11 +462,11 @@ async fn ln_26_payment_on_a_linked_loan_goes_into_the_card_principal_only() {
     assert_eq!(events.len(), events_before + 1);
     assert!(matches!(
         events.last(),
-        Some(DomainEvent::LoanPaymentRecorded {
+        Some(DomainEvent::Debt(DebtEvent::LoanPaymentRecorded {
             source_account_id,
             destination_account_id: Some(dest),
             ..
-        }) if *source_account_id == w.payer.account_id && *dest == w.card.account_id
+        })) if *source_account_id == w.payer.account_id && *dest == w.card.account_id
     ));
 
     // (b) more than the derived balance: accepted, floors at zero, still active.
@@ -585,7 +585,10 @@ async fn ln_57_post_loans_with_linked_account_id_registers_and_links_in_one_step
     assert_eq!(json["status"], "active");
     let events = w.spy.events().await;
     assert_eq!(events.len(), 1);
-    assert!(matches!(events[0], DomainEvent::LoanRegistered { .. }));
+    assert!(matches!(
+        events[0],
+        DomainEvent::Debt(DebtEvent::LoanRegistered { .. })
+    ));
 
     // (c) the card is already linked.
     w.problem(

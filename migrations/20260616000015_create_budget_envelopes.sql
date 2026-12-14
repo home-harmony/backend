@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS budget_envelopes (
   family_id           UUID          NOT NULL REFERENCES family_families(id),
   budget_id           UUID          NOT NULL,
   category_id         UUID          NOT NULL REFERENCES ledger_categories(id),
+  kind                VARCHAR(16)   NOT NULL CHECK (kind IN ('committed','discretionary')),  -- S6-P0-8
   limit_amount_value  NUMERIC(19,4) NOT NULL,
   limit_currency      CHAR(3)       NOT NULL,
   order_index         SMALLINT      NOT NULL DEFAULT 0,

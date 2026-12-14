@@ -19,12 +19,12 @@ use domain::{
         AccountKind, AccountName, PaymentAccount, PaymentAccountRepository, RegisterAccountParams,
     },
     debt::{
-        AnnualInterestRate, LenderName, LinkedAccountBalanceReader, Loan, LoanKind, LoanKindName,
-        LoanKindRepository, LoanName, LoanPaymentIdempotencyPayload, LoanPaymentListFilter,
-        LoanRepository, LoanStatus, PaymentPurpose, PlanLoanInput, PlanLoanStatus, PortfolioHash,
-        RecordLoanPaymentOutcome, RecordLoanPaymentParams, RegisterLoanParams, RepaymentPlan,
-        RepaymentPlanCalculator, RepaymentPlanInput, RepaymentPlanRepository, Strategy,
-        UpdateLoanParams,
+        AnnualInterestRate, DebtError, LenderName, LinkedAccountBalanceReader, Loan, LoanKind,
+        LoanKindName, LoanKindRepository, LoanName, LoanPaymentIdempotencyPayload,
+        LoanPaymentListFilter, LoanRepository, LoanStatus, PaymentPurpose, PlanLoanInput,
+        PlanLoanStatus, PortfolioHash, RecordLoanPaymentOutcome, RecordLoanPaymentParams,
+        RegisterLoanParams, RepaymentPlan, RepaymentPlanCalculator, RepaymentPlanInput,
+        RepaymentPlanRepository, Strategy, UpdateLoanParams,
     },
     errors::DomainError,
     family::{Family, FamilyName, FamilyRepository, MemberDisplayName},
@@ -137,7 +137,7 @@ async fn concurrent_update_and_soft_delete_serialize_cleanly_under_occ() -> Resu
     let ok_count = outcomes.iter().filter(|r| r.is_ok()).count();
     let del_count = outcomes
         .iter()
-        .filter(|r| matches!(r, Err(DomainError::LoanDeleted { .. })))
+        .filter(|r| matches!(r, Err(DomainError::Debt(DebtError::LoanDeleted { .. }))))
         .count();
     assert!(ok_count == 2 || (ok_count == 1 && del_count == 1));
 
@@ -362,7 +362,7 @@ async fn ln_56_cross_currency_payment_persists_source_amount_and_replays_by_it()
     assert_eq!(created.source_amount(), Some(&source));
     assert!(matches!(
         events.first(),
-        Some(domain::events::DomainEvent::LoanPaymentRecorded { source_amount: Some(s), .. })
+        Some(domain::events::DomainEvent::Debt(domain::debt::DebtEvent::LoanPaymentRecorded { source_amount: Some(s), .. }))
             if s == &source
     ));
 
@@ -580,9 +580,9 @@ async fn reverse_payment_pg_enforces_lifo_latest_reopens_paid_off_and_links_reve
         .await;
     assert_eq!(
         err_p1,
-        Err(DomainError::PaymentNotLatest {
+        Err(DomainError::Debt(DebtError::PaymentNotLatest {
             payment_id: p1.id()
-        })
+        }))
     );
 
     // Reversing P2 reopens loan to Active and restores balance = 2500.00.
@@ -647,7 +647,8 @@ async fn ln_50_paid_date_lower_bound_uses_latest_non_reversed_payment_in_locked_
     let too_early = record_pg_payment(&loan_repo, pay(d(2027, 1, 19))).await;
     assert!(matches!(
         too_early,
-        Err(DomainError::InvalidPaymentDate { earliest, .. }) if earliest == d(2027, 1, 20)
+        Err(DomainError::Debt(DebtError::InvalidPaymentDate { earliest, .. }))
+            if earliest == d(2027, 1, 20)
     ));
 
     loan_repo
@@ -660,7 +661,8 @@ async fn ln_50_paid_date_lower_bound_uses_latest_non_reversed_payment_in_locked_
     let before_latest = record_pg_payment(&loan_repo, pay(d(2026, 12, 19))).await;
     assert!(matches!(
         before_latest,
-        Err(DomainError::InvalidPaymentDate { earliest, .. }) if earliest == d(2026, 12, 20)
+        Err(DomainError::Debt(DebtError::InvalidPaymentDate { earliest, .. }))
+            if earliest == d(2026, 12, 20)
     ));
     Ok(())
 }
@@ -690,7 +692,10 @@ async fn ln_05_update_keeps_soft_deleted_kind_when_unchanged_but_rejects_switchi
     assert_eq!(reloaded.loan.loan_kind_id(), custom.id());
 
     let switch = apply_sample_update(&loan_repo, fid, on_system.id(), owner, &deleted_kind).await;
-    assert!(matches!(switch, Err(DomainError::LoanKindDeleted { .. })));
+    assert!(matches!(
+        switch,
+        Err(DomainError::Debt(DebtError::LoanKindDeleted { .. }))
+    ));
     Ok(())
 }
 
@@ -725,9 +730,9 @@ async fn ln_23_concurrent_links_of_one_card_commit_once_and_deleted_loans_releas
         link(Arc::clone(&shared), l2.id(), card_c.id()),
     );
     let (res_1, res_2) = (res_1?, res_2?);
-    let already = Err(DomainError::AccountAlreadyLinked {
+    let already = Err(DomainError::Debt(DebtError::AccountAlreadyLinked {
         account_id: card_c.id(),
-    });
+    }));
     let (winner, loser) = match (&res_1, &res_2) {
         (Ok(_), Err(_)) => {
             assert_eq!(res_2.map(|_| ()), already);
@@ -969,7 +974,8 @@ async fn record_linked_pg_payment(
             idempotency_key,
             &expected,
             move |loan, payer, linked_card, latest_paid_date| {
-                let card = linked_card.ok_or(DomainError::LoanNotLinked { loan_id })?;
+                let card =
+                    linked_card.ok_or(DomainError::Debt(DebtError::LoanNotLinked { loan_id }))?;
                 loan.record_linked_payment_at(
                     params.clone(),
                     payer,

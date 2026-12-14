@@ -6,9 +6,14 @@
 //! only edge between the two contexts.
 
 pub mod account_balance_snapshot;
+pub mod errors;
+pub mod events;
 pub mod payment_account;
 pub mod ports;
 pub mod value_objects;
+
+pub use errors::AccountsError;
+pub use events::AccountsEvent;
 
 pub use account_balance_snapshot::{
     AccountBalanceSnapshot, AccountBalanceSnapshotParams, WATERMARK_LAG, compute_snapshots_forward,

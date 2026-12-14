@@ -120,7 +120,9 @@ pub trait CategoryRepository: Send + Sync {
     /// Atomic read -> mutate -> write of one [`Category`] inside an OCC-retried transaction.
     ///
     /// Loads both custom (`family_id = $2`) and system (`family_id IS NULL`) rows so domain
-    /// methods surface [`DomainError::CannotModifySystemCategory`] (`409`) for system rows
+    /// methods surface
+    /// [`LedgerError::CannotModifySystemCategory`](super::LedgerError::CannotModifySystemCategory)
+    /// (`409`) for system rows
     /// and [`DomainError::CategoryNotFound`] (`404`) when missing or owned by another family.
     fn update<T, F>(
         &self,
@@ -228,7 +230,8 @@ pub trait TransactionRepository: Send + Sync {
     /// invokes `build(original, state, ctx)`, and inserts both the `Reversal` and `Corrected` rows
     /// inside an OCC-retried transaction.
     ///
-    /// Returns [`DomainError::TransactionNotFound`] when `target_id` does not exist in `family_id`.
+    /// Returns [`LedgerError::TransactionNotFound`](super::LedgerError::TransactionNotFound) when
+    /// `target_id` does not exist in `family_id`.
     /// `build` may execute more than once on OCC retry, so it must be pure with respect to
     /// external state. Returning `Err` rolls back without retry.
     #[allow(clippy::too_many_arguments)]
@@ -256,7 +259,8 @@ pub trait TransactionRepository: Send + Sync {
     /// (`FOR KEY SHARE`, soft-deleted included), checks whether it has already been amended,
     /// invokes `op(&mut tx, &state)`, and persists `deleted_at` inside an OCC-retried transaction.
     ///
-    /// Returns [`DomainError::TransactionNotFound`] when `target_id` does not exist in `family_id`.
+    /// Returns [`LedgerError::TransactionNotFound`](super::LedgerError::TransactionNotFound) when
+    /// `target_id` does not exist in `family_id`.
     /// `op` may execute more than once on OCC retry, so it must be pure with respect to external
     /// state. Returning `Err` rolls back without retry.
     fn soft_delete<F>(

@@ -10,6 +10,7 @@ use domain::{
     debt::{LedgerSweepClaim, LoanPayment, LoanRepository, PendingLedgerizationPayment},
     errors::DomainError,
     events::DomainEvent,
+    ledger::LedgerEvent,
     shared_kernel::{EventPublisher, LoanPaymentId},
 };
 use infrastructure::events::consumer::{self, EventHandler};
@@ -74,22 +75,22 @@ where
     /// Processes one [`DomainEvent`]; unrelated events are acknowledged without action.
     pub async fn handle_event(&self, event: &DomainEvent) -> Result<(), DomainError> {
         match event {
-            DomainEvent::LoanPaymentLedgerized {
+            DomainEvent::Ledger(LedgerEvent::LoanPaymentLedgerized {
                 family_id,
                 payment_id,
                 transaction_id,
                 ..
-            } => {
+            }) => {
                 self.loans
                     .link_payment_transaction(*family_id, *payment_id, *transaction_id)
                     .await
             }
-            DomainEvent::LoanPaymentReversalLedgerized {
+            DomainEvent::Ledger(LedgerEvent::LoanPaymentReversalLedgerized {
                 family_id,
                 payment_id,
                 reversal_transaction_id,
                 ..
-            } => {
+            }) => {
                 self.loans
                     .link_payment_reversal_transaction(
                         *family_id,
@@ -295,7 +296,7 @@ mod tests {
     use super::*;
     use domain::{
         debt::{
-            LinkedCard, Loan, LoanName, LoanPayment, LoanPaymentIdempotencyPayload,
+            DebtError, LinkedCard, Loan, LoanName, LoanPayment, LoanPaymentIdempotencyPayload,
             LoanPaymentListFilter, LoanPaymentParams, LoanWithKind, PaymentPurpose,
             RecordLoanPaymentOutcome,
         },
@@ -346,7 +347,7 @@ mod tests {
             _: AccountId,
             _: F,
         ) -> Result<Updated<Loan>, DomainError> {
-            Err(DomainError::LoanNotFound { loan_id: id })
+            Err(DomainError::Debt(DebtError::LoanNotFound { loan_id: id }))
         }
         async fn update<
             T: Send,
@@ -357,7 +358,7 @@ mod tests {
             id: LoanId,
             _: F,
         ) -> Result<Updated<T>, DomainError> {
-            Err(DomainError::LoanNotFound { loan_id: id })
+            Err(DomainError::Debt(DebtError::LoanNotFound { loan_id: id }))
         }
         async fn record_payment<
             F: Fn(
@@ -377,7 +378,7 @@ mod tests {
             _: &LoanPaymentIdempotencyPayload,
             _: F,
         ) -> Result<(RecordLoanPaymentOutcome, Vec<DomainEvent>), DomainError> {
-            Err(DomainError::LoanNotFound { loan_id: id })
+            Err(DomainError::Debt(DebtError::LoanNotFound { loan_id: id }))
         }
         async fn list_payments_keyset(
             &self,
@@ -422,7 +423,7 @@ mod tests {
             _: LoanPaymentId,
             _: F,
         ) -> Result<(LoanPayment, Vec<DomainEvent>), DomainError> {
-            Err(DomainError::LoanNotFound { loan_id: id })
+            Err(DomainError::Debt(DebtError::LoanNotFound { loan_id: id }))
         }
         async fn link_payment_reversal_transaction(
             &self,

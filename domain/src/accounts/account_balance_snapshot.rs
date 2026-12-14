@@ -17,7 +17,7 @@
 use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::{payment_account::PaymentAccount, ports::LedgerMovement};
+use super::{errors::AccountsError, payment_account::PaymentAccount, ports::LedgerMovement};
 use crate::{
     errors::DomainError,
     events::DomainEvent,
@@ -117,7 +117,7 @@ impl AccountBalanceSnapshot {
     /// The `AccountBalanceSnapshotted` event describing this (persisted) snapshot (`R6`).
     #[must_use]
     pub fn snapshotted_event(&self) -> DomainEvent {
-        DomainEvent::AccountBalanceSnapshotted {
+        DomainEvent::Accounts(super::AccountsEvent::AccountBalanceSnapshotted {
             family_id: self.family_id,
             account_id: self.account_id,
             snapshot_id: self.id,
@@ -125,7 +125,7 @@ impl AccountBalanceSnapshot {
             closing_balance: self.closing_balance.clone(),
             as_of: self.as_of,
             occurred_at: self.computed_at,
-        }
+        })
     }
 }
 
@@ -165,7 +165,7 @@ pub fn derive_current_balance(
 /// `through_month` from the full ledger (`D4`), plus one `AccountBalanceSnapshotted` event each.
 ///
 /// `movements` may arrive in any order and may include rows that are not visible at `as_of`;
-/// those are ignored. Fails with [`DomainError::MonthNotClosed`] unless
+/// those are ignored. Fails with [`AccountsError::MonthNotClosed`] unless
 /// `EOM(through_month) + WATERMARK_LAG < now` (`AC-19`).
 pub fn compute_snapshots_forward(
     account: &PaymentAccount,
@@ -198,12 +198,14 @@ pub fn compute_snapshots_forward(
     Ok((snapshots, events))
 }
 
-/// Fails with [`DomainError::MonthNotClosed`] unless `EOM(month) + WATERMARK_LAG < now` (`D7`).
+/// Fails with [`AccountsError::MonthNotClosed`] unless `EOM(month) + WATERMARK_LAG < now` (`D7`).
 pub fn ensure_month_closed(month: YearMonth, now: DateTime<Utc>) -> Result<(), DomainError> {
     if month.end_of_month_utc() + WATERMARK_LAG < now {
         return Ok(());
     }
-    Err(DomainError::MonthNotClosed { year_month: month })
+    Err(DomainError::Accounts(AccountsError::MonthNotClosed {
+        year_month: month,
+    }))
 }
 
 /// Term (a): active and dated after the snapshot month; term (b): active, dated inside it, and

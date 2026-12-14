@@ -10,7 +10,7 @@ use serde_json::json;
 
 use domain::{
     events::DomainEvent,
-    family::FamilyRepository,
+    family::{FamilyEvent, FamilyRepository},
     shared_kernel::{FamilyId, GuestPermission, MemberId, Role, UserId},
 };
 use family_service::{AppState, build_router};
@@ -562,7 +562,7 @@ fn assert_role_changed_event(
     expected_perms: &[GuestPermission],
 ) -> Result<()> {
     anyhow::ensure!(events.len() == 1, "expected 1 event, got {}", events.len());
-    let DomainEvent::MemberRoleChanged {
+    let DomainEvent::Family(FamilyEvent::MemberRoleChanged {
         family_id,
         member_id,
         old_role,
@@ -570,7 +570,7 @@ fn assert_role_changed_event(
         permissions,
         changed_by,
         ..
-    } = &events[0]
+    }) = &events[0]
     else {
         anyhow::bail!("expected MemberRoleChanged event");
     };
@@ -593,12 +593,12 @@ fn assert_member_removed_event(
     expected_removed_by: MemberId,
 ) -> Result<()> {
     anyhow::ensure!(events.len() == 1, "expected 1 event, got {}", events.len());
-    let DomainEvent::MemberRemoved {
+    let DomainEvent::Family(FamilyEvent::MemberRemoved {
         family_id,
         member_id,
         removed_by,
         ..
-    } = &events[0]
+    }) = &events[0]
     else {
         anyhow::bail!("expected MemberRemoved event");
     };

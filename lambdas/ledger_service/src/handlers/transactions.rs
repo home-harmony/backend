@@ -21,9 +21,9 @@ use domain::{
     events::DomainEvent,
     ledger::{
         AccountAccess, AmendOutcome, AmendTransactionParams, AmendedPair, Category,
-        ExchangeRateReader, FamilyCurrencyReader, ListedTransaction, MutationTargetState,
-        RecordExpenseParams, RecordIncomeParams, RecordOutcome, RecordTransactionContext,
-        RecordTransferParams, Tag, Transaction, TransactionDescription,
+        ExchangeRateReader, FamilyCurrencyReader, LedgerError, ListedTransaction,
+        MutationTargetState, RecordExpenseParams, RecordIncomeParams, RecordOutcome,
+        RecordTransactionContext, RecordTransferParams, Tag, Transaction, TransactionDescription,
         TransactionIdempotencyPayload, TransactionKind, TransactionListFilter,
         TransactionRepository, validate_tags,
     },
@@ -629,7 +629,9 @@ fn validate_single_leg(
     message: &str,
 ) -> Result<(), DomainError> {
     if has_destination_amount {
-        return Err(DomainError::SameCurrencyDestinationForbidden);
+        return Err(DomainError::Ledger(
+            LedgerError::SameCurrencyDestinationForbidden,
+        ));
     }
     if !valid_accounts {
         return Err(DomainError::InvariantViolation {

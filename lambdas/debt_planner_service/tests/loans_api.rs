@@ -20,8 +20,8 @@ use common::{
 };
 use domain::{
     debt::{
-        AnnualInterestRate, LenderName, Loan, LoanKind, LoanName, LoanParams, LoanRepository,
-        LoanStatus,
+        AnnualInterestRate, DebtEvent, LenderName, Loan, LoanKind, LoanName, LoanParams,
+        LoanRepository, LoanStatus,
     },
     events::DomainEvent,
     shared_kernel::{
@@ -594,7 +594,7 @@ async fn assert_update_get_and_delete(
     let fid = fx.family_header();
     anyhow::ensure!(matches!(
         &spy.events().await[0],
-        DomainEvent::LoanRegistered { family_id, loan_id: lid, .. } if *family_id == fx.family_id && *lid == loan_id
+        DomainEvent::Debt(DebtEvent::LoanRegistered { family_id, loan_id: lid, .. }) if *family_id == fx.family_id && *lid == loan_id
     ));
     let req = put_req(
         &path,

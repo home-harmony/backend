@@ -19,8 +19,10 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::value_objects::{
-    FamilyName, InviteTokenHash, InviteTtl, MemberDisplayName, Relationship,
+use super::{
+    errors::FamilyError,
+    events::FamilyEvent,
+    value_objects::{FamilyName, InviteTokenHash, InviteTtl, MemberDisplayName, Relationship},
 };
 use crate::{
     errors::DomainError,
@@ -293,19 +295,21 @@ impl Family {
     ) -> Result<(FamilyMember, Vec<DomainEvent>), DomainError> {
         self.ensure_active()?;
         if self.has_active_member(user_id) {
-            return Err(DomainError::MemberAlreadyExists { user_id });
+            return Err(DomainError::Family(FamilyError::MemberAlreadyExists {
+                user_id,
+            }));
         }
         let (role, permissions, relationship) = self.consume_invite(token, now)?;
         let member =
             self.upsert_member(user_id, display_name, role, permissions, relationship, now);
 
-        let events = vec![DomainEvent::MemberJoined {
+        let events = vec![DomainEvent::Family(FamilyEvent::MemberJoined {
             family_id: self.id,
             member_id: member.id,
             user_id,
             role,
             occurred_at: now,
-        }];
+        })];
         Ok((member, events))
     }
 
@@ -354,7 +358,7 @@ impl Family {
         target.role = new_role;
         target.permissions = new_permissions.clone();
 
-        Ok(vec![DomainEvent::MemberRoleChanged {
+        Ok(vec![DomainEvent::Family(FamilyEvent::MemberRoleChanged {
             family_id: self.id,
             member_id: target_member_id,
             old_role,
@@ -362,7 +366,7 @@ impl Family {
             permissions: new_permissions,
             changed_by: requester_member_id,
             occurred_at: now,
-        }])
+        })])
     }
 
     /// Soft-deletes a member (sets `deleted_at`).
@@ -386,16 +390,16 @@ impl Family {
         let target = self.find_active_member_by_id_mut(target_member_id)?;
 
         if target.role == Role::Owner {
-            return Err(DomainError::CannotRemoveOwner);
+            return Err(DomainError::Family(FamilyError::CannotRemoveOwner));
         }
         target.deleted_at = Some(now);
 
-        Ok(vec![DomainEvent::MemberRemoved {
+        Ok(vec![DomainEvent::Family(FamilyEvent::MemberRemoved {
             family_id: self.id,
             member_id: target_member_id,
             removed_by: requester_member_id,
             occurred_at: now,
-        }])
+        })])
     }
 
     /// Updates the family's display name and home display currency (`Role::Owner` only).
@@ -450,7 +454,7 @@ impl Family {
 
     fn ensure_active(&self) -> Result<(), DomainError> {
         if self.deleted_at.is_some() {
-            return Err(DomainError::FamilyDeleted);
+            return Err(DomainError::Family(FamilyError::FamilyDeleted));
         }
         Ok(())
     }
@@ -466,7 +470,9 @@ impl Family {
             .members
             .iter()
             .find(|m| m.user_id == user_id && m.is_active())
-            .ok_or(DomainError::UserNotInFamily { user_id })?;
+            .ok_or(DomainError::Family(FamilyError::UserNotInFamily {
+                user_id,
+            }))?;
         member.role.assert_family_management()?;
         Ok(member.id)
     }
@@ -480,13 +486,13 @@ impl Family {
             .invite_tokens
             .iter_mut()
             .find(|t| t.token_hash.matches_token(token))
-            .ok_or(DomainError::InviteTokenNotFound)?;
+            .ok_or(DomainError::Family(FamilyError::InviteTokenNotFound))?;
 
         if invite.used {
-            return Err(DomainError::TokenAlreadyUsed);
+            return Err(DomainError::Family(FamilyError::TokenAlreadyUsed));
         }
         if invite.is_expired_at(now) {
-            return Err(DomainError::TokenExpired);
+            return Err(DomainError::Family(FamilyError::TokenExpired));
         }
 
         invite.used = true;
@@ -538,9 +544,9 @@ impl Family {
         self.members
             .iter_mut()
             .find(|m| m.id == target_member_id && m.is_active())
-            .ok_or(DomainError::MemberNotFound {
+            .ok_or(DomainError::Family(FamilyError::MemberNotFound {
                 member_id: target_member_id,
-            })
+            }))
     }
 }
 
@@ -795,7 +801,7 @@ fn build_invite(
 }
 
 fn invite_created_event(invite: &InviteToken) -> DomainEvent {
-    DomainEvent::MemberInvited {
+    DomainEvent::Family(FamilyEvent::MemberInvited {
         family_id: invite.family_id,
         invite_id: invite.id,
         invite_token_hash: invite.token_hash.clone(),
@@ -803,7 +809,7 @@ fn invite_created_event(invite: &InviteToken) -> DomainEvent {
         permissions: invite.permissions.clone(),
         created_by: invite.created_by,
         occurred_at: invite.created_at,
-    }
+    })
 }
 
 fn build_owner_member(
@@ -835,25 +841,25 @@ fn build_creation_events(
     occurred_at: DateTime<Utc>,
 ) -> Vec<DomainEvent> {
     vec![
-        DomainEvent::FamilyCreated {
+        DomainEvent::Family(FamilyEvent::FamilyCreated {
             family_id,
             name: name.clone(),
             home_currency: home_currency.clone(),
             occurred_at,
-        },
-        DomainEvent::MemberJoined {
+        }),
+        DomainEvent::Family(FamilyEvent::MemberJoined {
             family_id,
             member_id: owner_member_id,
             user_id: owner_user_id,
             role: Role::Owner,
             occurred_at,
-        },
+        }),
     ]
 }
 
 fn validate_invite_params(role: Role, permissions: &[GuestPermission]) -> Result<(), DomainError> {
     if role == Role::Owner {
-        return Err(DomainError::DuplicateOwner);
+        return Err(DomainError::Family(FamilyError::DuplicateOwner));
     }
     validate_role_permissions(role, permissions)
 }
@@ -872,10 +878,10 @@ fn validate_role_permissions(
 
 fn validate_owner_role_transition(old_role: Role, new_role: Role) -> Result<(), DomainError> {
     if old_role == Role::Owner && new_role != Role::Owner {
-        return Err(DomainError::CannotRemoveOwner);
+        return Err(DomainError::Family(FamilyError::CannotRemoveOwner));
     }
     if new_role == Role::Owner && old_role != Role::Owner {
-        return Err(DomainError::DuplicateOwner);
+        return Err(DomainError::Family(FamilyError::DuplicateOwner));
     }
     Ok(())
 }
@@ -949,7 +955,10 @@ mod tests {
         let (mut family, owner_id) = make_family();
         let ttl = InviteTtl::from_hours(24).unwrap();
         let result = family.create_invite_at(owner_id, Role::Owner, Vec::new(), None, ttl, t0());
-        assert!(matches!(result, Err(DomainError::DuplicateOwner)));
+        assert!(matches!(
+            result,
+            Err(DomainError::Family(FamilyError::DuplicateOwner))
+        ));
     }
 
     #[test]
@@ -1042,7 +1051,10 @@ mod tests {
                 t0() + chrono::Duration::minutes(10),
             )
             .unwrap_err();
-        assert_eq!(err, DomainError::MemberAlreadyExists { user_id: bob_id });
+        assert_eq!(
+            err,
+            DomainError::Family(FamilyError::MemberAlreadyExists { user_id: bob_id })
+        );
 
         let stored = family
             .invite_tokens()
@@ -1095,7 +1107,7 @@ mod tests {
         assert_eq!(family.members().len(), 2);
         assert!(matches!(
             events.as_slice(),
-            [DomainEvent::MemberJoined { member_id, .. }] if *member_id == original_member_id
+            [DomainEvent::Family(FamilyEvent::MemberJoined { member_id, .. })] if *member_id == original_member_id
         ));
     }
 
@@ -1110,7 +1122,7 @@ mod tests {
                 t0(),
             )
             .unwrap_err();
-        assert_eq!(err, DomainError::InviteTokenNotFound);
+        assert_eq!(err, DomainError::Family(FamilyError::InviteTokenNotFound));
     }
 
     #[test]
@@ -1131,13 +1143,13 @@ mod tests {
                 invite.expires_at(),
             )
             .unwrap_err();
-        assert_eq!(exact_err, DomainError::TokenExpired);
+        assert_eq!(exact_err, DomainError::Family(FamilyError::TokenExpired));
 
         let after = invite.expires_at() + chrono::Duration::seconds(1);
         let after_err = family
             .accept_invite_at(invite.token().unwrap(), UserId::new_v4(), carol, after)
             .unwrap_err();
-        assert_eq!(after_err, DomainError::TokenExpired);
+        assert_eq!(after_err, DomainError::Family(FamilyError::TokenExpired));
     }
 
     #[test]
@@ -1159,7 +1171,10 @@ mod tests {
             MemberDisplayName::try_new("Carol").unwrap(),
             t0() + chrono::Duration::minutes(2),
         );
-        assert!(matches!(result, Err(DomainError::TokenAlreadyUsed)));
+        assert!(matches!(
+            result,
+            Err(DomainError::Family(FamilyError::TokenAlreadyUsed))
+        ));
     }
 
     #[test]
@@ -1171,13 +1186,13 @@ mod tests {
         let create_err = deleted_family
             .create_invite_at(owner_id, Role::Member, Vec::new(), None, ttl, t0())
             .unwrap_err();
-        assert_eq!(create_err, DomainError::FamilyDeleted);
+        assert_eq!(create_err, DomainError::Family(FamilyError::FamilyDeleted));
 
         let carol = MemberDisplayName::try_new("Carol").unwrap();
         let accept_err = deleted_family
             .accept_invite_at(pending_token, UserId::new_v4(), carol, t0())
             .unwrap_err();
-        assert_eq!(accept_err, DomainError::FamilyDeleted);
+        assert_eq!(accept_err, DomainError::Family(FamilyError::FamilyDeleted));
     }
 
     #[test]
@@ -1187,12 +1202,12 @@ mod tests {
         let role_err = deleted_family
             .change_member_role_at(owner_id, member_id, Role::Child, Vec::new(), t0())
             .unwrap_err();
-        assert_eq!(role_err, DomainError::FamilyDeleted);
+        assert_eq!(role_err, DomainError::Family(FamilyError::FamilyDeleted));
 
         let remove_err = deleted_family
             .remove_member_at(owner_id, member_id, t0())
             .unwrap_err();
-        assert_eq!(remove_err, DomainError::FamilyDeleted);
+        assert_eq!(remove_err, DomainError::Family(FamilyError::FamilyDeleted));
     }
 
     #[test]
@@ -1201,7 +1216,10 @@ mod tests {
         let owner_member_id = family.members()[0].id();
 
         let result = family.remove_member_at(owner_id, owner_member_id, t0());
-        assert!(matches!(result, Err(DomainError::CannotRemoveOwner)));
+        assert!(matches!(
+            result,
+            Err(DomainError::Family(FamilyError::CannotRemoveOwner))
+        ));
     }
 
     #[test]
@@ -1216,9 +1234,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             invite_err,
-            DomainError::UserNotInFamily {
+            DomainError::Family(FamilyError::UserNotInFamily {
                 user_id: outsider_user_id
-            }
+            })
         );
 
         let remove_err = family
@@ -1226,9 +1244,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             remove_err,
-            DomainError::UserNotInFamily {
+            DomainError::Family(FamilyError::UserNotInFamily {
                 user_id: outsider_user_id
-            }
+            })
         );
     }
 
@@ -1242,9 +1260,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             err,
-            DomainError::MemberNotFound {
+            DomainError::Family(FamilyError::MemberNotFound {
                 member_id: unknown_member_id
-            }
+            })
         );
     }
 
@@ -1301,12 +1319,12 @@ mod tests {
             .unwrap();
         assert!(matches!(
             events.as_slice(),
-            [DomainEvent::MemberRoleChanged {
+            [DomainEvent::Family(FamilyEvent::MemberRoleChanged {
                 old_role: Role::Member,
                 new_role: Role::Guest,
                 permissions,
                 ..
-            }] if permissions == &[GuestPermission::ViewLoans]
+            })] if permissions == &[GuestPermission::ViewLoans]
         ));
 
         let noop_events = family
@@ -1328,7 +1346,10 @@ mod tests {
 
         let result =
             family.change_member_role_at(owner_id, owner_member_id, Role::Member, Vec::new(), t0());
-        assert!(matches!(result, Err(DomainError::CannotRemoveOwner)));
+        assert!(matches!(
+            result,
+            Err(DomainError::Family(FamilyError::CannotRemoveOwner))
+        ));
     }
 
     #[test]
@@ -1345,7 +1366,10 @@ mod tests {
 
         let result =
             family.change_member_role_at(owner_id, member.id(), Role::Owner, Vec::new(), t0());
-        assert!(matches!(result, Err(DomainError::DuplicateOwner)));
+        assert!(matches!(
+            result,
+            Err(DomainError::Family(FamilyError::DuplicateOwner))
+        ));
     }
 
     #[test]
@@ -1385,13 +1409,16 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert!(matches!(
             &events[0],
-            DomainEvent::FamilyCreated {
+            DomainEvent::Family(FamilyEvent::FamilyCreated {
                 name: event_name,
                 home_currency: event_currency,
                 ..
-            } if event_name == &name && event_currency == &currency
+            }) if event_name == &name && event_currency == &currency
         ));
-        assert!(matches!(events[1], DomainEvent::MemberJoined { .. }));
+        assert!(matches!(
+            events[1],
+            DomainEvent::Family(FamilyEvent::MemberJoined { .. })
+        ));
     }
 
     #[test]
@@ -1419,11 +1446,11 @@ mod tests {
 
         assert!(matches!(
             events.as_slice(),
-            [DomainEvent::MemberInvited {
+            [DomainEvent::Family(FamilyEvent::MemberInvited {
                 invite_id,
                 invite_token_hash,
                 ..
-            }] if *invite_id == invite.id() && invite_token_hash == invite.token_hash()
+            })] if *invite_id == invite.id() && invite_token_hash == invite.token_hash()
         ));
 
         let hashed_only = InviteToken::reconstitute_hashed(HashedInviteTokenParams {
@@ -1458,7 +1485,10 @@ mod tests {
                 t0() + chrono::Duration::minutes(5),
             )
             .unwrap_err();
-        assert_eq!(wrong_err, DomainError::InviteTokenNotFound);
+        assert_eq!(
+            wrong_err,
+            DomainError::Family(FamilyError::InviteTokenNotFound)
+        );
 
         let (joined, _) = rehydrated
             .accept_invite_at(

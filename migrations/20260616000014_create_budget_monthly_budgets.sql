@@ -10,9 +10,11 @@ CREATE TABLE IF NOT EXISTS budget_monthly_budgets (
   total_income_currency       CHAR(3)       NOT NULL,
   status                      VARCHAR(20)   NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','active')),
   created_at                  TIMESTAMPTZ   NOT NULL DEFAULT now(),
+  created_by                  UUID          NOT NULL,  -- the Owner who created the draft (S6-P0-7)
   approved_at                 TIMESTAMPTZ,
   approved_by                 UUID,
   UNIQUE (family_id, year_month),
   UNIQUE (family_id, id),
+  FOREIGN KEY (family_id, created_by) REFERENCES family_members(family_id, id),
   FOREIGN KEY (family_id, approved_by) REFERENCES family_members(family_id, id)
 );

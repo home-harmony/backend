@@ -28,10 +28,10 @@ use tower::ServiceExt;
 use debt_planner_service::{AppState, build_router};
 use domain::{
     debt::{
-        LedgerSweepClaim, LinkedAccountBalanceReader, LinkedCard, Loan, LoanKind, LoanKindName,
-        LoanKindParams, LoanKindRepository, LoanName, LoanPayment, LoanPaymentIdempotencyPayload,
-        LoanPaymentListFilter, LoanPaymentParams, LoanRepository, LoanWithKind,
-        PendingLedgerizationPayment, RecordLoanPaymentOutcome, RepaymentPlan,
+        DebtError, LedgerSweepClaim, LinkedAccountBalanceReader, LinkedCard, Loan, LoanKind,
+        LoanKindName, LoanKindParams, LoanKindRepository, LoanName, LoanPayment,
+        LoanPaymentIdempotencyPayload, LoanPaymentListFilter, LoanPaymentParams, LoanRepository,
+        LoanWithKind, PendingLedgerizationPayment, RecordLoanPaymentOutcome, RepaymentPlan,
         RepaymentPlanRepository, Strategy, ZeroLinkedObligationsReader,
     },
     errors::DomainError,
@@ -188,9 +188,9 @@ impl LoanKindRepository for InMemoryLoanKindRepo {
     async fn insert_new(&self, loan_kind: &LoanKind) -> Result<(), DomainError> {
         self.check_fail()?;
         if loan_kind.is_system() {
-            return Err(DomainError::CannotModifySystemLoanKind {
+            return Err(DomainError::Debt(DebtError::CannotModifySystemLoanKind {
                 loan_kind_id: loan_kind.id(),
-            });
+            }));
         }
         self.kinds.lock().await.push(loan_kind.clone());
         Ok(())
@@ -214,11 +214,15 @@ impl LoanKindRepository for InMemoryLoanKindRepo {
                 k.id() == loan_kind_id
                     && (k.family_id() == Some(family_id) || k.family_id().is_none())
             })
-            .ok_or(DomainError::LoanKindNotFound { loan_kind_id })?;
+            .ok_or(DomainError::Debt(DebtError::LoanKindNotFound {
+                loan_kind_id,
+            }))?;
         let mut cloned = existing.clone();
         let (value, events) = op(&mut cloned)?;
         if cloned.is_system() {
-            return Err(DomainError::CannotModifySystemLoanKind { loan_kind_id });
+            return Err(DomainError::Debt(DebtError::CannotModifySystemLoanKind {
+                loan_kind_id,
+            }));
         }
         *existing = cloned;
         Ok(Updated { value, events })
@@ -320,7 +324,9 @@ impl InMemoryLoanRepo {
                 && l.linked_account_id() == Some(account_id)
         });
         if taken {
-            return Err(DomainError::AccountAlreadyLinked { account_id });
+            return Err(DomainError::Debt(DebtError::AccountAlreadyLinked {
+                account_id,
+            }));
         }
         Ok(())
     }
@@ -474,7 +480,7 @@ impl LoanRepository for InMemoryLoanRepo {
         let index = loans
             .iter()
             .position(|(l, _)| l.family_id() == family_id && l.id() == loan_id)
-            .ok_or(DomainError::LoanNotFound { loan_id })?;
+            .ok_or(DomainError::Debt(DebtError::LoanNotFound { loan_id }))?;
         let mut cloned = loans[index].0.clone();
         let events = op(&mut cloned, &card)?;
         Self::ensure_not_linked_elsewhere(&loans, family_id, account_id, loan_id)?;
@@ -500,7 +506,7 @@ impl LoanRepository for InMemoryLoanRepo {
         let (existing, _) = guard
             .iter_mut()
             .find(|(l, _)| l.family_id() == family_id && l.id() == loan_id)
-            .ok_or(DomainError::LoanNotFound { loan_id })?;
+            .ok_or(DomainError::Debt(DebtError::LoanNotFound { loan_id }))?;
         let mut cloned = existing.clone();
         let (value, events) = op(&mut cloned)?;
         *existing = cloned;
@@ -551,7 +557,7 @@ impl LoanRepository for InMemoryLoanRepo {
         let (existing_loan, _) = loans
             .iter_mut()
             .find(|(l, _)| l.family_id() == family_id && l.id() == loan_id)
-            .ok_or(DomainError::LoanNotFound { loan_id })?;
+            .ok_or(DomainError::Debt(DebtError::LoanNotFound { loan_id }))?;
         let payer = self.account(family_id, source_account_id).await?;
         let linked_card = match existing_loan.linked_account_id() {
             Some(card_id) => {
@@ -669,14 +675,16 @@ impl LoanRepository for InMemoryLoanRepo {
         let (existing_loan, _) = loans
             .iter_mut()
             .find(|(l, _)| l.family_id() == family_id && l.id() == loan_id)
-            .ok_or(DomainError::LoanNotFound { loan_id })?;
+            .ok_or(DomainError::Debt(DebtError::LoanNotFound { loan_id }))?;
         let mut payments = self.payments.lock().await;
         let pay_idx = payments
             .iter()
             .position(|p| {
                 p.family_id() == family_id && p.loan_id() == loan_id && p.id() == payment_id
             })
-            .ok_or(DomainError::LoanPaymentNotFound { payment_id })?;
+            .ok_or(DomainError::Debt(DebtError::LoanPaymentNotFound {
+                payment_id,
+            }))?;
         let latest_id = payments
             .iter()
             .filter(|p| p.family_id() == family_id && p.loan_id() == loan_id && !p.is_reversed())

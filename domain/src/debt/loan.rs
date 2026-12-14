@@ -33,6 +33,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use super::{
+    errors::DebtError,
+    events::DebtEvent,
     loan_kind::LoanKind,
     loan_payment::{
         LoanPayment, LoanPaymentParams, PaymentPurpose, RecordLoanPaymentParams,
@@ -204,7 +206,7 @@ impl Loan {
         }
     }
 
-    /// Registers a new [`Loan`] at an explicit timestamp `now`, emitting [`DomainEvent::LoanRegistered`].
+    /// Registers a new [`Loan`] at an explicit timestamp `now`, emitting [`DebtEvent::LoanRegistered`].
     pub fn register_at(
         params: RegisterLoanParams,
         loan_kind: &LoanKind,
@@ -234,7 +236,7 @@ impl Loan {
     }
 
     /// Registers a new [`Loan`] linked to `card` in one step (`LN-57`), emitting only
-    /// [`DomainEvent::LoanRegistered`]. `params.current_balance` must be `None`: the balance is
+    /// [`DebtEvent::LoanRegistered`]. `params.current_balance` must be `None`: the balance is
     /// derived from the card (`LN-25`), so `0.00` is possible. The repository checks under
     /// `FOR UPDATE` that `card` is not linked to another loan (`LN-23`).
     pub fn register_linked_at(
@@ -247,7 +249,9 @@ impl Loan {
         validate_loan_kind(params.family_id, loan_kind)?;
         let id = LoanId::new_v4();
         if params.current_balance.is_some() {
-            return Err(DomainError::LinkedLoanBalanceDerived { loan_id: id });
+            return Err(DomainError::Debt(DebtError::LinkedLoanBalanceDerived {
+                loan_id: id,
+            }));
         }
         validate_currency(
             params.principal.currency(),
@@ -277,7 +281,9 @@ impl Loan {
         actor.require(FamilyMemberCapability::ManageLoans)?;
         self.ensure_active()?;
         if self.linked_account_id.is_some() {
-            return Err(DomainError::LoanAlreadyLinked { loan_id: self.id });
+            return Err(DomainError::Debt(DebtError::LoanAlreadyLinked {
+                loan_id: self.id,
+            }));
         }
         if loan_kind.id() != self.loan_kind_id {
             return Err(DomainError::InvariantViolation {
@@ -306,7 +312,9 @@ impl Loan {
         actor.require(FamilyMemberCapability::ManageLoans)?;
         self.ensure_active()?;
         if self.linked_account_id.is_none() {
-            return Err(DomainError::LoanNotLinked { loan_id: self.id });
+            return Err(DomainError::Debt(DebtError::LoanNotLinked {
+                loan_id: self.id,
+            }));
         }
         validate_currency(self.currency(), derived_balance.currency())?;
         self.current_balance = derived_balance;
@@ -322,7 +330,9 @@ impl Loan {
         card_balance: &SignedMoney,
     ) -> Result<(), DomainError> {
         if self.linked_account_id.is_none() {
-            return Err(DomainError::LoanNotLinked { loan_id: self.id });
+            return Err(DomainError::Debt(DebtError::LoanNotLinked {
+                loan_id: self.id,
+            }));
         }
         validate_currency(self.currency(), card_balance.currency())?;
         self.current_balance = derive_linked_balance(card_balance)?;
@@ -371,15 +381,21 @@ impl Loan {
             // `current_balance` is never an update input; HTTP answers `400` for an unlinked
             // loan before this point, so this is reached only if the loan was unlinked meanwhile.
             if params.current_balance.is_some() {
-                return Err(DomainError::LoanNotLinked { loan_id: self.id });
+                return Err(DomainError::Debt(DebtError::LoanNotLinked {
+                    loan_id: self.id,
+                }));
             }
             return Ok(());
         }
         if loan_kind.id() != self.loan_kind_id {
-            return Err(DomainError::LinkedLoanKindLocked { loan_id: self.id });
+            return Err(DomainError::Debt(DebtError::LinkedLoanKindLocked {
+                loan_id: self.id,
+            }));
         }
         if params.current_balance.is_some() {
-            return Err(DomainError::LinkedLoanBalanceDerived { loan_id: self.id });
+            return Err(DomainError::Debt(DebtError::LinkedLoanBalanceDerived {
+                loan_id: self.id,
+            }));
         }
         Ok(())
     }
@@ -417,7 +433,7 @@ impl Loan {
         let monthly_interest = if self.linked_account_id.is_some() {
             Decimal::new(0, 2)
         } else {
-            super::repayment::compute_monthly_interest(
+            super::compute_monthly_interest(
                 self.current_balance.amount(),
                 self.annual_interest_rate.as_fraction(),
             )?
@@ -559,10 +575,10 @@ impl Loan {
             });
         }
         if self.status != LoanStatus::Active {
-            return Err(DomainError::LoanNotActive {
+            return Err(DomainError::Debt(DebtError::LoanNotActive {
                 loan_id: self.id,
                 status: self.status,
-            });
+            }));
         }
         if payer_account.is_deleted {
             return Err(DomainError::AccountDeleted {
@@ -573,9 +589,9 @@ impl Loan {
         validate_payment_currencies(self.currency(), params, payer_account)?;
         validate_linked_payment_split(params)?;
         if payer_account.account_id == card.access.account_id {
-            return Err(DomainError::PayerIsLinkedAccount {
+            return Err(DomainError::Debt(DebtError::PayerIsLinkedAccount {
                 account_id: card.access.account_id,
-            });
+            }));
         }
         if card.access.is_deleted {
             return Err(DomainError::AccountDeleted {
@@ -611,10 +627,10 @@ impl Loan {
         authorize_account_recording(params.actor, payer_account)?;
         self.ensure_active()?;
         if self.status != LoanStatus::Active {
-            return Err(DomainError::LoanNotActive {
+            return Err(DomainError::Debt(DebtError::LoanNotActive {
                 loan_id: self.id,
                 status: self.status,
-            });
+            }));
         }
         if payer_account.is_deleted {
             return Err(DomainError::AccountDeleted {
@@ -675,36 +691,38 @@ impl Loan {
         authorize_account_recording(actor, payer_account)?;
         self.ensure_active()?;
         if payment.loan_id() != self.id || payment.family_id() != self.family_id {
-            return Err(DomainError::LoanPaymentNotFound {
+            return Err(DomainError::Debt(DebtError::LoanPaymentNotFound {
                 payment_id: payment.id(),
-            });
+            }));
         }
         if payment.is_reversed() {
-            return Err(DomainError::PaymentAlreadyReversed {
+            return Err(DomainError::Debt(DebtError::PaymentAlreadyReversed {
                 payment_id: payment.id(),
-            });
+            }));
         }
         if latest_non_reversed_id != Some(payment.id()) {
-            return Err(DomainError::PaymentNotLatest {
+            return Err(DomainError::Debt(DebtError::PaymentNotLatest {
                 payment_id: payment.id(),
-            });
+            }));
         }
         // `LN-27`: a payment made into a card that is no longer linked never reduced the stored
         // balance, so reversing it would add principal that was never subtracted.
         if let Some(card) = payment.destination_account_id()
             && self.linked_account_id != Some(card)
         {
-            return Err(DomainError::LinkedPaymentNotReversible {
+            return Err(DomainError::Debt(DebtError::LinkedPaymentNotReversible {
                 payment_id: payment.id(),
-            });
+            }));
         }
         Ok(())
     }
 
-    /// Returns `Err(DomainError::LoanDeleted)` if this loan has been soft-deleted.
+    /// Returns `Err(DomainError::Debt(DebtError::LoanDeleted))` if this loan has been soft-deleted.
     pub fn ensure_active(&self) -> Result<(), DomainError> {
         if self.is_deleted() {
-            return Err(DomainError::LoanDeleted { loan_id: self.id });
+            return Err(DomainError::Debt(DebtError::LoanDeleted {
+                loan_id: self.id,
+            }));
         }
         Ok(())
     }
@@ -852,14 +870,14 @@ fn register_validated(
 ) -> Result<(Loan, Vec<DomainEvent>), DomainError> {
     let payment_due_day =
         resolve_payment_due_day(params.payment_due_day, params.next_payment_date)?;
-    let event = DomainEvent::LoanRegistered {
+    let event = DomainEvent::Debt(DebtEvent::LoanRegistered {
         family_id: params.family_id,
         loan_id: id,
         name: params.name.clone(),
         loan_kind_id: loan_kind.id(),
         principal: params.principal.clone(),
         occurred_at: now,
-    };
+    });
     let loan = build_loan(id, params, loan_kind.id(), start, payment_due_day, now);
     Ok((loan, vec![event]))
 }
@@ -869,9 +887,9 @@ fn ensure_linkable_kind(loan_kind: &LoanKind) -> Result<(), DomainError> {
     if loan_kind.is_system() && loan_kind.code() == LINKABLE_LOAN_KIND_CODE {
         return Ok(());
     }
-    Err(DomainError::LoanKindNotLinkable {
+    Err(DomainError::Debt(DebtError::LoanKindNotLinkable {
         loan_kind_id: loan_kind.id(),
-    })
+    }))
 }
 
 /// `LN-22` (a)–(c): the card must be active, a `CreditCard`, and in the loan's currency.
@@ -882,9 +900,9 @@ fn validate_card(card: &AccountAccess, loan_currency: &CurrencyCode) -> Result<(
         });
     }
     if card.kind != AccountKind::CreditCard {
-        return Err(DomainError::AccountNotCreditCard {
+        return Err(DomainError::Debt(DebtError::AccountNotCreditCard {
             account_id: card.account_id,
-        });
+        }));
     }
     validate_currency(loan_currency, &card.currency)
 }
@@ -897,11 +915,11 @@ fn validate_linked_payment_split(params: &RecordLoanPaymentParams) -> Result<(),
     if interest.is_zero() && principal == total {
         return Ok(());
     }
-    Err(DomainError::InvalidPaymentSplit {
+    Err(DomainError::Debt(DebtError::InvalidPaymentSplit {
         principal,
         interest,
         total,
-    })
+    }))
 }
 
 fn build_loan(
@@ -943,10 +961,10 @@ fn resolve_payment_due_day(
     let Some(day) = requested else {
         return day_of_month(next_payment_date);
     };
-    let invalid = DomainError::InvalidPaymentDueDay {
+    let invalid = DomainError::Debt(DebtError::InvalidPaymentDueDay {
         payment_due_day: day,
         next_payment_date,
-    };
+    });
     if !(1..=31).contains(&day) {
         return Err(invalid);
     }
@@ -978,11 +996,11 @@ fn validate_paid_date(
         })?
         .date_naive();
     if paid_date < earliest || paid_date > latest {
-        return Err(DomainError::InvalidPaymentDate {
+        return Err(DomainError::Debt(DebtError::InvalidPaymentDate {
             paid_date,
             earliest,
             latest,
-        });
+        }));
     }
     Ok(())
 }
@@ -1026,7 +1044,9 @@ fn validate_source_amount(
     match (cross_currency, source_amount) {
         (false, None) => Ok(()),
         (false, Some(_)) => Err(DomainError::SameCurrencySourceAmountForbidden),
-        (true, None) => Err(DomainError::CrossCurrencySourceAmountRequired),
+        (true, None) => Err(DomainError::Debt(
+            DebtError::CrossCurrencySourceAmountRequired,
+        )),
         (true, Some(source)) => validate_currency(&payer_account.currency, source.currency()),
     }
 }
@@ -1044,17 +1064,17 @@ fn validate_payment_split(
             operation: "loan payment split addition",
         })?;
     if sum != total {
-        return Err(DomainError::InvalidPaymentSplit {
+        return Err(DomainError::Debt(DebtError::InvalidPaymentSplit {
             principal,
             interest,
             total,
-        });
+        }));
     }
     if principal > current_balance {
-        return Err(DomainError::LoanOverpayment {
+        return Err(DomainError::Debt(DebtError::LoanOverpayment {
             principal,
             balance: current_balance,
-        });
+        }));
     }
     Ok(())
 }
@@ -1190,7 +1210,7 @@ fn build_payment_events(
     paid_off: bool,
     now: DateTime<Utc>,
 ) -> Vec<DomainEvent> {
-    let mut events = vec![DomainEvent::LoanPaymentRecorded {
+    let mut events = vec![DomainEvent::Debt(DebtEvent::LoanPaymentRecorded {
         family_id: loan.family_id,
         loan_id: loan.id,
         loan_name: loan.name.clone(),
@@ -1205,13 +1225,13 @@ fn build_payment_events(
         interest_portion: payment.interest_portion().clone(),
         remaining_balance: payment.remaining_balance().clone(),
         occurred_at: now,
-    }];
+    })];
     if paid_off {
-        events.push(DomainEvent::LoanPaidOff {
+        events.push(DomainEvent::Debt(DebtEvent::LoanPaidOff {
             family_id: loan.family_id,
             loan_id: loan.id,
             occurred_at: now,
-        });
+        }));
     }
     events
 }
@@ -1222,7 +1242,7 @@ fn build_payment_reversed_event(
     reversed_by: crate::shared_kernel::ids::MemberId,
     now: DateTime<Utc>,
 ) -> DomainEvent {
-    DomainEvent::LoanPaymentReversed {
+    DomainEvent::Debt(DebtEvent::LoanPaymentReversed {
         family_id: loan.family_id,
         loan_id: loan.id,
         payment_id: payment.id(),
@@ -1231,16 +1251,16 @@ fn build_payment_reversed_event(
         principal_portion: payment.principal_portion().clone(),
         reversed_by,
         occurred_at: now,
-    }
+    })
 }
 
 fn validate_loan_kind(family_id: FamilyId, loan_kind: &LoanKind) -> Result<(), DomainError> {
     if let Some(kind_family_id) = loan_kind.family_id()
         && kind_family_id != family_id
     {
-        return Err(DomainError::LoanKindNotFound {
+        return Err(DomainError::Debt(DebtError::LoanKindNotFound {
             loan_kind_id: loan_kind.id(),
-        });
+        }));
     }
     loan_kind.ensure_active()
 }
@@ -1259,7 +1279,10 @@ fn validate_status_transition(from: LoanStatus, to: LoanStatus) -> Result<(), Do
     match (from, to) {
         (LoanStatus::Active | LoanStatus::Paused, LoanStatus::Active | LoanStatus::Paused)
         | (LoanStatus::PaidOff, LoanStatus::PaidOff) => Ok(()),
-        _ => Err(DomainError::InvalidStatusTransition { from, to }),
+        _ => Err(DomainError::Debt(DebtError::InvalidStatusTransition {
+            from,
+            to,
+        })),
     }
 }
 
@@ -1290,7 +1313,7 @@ mod tests {
         assert_eq!(loan.current_balance().amount(), dec!(7500.00));
         assert!(matches!(
             events.as_slice(),
-            [DomainEvent::LoanRegistered { family_id, loan_id, loan_kind_id, .. }]
+            [DomainEvent::Debt(DebtEvent::LoanRegistered { family_id, loan_id, loan_kind_id, .. })]
                 if *family_id == fid && *loan_id == loan.id() && *loan_kind_id == kind.id()
         ));
     }
@@ -1314,18 +1337,18 @@ mod tests {
         let foreign = active_kind(Some(FamilyId::new_v4()));
         assert_eq!(
             Loan::register_at(register_params(fid, owner), &foreign, t0()),
-            Err(DomainError::LoanKindNotFound {
+            Err(DomainError::Debt(DebtError::LoanKindNotFound {
                 loan_kind_id: foreign.id(),
-            })
+            }))
         );
 
         let mut deleted_kind = active_kind(Some(fid));
         deleted_kind.soft_delete_at(owner, t0()).unwrap();
         assert_eq!(
             Loan::register_at(register_params(fid, owner), &deleted_kind, t0()),
-            Err(DomainError::LoanKindDeleted {
+            Err(DomainError::Debt(DebtError::LoanKindDeleted {
                 loan_kind_id: deleted_kind.id(),
-            })
+            }))
         );
     }
 
@@ -1353,20 +1376,20 @@ mod tests {
         let (mut active, _) = Loan::register_at(register_params(fid, owner), &kind, t0()).unwrap();
         assert_eq!(
             active.update_at(update_params(owner, LoanStatus::PaidOff), &kind, t0()),
-            Err(DomainError::InvalidStatusTransition {
+            Err(DomainError::Debt(DebtError::InvalidStatusTransition {
                 from: LoanStatus::Active,
                 to: LoanStatus::PaidOff,
-            })
+            }))
         );
 
         let mut paid_off = paid_off_loan(fid, kind.id());
         for target in [LoanStatus::Active, LoanStatus::Paused] {
             assert_eq!(
                 paid_off.update_at(update_params(owner, target), &kind, t0()),
-                Err(DomainError::InvalidStatusTransition {
+                Err(DomainError::Debt(DebtError::InvalidStatusTransition {
                     from: LoanStatus::PaidOff,
                     to: target,
-                })
+                }))
             );
         }
         let events = paid_off
@@ -1388,7 +1411,9 @@ mod tests {
         assert_eq!(loan.deleted_at(), Some(t0()));
         assert_eq!(
             loan.soft_delete_at(owner, t0()),
-            Err(DomainError::LoanDeleted { loan_id: loan.id() })
+            Err(DomainError::Debt(DebtError::LoanDeleted {
+                loan_id: loan.id()
+            }))
         );
     }
 
@@ -1493,11 +1518,11 @@ mod tests {
         );
         assert_eq!(
             validate_paid_date(d(2026, 11, 1), d(2025, 3, 1), Some(d(2026, 11, 15)), now),
-            Err(DomainError::InvalidPaymentDate {
+            Err(DomainError::Debt(DebtError::InvalidPaymentDate {
                 paid_date: d(2026, 11, 1),
                 earliest: d(2026, 11, 15),
                 latest: d(2026, 12, 11),
-            })
+            }))
         );
     }
 

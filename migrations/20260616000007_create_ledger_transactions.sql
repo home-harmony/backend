@@ -21,6 +21,10 @@ CREATE TABLE IF NOT EXISTS ledger_transactions (
   created_at                  TIMESTAMPTZ   NOT NULL DEFAULT now(),
   idempotency_key             UUID          NOT NULL,
   deleted_at                  TIMESTAMPTZ,
+  source_type                 VARCHAR(20)   CHECK (source_type IN ('recurring_record','goal_contribution')), -- LD-48: row created from another context's record
+  source_id                   UUID,                                       -- RecurringPaymentRecordId or GoalContributionId
+  CONSTRAINT ledger_transactions_source_pair
+    CHECK ((source_type IS NULL) = (source_id IS NULL)),
   UNIQUE (family_id, id),
   UNIQUE (family_id, idempotency_key),
   FOREIGN KEY (family_id, recorded_by) REFERENCES family_members(family_id, id),

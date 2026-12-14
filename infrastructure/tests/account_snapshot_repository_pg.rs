@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use domain::{
     accounts::{
-        AccountBalanceSnapshot, AccountKind, AccountName, AccountSnapshotRepository,
+        AccountBalanceSnapshot, AccountKind, AccountName, AccountSnapshotRepository, AccountsError,
         PaymentAccount, PaymentAccountRepository, RebuildScope, RegisterAccountParams,
         compute_snapshots_forward, derive_current_balance,
     },
@@ -333,7 +333,9 @@ async fn assert_november_close_and_month_not_closed(
         .context("December must not close on 2026-12-01")?;
     assert_eq!(
         err.downcast_ref::<DomainError>(),
-        Some(&DomainError::MonthNotClosed { year_month: dec })
+        Some(&DomainError::Accounts(AccountsError::MonthNotClosed {
+            year_month: dec
+        }))
     );
 
     let all = repos

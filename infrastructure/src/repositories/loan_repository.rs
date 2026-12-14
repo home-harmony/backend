@@ -7,10 +7,10 @@ use uuid::Uuid;
 
 use domain::{
     debt::{
-        AnnualInterestRate, LedgerSweepClaim, LenderName, LinkedAccountBalanceReader, LinkedCard,
-        Loan, LoanKindName, LoanName, LoanParams, LoanPayment, LoanPaymentIdempotencyPayload,
-        LoanPaymentListFilter, LoanRepository, LoanStatus, LoanWithKind,
-        PendingLedgerizationPayment, RecordLoanPaymentOutcome,
+        AnnualInterestRate, DebtError, LedgerSweepClaim, LenderName, LinkedAccountBalanceReader,
+        LinkedCard, Loan, LoanKindName, LoanName, LoanParams, LoanPayment,
+        LoanPaymentIdempotencyPayload, LoanPaymentListFilter, LoanRepository, LoanStatus,
+        LoanWithKind, PendingLedgerizationPayment, RecordLoanPaymentOutcome,
     },
     errors::DomainError,
     events::DomainEvent,
@@ -662,7 +662,7 @@ async fn insert_loan_row(conn: &mut PgConnection, loan: &Loan) -> Result<(), TxF
     Ok(())
 }
 
-/// Fails with [`DomainError::AccountAlreadyLinked`] when a non-deleted loan other than
+/// Fails with [`DebtError::AccountAlreadyLinked`] when a non-deleted loan other than
 /// `loan_id` links `card_id` (`LN-23`). Runs after the card row is locked `FOR UPDATE`, so
 /// concurrent links of one card serialize on that lock (`LN-57`).
 async fn ensure_card_not_linked_elsewhere(
@@ -678,9 +678,11 @@ async fn ensure_card_not_linked_elsewhere(
         .fetch_one(conn)
         .await?;
     if exists {
-        return Err(TxFailure::Domain(DomainError::AccountAlreadyLinked {
-            account_id: card_id,
-        }));
+        return Err(TxFailure::Domain(DomainError::Debt(
+            DebtError::AccountAlreadyLinked {
+                account_id: card_id,
+            },
+        )));
     }
     Ok(())
 }
@@ -746,7 +748,7 @@ where
         .bind(loan_id.into_inner())
         .fetch_optional(&mut *conn)
         .await?
-        .ok_or(DomainError::LoanNotFound { loan_id })?;
+        .ok_or(DomainError::Debt(DebtError::LoanNotFound { loan_id }))?;
     let mut loan = reconstitute_loan(row)?;
     let events = op(&mut loan, &card)?;
     ensure_card_not_linked_elsewhere(conn, family_id, account_id, loan_id).await?;
@@ -785,7 +787,7 @@ where
         .bind(loan_id.into_inner())
         .fetch_optional(&mut *conn)
         .await?
-        .ok_or(DomainError::LoanNotFound { loan_id })?;
+        .ok_or(DomainError::Debt(DebtError::LoanNotFound { loan_id }))?;
     let mut loan = reconstitute_loan(row)?;
     let original_kind_id = loan.loan_kind_id();
     let (value, events) = op(&mut loan)?;
@@ -813,12 +815,14 @@ async fn lock_active_loan_kind(
     .bind(family_id.into_inner())
     .fetch_optional(&mut *conn)
     .await?
-    .ok_or(DomainError::LoanKindNotFound { loan_kind_id })?;
+    .ok_or(DomainError::Debt(DebtError::LoanKindNotFound {
+        loan_kind_id,
+    }))?;
 
     if deleted_at.is_some() {
-        return Err(TxFailure::Domain(DomainError::LoanKindDeleted {
-            loan_kind_id,
-        }));
+        return Err(TxFailure::Domain(DomainError::Debt(
+            DebtError::LoanKindDeleted { loan_kind_id },
+        )));
     }
     Ok(())
 }

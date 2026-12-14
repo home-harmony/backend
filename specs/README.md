@@ -29,6 +29,16 @@ Prefixes are 2–4 uppercase ASCII letters, globally unique across all specifica
 
 ---
 
+## Error and Event Naming Convention
+
+*(Accepted by the human 2026-12-14, `S6-P0-4` A; ADR-0023 amendment 2026-12-14.)*
+
+Since Sprint 6 B0 each bounded context owns its error and event enums (`FamilyError`, `AccountsError`, `LedgerError`, `DebtError`, `FxError`, `RecurringError`, `BudgetError`, `PlanningError`; `FamilyEvent`, `AccountsEvent`, `LedgerEvent`, `DebtEvent`, …). The crate-root `DomainError` keeps the variants shared across contexts (money and currency, `AccountNotFound` / `AccountDeleted`, `CategoryNotFound` / `CategoryDeleted` / `CategoryKindMismatch`, `SameAccountTransfer`, `IdempotencyConflict`, `InsufficientRole`, `InvariantViolation`, `Internal`, …) and wraps each context enum in one variant (`DomainError::Debt(DebtError)`, …); the root `DomainEvent` wraps the context event enums the same way.
+
+In a rule, `DomainError::X` and `DomainEvent::X` name the variant `X` wherever it now lives: `DomainError::LoanDeleted { loan_id }` means `DomainError::Debt(DebtError::LoanDeleted { loan_id })`. The variant's fields, its API code and status, and the event's JSON are unchanged by the split, so a rule written before it keeps its meaning and its test asserts the nested form.
+
+---
+
 ## Automated Traceability & Governance Gate
 
 Run from `backend/`:

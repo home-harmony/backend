@@ -2,7 +2,7 @@
 //! (`LN-44`, `LN-45`, `LN-52`); `GET /loans/repayment-plan?strategy=` returns the newest stored
 //! plan with `is_stale` (`LN-53`, `LN-54`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use axum::{
     extract::{Query, State, rejection::QueryRejection},
@@ -19,14 +19,17 @@ use api::{
 };
 use domain::{
     debt::{
-        LinkedAccountBalanceReader, LinkedObligationsReader, Loan, LoanRepository, LoanStatus,
-        PlanExchangeRate, PlanLoanInput, PortfolioHash, PortfolioHashInput, PortfolioLoan,
-        RepaymentPlan, RepaymentPlanCalculator, RepaymentPlanInput, RepaymentPlanRepository,
-        Strategy, apply_linked_balances, plan_loan_input_from_loan, portfolio_hash,
+        DebtError, LinkedAccountBalanceReader, LinkedObligationsReader, Loan, LoanRepository,
+        LoanStatus, PlanExchangeRate, PlanLoanInput, PortfolioHash, PortfolioHashInput,
+        PortfolioLoan, RepaymentPlan, RepaymentPlanCalculator, RepaymentPlanInput,
+        RepaymentPlanRepository, Strategy, apply_linked_balances, plan_loan_input_from_loan,
+        portfolio_hash,
     },
     errors::DomainError,
+    family::FamilyError,
+    fx::FxError,
     ledger::{DatedRate, ExchangeRateReader, FamilyCurrencyReader},
-    shared_kernel::{CurrencyCode, FamilyId, NonNegativeMoney, YearMonth},
+    shared_kernel::{CurrencyCode, FamilyId, LoanId, NonNegativeMoney, YearMonth},
 };
 
 use super::parse_non_negative_money;
@@ -96,24 +99,20 @@ where
         .iter()
         .map(|(quote, found)| (quote.clone(), found.rate))
         .collect();
-    let plan_loans = build_plan_loans(
-        &*state.obligations_reader,
-        claims.family_id,
-        &home_currency,
-        &loans,
-        &rates,
-    )
-    .await?;
+    // Plan R2 / `LN-60`: one obligations read per request, never one per loan.
+    let obligations = state
+        .obligations_reader
+        .obligations_by_loan(claims.family_id)
+        .await?;
+    let plan_loans = build_plan_loans(&obligations, &home_currency, &loans, &rates)?;
 
     let hash = current_portfolio_hash(
-        &*state.obligations_reader,
-        claims.family_id,
+        &obligations,
         req.strategy,
         &extra_budget,
         &home_currency,
         &loans,
-    )
-    .await?;
+    )?;
     let mut result = RepaymentPlanCalculator::simulate(&RepaymentPlanInput {
         strategy: req.strategy,
         plan_currency: home_currency,
@@ -181,30 +180,31 @@ where
         .loan_repo
         .find_latest_plan(claims.family_id, strategy)
         .await?
-        .ok_or(DomainError::PlanNotFound { strategy })?;
+        .ok_or(DomainError::Debt(DebtError::PlanNotFound { strategy }))?;
     let home_currency = resolve_home_currency(&*state.membership_reader, claims.family_id).await?;
     let loans = state
         .loan_repo
         .list_for_family(claims.family_id, false)
         .await?;
+    let obligations = state
+        .obligations_reader
+        .obligations_by_loan(claims.family_id)
+        .await?;
     let current = current_portfolio_hash(
-        &*state.obligations_reader,
-        claims.family_id,
+        &obligations,
         strategy,
         plan.extra_budget(),
         &home_currency,
         &loans,
-    )
-    .await?;
+    )?;
     let is_stale = plan.is_stale(&current);
     Ok(StoredRepaymentPlanResponse::new(plan, is_stale))
 }
 
 /// [`portfolio_hash`] of the family's non-deleted `loans` as they are now (`LN-53`). A linked
 /// loan contributes no balance, and amounts stay in loan currency, so FX rates play no part.
-async fn current_portfolio_hash<O: LinkedObligationsReader>(
-    obligations_reader: &O,
-    family_id: FamilyId,
+fn current_portfolio_hash(
+    obligations: &HashMap<LoanId, NonNegativeMoney>,
     strategy: Strategy,
     extra_budget: &NonNegativeMoney,
     plan_currency: &CurrencyCode,
@@ -213,10 +213,7 @@ async fn current_portfolio_hash<O: LinkedObligationsReader>(
     let mut inputs = Vec::with_capacity(loans.len());
     for pair in loans.iter().filter(|pair| !pair.loan.is_deleted()) {
         let loan = &pair.loan;
-        let linked = obligations_reader
-            .sum_monthly_obligations(family_id, loan.id(), loan.currency())
-            .await?;
-        let minimum = linked.add_positive(loan.monthly_payment())?;
+        let minimum = linked_obligations(obligations, loan).add_positive(loan.monthly_payment())?;
         inputs.push(PortfolioLoan::from_loan(loan, minimum.amount()));
     }
     Ok(portfolio_hash(&PortfolioHashInput {
@@ -234,7 +231,9 @@ async fn resolve_home_currency<M: FamilyCurrencyReader>(
     reader
         .find_home_currency(family_id)
         .await?
-        .ok_or(DomainError::FamilyNotFound { family_id })
+        .ok_or(DomainError::Family(FamilyError::FamilyNotFound {
+            family_id,
+        }))
 }
 
 fn ensure_currency_match(
@@ -279,31 +278,35 @@ async fn load_required_rates<E: ExchangeRateReader>(
     }
 
     if !missing_pairs.is_empty() {
-        return Err(DomainError::ExchangeRateUnavailable { missing_pairs });
+        return Err(DomainError::Fx(FxError::ExchangeRateUnavailable {
+            missing_pairs,
+        }));
     }
     Ok(rates)
 }
 
-async fn build_plan_loans<O: LinkedObligationsReader>(
-    obligations_reader: &O,
-    family_id: domain::shared_kernel::FamilyId,
+fn build_plan_loans(
+    obligations: &HashMap<LoanId, NonNegativeMoney>,
     home_currency: &CurrencyCode,
     loans: &[domain::debt::LoanWithKind],
     rates: &BTreeMap<CurrencyCode, Decimal>,
 ) -> Result<Vec<PlanLoanInput>, DomainError> {
-    let mut out = Vec::with_capacity(loans.len());
-    for pair in loans.iter().filter(|pair| !is_debt_free_linked(&pair.loan)) {
-        let input = build_single_plan_loan(
-            obligations_reader,
-            family_id,
-            home_currency,
-            &pair.loan,
-            rates,
-        )
-        .await?;
-        out.push(input);
-    }
-    Ok(out)
+    loans
+        .iter()
+        .filter(|pair| !is_debt_free_linked(&pair.loan))
+        .map(|pair| build_single_plan_loan(obligations, home_currency, &pair.loan, rates))
+        .collect()
+}
+
+/// The loan's linked monthly obligations; a loan absent from the map has none (`LN-58`).
+fn linked_obligations(
+    obligations: &HashMap<LoanId, NonNegativeMoney>,
+    loan: &Loan,
+) -> NonNegativeMoney {
+    obligations
+        .get(&loan.id())
+        .cloned()
+        .unwrap_or_else(|| NonNegativeMoney::zero(loan.currency().clone()))
 }
 
 /// An active linked loan whose card carries no debt (derived balance `0`, `LN-25`). It stays
@@ -316,9 +319,8 @@ fn is_debt_free_linked(loan: &Loan) -> bool {
         && loan.current_balance().is_zero()
 }
 
-async fn build_single_plan_loan<O: LinkedObligationsReader>(
-    obligations_reader: &O,
-    family_id: domain::shared_kernel::FamilyId,
+fn build_single_plan_loan(
+    obligations: &HashMap<LoanId, NonNegativeMoney>,
     home_currency: &CurrencyCode,
     loan: &Loan,
     rates: &BTreeMap<CurrencyCode, Decimal>,
@@ -330,10 +332,8 @@ async fn build_single_plan_loan<O: LinkedObligationsReader>(
         ));
     }
 
-    let linked = obligations_reader
-        .sum_monthly_obligations(family_id, loan.id(), loan.currency())
-        .await?;
-    let debt_service = linked.add_positive(loan.monthly_payment())?;
+    let debt_service =
+        linked_obligations(obligations, loan).add_positive(loan.monthly_payment())?;
     let (balance, minimum) = if loan.currency() == home_currency {
         (
             loan.current_balance().clone(),

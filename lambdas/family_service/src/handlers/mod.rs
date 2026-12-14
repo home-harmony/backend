@@ -12,7 +12,7 @@ use api::{auth::AuthError, errors::ApiError};
 use domain::{
     errors::DomainError,
     events::DomainEvent,
-    family::{Family, FamilyRepository},
+    family::{Family, FamilyError, FamilyRepository},
     shared_kernel::{EventPublisher, FamilyId, MemberId},
 };
 
@@ -68,7 +68,9 @@ async fn load_family_or_not_found<R: FamilyRepository>(
 ) -> Result<Family, DomainError> {
     repo.find_by_id(family_id)
         .await?
-        .ok_or(DomainError::FamilyNotFound { family_id })
+        .ok_or(DomainError::Family(FamilyError::FamilyNotFound {
+            family_id,
+        }))
 }
 
 async fn publish_best_effort<P: EventPublisher>(publisher: &P, events: &[DomainEvent]) {

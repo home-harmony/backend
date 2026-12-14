@@ -21,14 +21,14 @@ use domain::{
     accounts::{
         AccountKind, AccountName, PaymentAccount, PaymentAccountRepository, RegisterAccountParams,
     },
-    debt::LoanName,
+    debt::{DebtEvent, LoanName},
     errors::DomainError,
     events::DomainEvent,
     family::{Family, FamilyName, FamilyRepository, MemberDisplayName},
     ledger::{
-        AccountAccess, AmendOutcome, AmendedPair, ListedTransaction, MutationTargetState,
-        RecordOutcome, RecordTransactionContext, ReverseLoanPaymentOutcome, Transaction,
-        TransactionIdempotencyPayload, TransactionListFilter, TransactionRepository,
+        AccountAccess, AmendOutcome, AmendedPair, LedgerEvent, ListedTransaction,
+        MutationTargetState, RecordOutcome, RecordTransactionContext, ReverseLoanPaymentOutcome,
+        Transaction, TransactionIdempotencyPayload, TransactionListFilter, TransactionRepository,
         derive_loan_payment_idempotency_key,
     },
     shared_kernel::{
@@ -243,11 +243,11 @@ async fn ledger_events_acknowledges_unrelated_events_without_publishing() {
         publisher: &publisher,
         now: Utc::now().trunc_subsecs(6),
     };
-    let unrelated = DomainEvent::LoanPaidOff {
+    let unrelated = DomainEvent::Debt(DebtEvent::LoanPaidOff {
         family_id: FamilyId::new_v4(),
         loan_id: LoanId::new_v4(),
         occurred_at: Utc::now(),
-    };
+    });
     consumer.handle_event(&unrelated).await.unwrap();
     assert!(publisher.events().await.is_empty());
 }
@@ -336,7 +336,12 @@ async fn ld_29_ledger_events_republishes_both_events_on_every_duplicate_delivery
     );
     let recorded_events: Vec<_> = published
         .iter()
-        .filter(|e| matches!(e, DomainEvent::TransactionRecorded { .. }))
+        .filter(|e| {
+            matches!(
+                e,
+                DomainEvent::Ledger(LedgerEvent::TransactionRecorded { .. })
+            )
+        })
         .collect();
     assert_eq!(
         recorded_events.len(),
@@ -351,7 +356,9 @@ async fn ld_29_ledger_events_republishes_both_events_on_every_duplicate_delivery
     let ledgerized_tx_ids: Vec<_> = published
         .iter()
         .filter_map(|e| match e {
-            DomainEvent::LoanPaymentLedgerized { transaction_id, .. } => Some(*transaction_id),
+            DomainEvent::Ledger(LedgerEvent::LoanPaymentLedgerized { transaction_id, .. }) => {
+                Some(*transaction_id)
+            }
             _ => None,
         })
         .collect();
@@ -376,7 +383,7 @@ async fn ledger_events_acknowledges_reversal_when_original_not_ledgerized_yet() 
         now: Utc::now().trunc_subsecs(6),
     };
     let eur = CurrencyCode::try_new("EUR").unwrap();
-    let rev = DomainEvent::LoanPaymentReversed {
+    let rev = DomainEvent::Debt(DebtEvent::LoanPaymentReversed {
         family_id: FamilyId::new_v4(),
         loan_id: LoanId::new_v4(),
         payment_id: LoanPaymentId::now_v7(),
@@ -385,7 +392,7 @@ async fn ledger_events_acknowledges_reversal_when_original_not_ledgerized_yet() 
         principal_portion: NonNegativeMoney::new(Decimal::new(24_000, 2), eur).unwrap(),
         reversed_by: MemberId::new_v4(),
         occurred_at: Utc::now(),
-    };
+    });
     consumer.handle_event(&rev).await.unwrap();
     assert!(publisher.events().await.is_empty());
 }
@@ -529,9 +536,9 @@ async fn ledger_events_replays_loan_payment_recorded_after_loan_rename() -> Resu
     consumer.handle_event(&first_event).await?;
 
     let mut renamed_event = first_event;
-    if let DomainEvent::LoanPaymentRecorded {
+    if let DomainEvent::Debt(DebtEvent::LoanPaymentRecorded {
         ref mut loan_name, ..
-    } = renamed_event
+    }) = renamed_event
     {
         *loan_name = LoanName::try_new("Toyota Corolla")?;
     }
@@ -541,7 +548,9 @@ async fn ledger_events_replays_loan_payment_recorded_after_loan_rename() -> Resu
     let ledgerized_ids: Vec<TransactionId> = published
         .iter()
         .filter_map(|e| match e {
-            DomainEvent::LoanPaymentLedgerized { transaction_id, .. } => Some(*transaction_id),
+            DomainEvent::Ledger(LedgerEvent::LoanPaymentLedgerized { transaction_id, .. }) => {
+                Some(*transaction_id)
+            }
             _ => None,
         })
         .collect();
@@ -570,7 +579,7 @@ async fn ld_32_ledger_events_handles_duplicate_loan_payment_reversed_idempotentl
     assert!(rec_res.batch_item_failures.is_empty());
 
     let eur = CurrencyCode::try_new("EUR")?;
-    let reversed = DomainEvent::LoanPaymentReversed {
+    let reversed = DomainEvent::Debt(DebtEvent::LoanPaymentReversed {
         family_id,
         loan_id: LoanId::new_v4(),
         payment_id,
@@ -579,7 +588,7 @@ async fn ld_32_ledger_events_handles_duplicate_loan_payment_reversed_idempotentl
         principal_portion: NonNegativeMoney::new(Decimal::new(24_000, 2), eur)?,
         reversed_by: owner.member_id(),
         occurred_at: now + chrono::Duration::minutes(5),
-    };
+    });
     let pub_rev = SpyPublisher::new();
     let rev_sqs = sqs_event(vec![sqs_record("rev-1", &eventbridge_envelope(&reversed))]);
 
@@ -605,10 +614,10 @@ async fn ld_32_ledger_events_handles_duplicate_loan_payment_reversed_idempotentl
         .await
         .into_iter()
         .filter_map(|e| match e {
-            DomainEvent::LoanPaymentReversalLedgerized {
+            DomainEvent::Ledger(LedgerEvent::LoanPaymentReversalLedgerized {
                 reversal_transaction_id,
                 ..
-            } => Some(reversal_transaction_id),
+            }) => Some(reversal_transaction_id),
             _ => None,
         })
         .collect();
@@ -686,7 +695,7 @@ fn sample_loan_payment_recorded(
 ) -> Result<DomainEvent> {
     let eur = CurrencyCode::try_new("EUR")?;
     let paid_date = NaiveDate::from_ymd_opt(2026, 12, 10).context("valid date")?;
-    Ok(DomainEvent::LoanPaymentRecorded {
+    Ok(DomainEvent::Debt(DebtEvent::LoanPaymentRecorded {
         family_id,
         loan_id: LoanId::new_v4(),
         loan_name: LoanName::try_new("Mortgage")?,
@@ -701,7 +710,7 @@ fn sample_loan_payment_recorded(
         interest_portion: NonNegativeMoney::new(Decimal::new(1_000, 2), eur.clone())?,
         remaining_balance: NonNegativeMoney::new(Decimal::new(76_000, 2), eur)?,
         occurred_at,
-    })
+    }))
 }
 
 fn eventbridge_envelope(event: &DomainEvent) -> String {

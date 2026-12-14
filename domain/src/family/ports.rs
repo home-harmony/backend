@@ -86,8 +86,8 @@ pub trait FamilyRepository: Send + Sync {
     /// Read-only load of a `Family` aggregate (including `deleted_at` and all
     /// active/soft-deleted members, but **no invite tokens**) by `family_id`.
     ///
-    /// Returns `Ok(None)` only when no `family_families` row exists (`DomainError::FamilyNotFound`),
-    /// allowing aggregate methods to surface `DomainError::FamilyDeleted` (`410 Gone`) when
+    /// Returns `Ok(None)` only when no `family_families` row exists (`FamilyError::FamilyNotFound`),
+    /// allowing aggregate methods to surface `FamilyError::FamilyDeleted` (`410 Gone`) when
     /// `deleted_at` is set and reactivate soft-deleted members (`FM-16`).
     fn find_by_id(
         &self,
@@ -112,7 +112,7 @@ pub trait FamilyRepository: Send + Sync {
     /// outside `&mut Family`. A returned `Err` rolls back and is never retried. Events in
     /// the result come from the committed attempt only.
     ///
-    /// Returns `DomainError::FamilyNotFound` when the family row does not exist.
+    /// Returns `FamilyError::FamilyNotFound` when the family row does not exist.
     fn update<T, F>(
         &self,
         family_id: FamilyId,

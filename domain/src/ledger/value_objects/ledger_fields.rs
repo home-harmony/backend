@@ -2,7 +2,7 @@
 
 use nutype::nutype;
 
-use crate::errors::DomainError;
+use crate::{errors::DomainError, ledger::LedgerError};
 
 /// Maximum number of deduplicated tags permitted on a single transaction.
 pub const MAX_TAGS_PER_TRANSACTION: usize = 20;
@@ -140,9 +140,9 @@ where
             deduped.push(tag);
         }
         if deduped.len() > MAX_TAGS_PER_TRANSACTION {
-            return Err(DomainError::TooManyTags {
+            return Err(DomainError::Ledger(LedgerError::TooManyTags {
                 max: MAX_TAGS_PER_TRANSACTION,
-            });
+            }));
         }
     }
     Ok(deduped)

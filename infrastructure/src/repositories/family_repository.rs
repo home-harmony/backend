@@ -11,9 +11,9 @@ use domain::{
     errors::DomainError,
     events::DomainEvent,
     family::{
-        Family, FamilyMember, FamilyMemberParams, FamilyName, FamilyParams, FamilyRepository,
-        FamilySummary, HashedInviteTokenParams, InviteToken, InviteTokenHash, MemberAccess,
-        MemberDisplayName, MemberSummary, MembershipReader, Relationship, TokenScope,
+        Family, FamilyError, FamilyMember, FamilyMemberParams, FamilyName, FamilyParams,
+        FamilyRepository, FamilySummary, HashedInviteTokenParams, InviteToken, InviteTokenHash,
+        MemberAccess, MemberDisplayName, MemberSummary, MembershipReader, Relationship, TokenScope,
         UserFamilySummary,
     },
     ledger::FamilyCurrencyReader,
@@ -339,9 +339,12 @@ async fn load_locked_family(
     scope: TokenScope,
 ) -> Result<Family, TxFailure> {
     let raw_id = family_id.into_inner();
-    let family_row = fetch_family_row_for_update(conn, raw_id)
-        .await?
-        .ok_or(DomainError::FamilyNotFound { family_id })?;
+    let family_row =
+        fetch_family_row_for_update(conn, raw_id)
+            .await?
+            .ok_or(DomainError::Family(FamilyError::FamilyNotFound {
+                family_id,
+            }))?;
     let member_rows = fetch_member_rows(conn, raw_id).await?;
     let invite_rows = fetch_scoped_token_rows(conn, raw_id, scope).await?;
     Ok(reconstitute_family(family_row, member_rows, invite_rows)?)

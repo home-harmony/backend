@@ -20,7 +20,7 @@ use domain::{
     },
     errors::DomainError,
     events::DomainEvent,
-    family::MembershipReader,
+    family::{FamilyError, MembershipReader},
     shared_kernel::{
         AccountId, CurrencyCode, EventPublisher, FamilyId, HexColor, MemberId, PositiveMoney, Role,
         SignedMoney,
@@ -194,9 +194,9 @@ async fn verify_assigned_owner<M: MembershipReader>(
         .is_active_member(claims.family_id, owner_member_id)
         .await?;
     if !active {
-        return Err(DomainError::MemberNotFound {
+        return Err(DomainError::Family(FamilyError::MemberNotFound {
             member_id: owner_member_id,
-        });
+        }));
     }
     Ok(())
 }

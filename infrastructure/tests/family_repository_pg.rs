@@ -14,7 +14,7 @@ use testcontainers_modules::{
 use domain::{
     errors::DomainError,
     family::{
-        Family, FamilyName, FamilyParams, FamilyRepository, InviteToken, InviteTtl,
+        Family, FamilyError, FamilyName, FamilyParams, FamilyRepository, InviteToken, InviteTtl,
         MemberDisplayName, MembershipReader, Relationship, TokenScope,
     },
     shared_kernel::{
@@ -229,7 +229,9 @@ async fn fm_28_concurrent_accept_same_invite_token_allows_exactly_one_winner() -
         accept_invite_via_repo(&repo, family.id(), token, u1, "User One"),
         accept_invite_via_repo(&repo, family.id(), token, u2, "User Two"),
     );
-    assert_one_ok_and_one_err(r1, r2, |err| matches!(err, DomainError::TokenAlreadyUsed))?;
+    assert_one_ok_and_one_err(r1, r2, |err| {
+        matches!(err, DomainError::Family(FamilyError::TokenAlreadyUsed))
+    })?;
 
     let reloaded = repo.find_by_id(family.id()).await?.context("family")?;
     assert_eq!(reloaded.active_members().count(), 2);
@@ -251,7 +253,10 @@ async fn concurrent_join_same_user_with_two_tokens_maps_duplicate_to_member_alre
         accept_invite_via_repo(&repo, family.id(), tok2, same_user, "Join B"),
     );
     assert_one_ok_and_one_err(r1, r2, |err| {
-        matches!(err, DomainError::MemberAlreadyExists { .. })
+        matches!(
+            err,
+            DomainError::Family(FamilyError::MemberAlreadyExists { .. })
+        )
     })?;
 
     let reloaded = repo.find_by_id(family.id()).await?.context("family")?;
@@ -389,7 +394,10 @@ async fn token_scope_rejects_valid_token_belonging_to_another_family() -> Result
     let err = accept_invite_via_repo(&repo, fam_b.id(), token_a, UserId::new_v4(), "Intruder")
         .await
         .unwrap_err();
-    assert!(matches!(err, DomainError::InviteTokenNotFound));
+    assert!(matches!(
+        err,
+        DomainError::Family(FamilyError::InviteTokenNotFound)
+    ));
 
     let still_valid = repo
         .update(fam_a.id(), TokenScope::One(token_a), |fam| {

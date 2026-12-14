@@ -12,7 +12,7 @@ use api::{
 };
 use domain::{
     errors::DomainError,
-    family::{Family, FamilyName, FamilyRepository, MemberDisplayName, TokenScope},
+    family::{Family, FamilyError, FamilyName, FamilyRepository, MemberDisplayName, TokenScope},
     shared_kernel::{CurrencyCode, EventPublisher, FamilyId, Role},
 };
 
@@ -145,7 +145,7 @@ async fn get_family_workflow<R: FamilyRepository>(
 ) -> Result<FamilyResponse, DomainError> {
     let family = load_family_or_not_found(repo, family_id).await?;
     if family.is_deleted() {
-        return Err(DomainError::FamilyDeleted);
+        return Err(DomainError::Family(FamilyError::FamilyDeleted));
     }
     Ok(FamilyResponse::from(&family))
 }

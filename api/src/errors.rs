@@ -10,7 +10,10 @@ use axum::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 
-use domain::errors::DomainError;
+use domain::{
+    accounts::AccountsError, debt::DebtError, errors::DomainError, family::FamilyError,
+    fx::FxError, ledger::LedgerError,
+};
 
 const PROBLEM_JSON_CONTENT_TYPE: &str = "application/problem+json";
 const INTERNAL_ERROR_DETAIL: &str = "An internal server error occurred";
@@ -97,7 +100,7 @@ pub fn domain_error_response(err: DomainError) -> Response {
     }
     let (status, code) = domain_error_status_and_code(&err);
     let base = ApiError::problem(status, code, err.to_string());
-    if let DomainError::ExchangeRateUnavailable { missing_pairs } = err {
+    if let DomainError::Fx(FxError::ExchangeRateUnavailable { missing_pairs }) = err {
         return problem_response(
             status,
             ExchangeRateProblem {
@@ -127,52 +130,17 @@ fn domain_error_status_and_code(err: &DomainError) -> (StatusCode, &'static str)
     use DomainError as E;
     use StatusCode as S;
     match err {
+        E::Family(e) => family_status_and_code(e),
+        E::Accounts(e) => accounts_status_and_code(e),
+        E::Ledger(e) => ledger_status_and_code(e),
+        E::Debt(e) => debt_status_and_code(e),
+        E::Fx(e) => fx_status_and_code(e),
         E::InsufficientRole { .. } => (S::FORBIDDEN, "INSUFFICIENT_ROLE"),
-        E::UserNotInFamily { .. } => (S::FORBIDDEN, "USER_NOT_IN_FAMILY"),
-        E::FamilyNotFound { .. } => (S::NOT_FOUND, "FAMILY_NOT_FOUND"),
-        E::MemberNotFound { .. } => (S::NOT_FOUND, "MEMBER_NOT_FOUND"),
-        E::InviteTokenNotFound => (S::NOT_FOUND, "INVITE_TOKEN_NOT_FOUND"),
         E::AccountNotFound { .. } => (S::NOT_FOUND, "ACCOUNT_NOT_FOUND"),
         E::CategoryNotFound { .. } => (S::NOT_FOUND, "CATEGORY_NOT_FOUND"),
-        E::TransactionNotFound { .. } => (S::NOT_FOUND, "TRANSACTION_NOT_FOUND"),
-        E::LoanKindNotFound { .. } => (S::NOT_FOUND, "LOAN_KIND_NOT_FOUND"),
-        E::LoanNotFound { .. } => (S::NOT_FOUND, "LOAN_NOT_FOUND"),
-        E::LoanPaymentNotFound { .. } => (S::NOT_FOUND, "LOAN_PAYMENT_NOT_FOUND"),
-        E::FamilyDeleted => (S::GONE, "FAMILY_DELETED"),
-        E::TokenExpired => (S::GONE, "TOKEN_EXPIRED"),
         E::AccountDeleted { .. } => (S::GONE, "ACCOUNT_DELETED"),
         E::CategoryDeleted { .. } => (S::GONE, "CATEGORY_DELETED"),
-        E::TransactionDeleted { .. } => (S::GONE, "TRANSACTION_DELETED"),
-        E::LoanKindDeleted { .. } => (S::GONE, "LOAN_KIND_DELETED"),
-        E::LoanDeleted { .. } => (S::GONE, "LOAN_DELETED"),
-        E::TokenAlreadyUsed => (S::CONFLICT, "TOKEN_ALREADY_USED"),
-        E::MemberAlreadyExists { .. } => (S::CONFLICT, "MEMBER_ALREADY_EXISTS"),
-        E::DuplicateOwner => (S::CONFLICT, "DUPLICATE_OWNER"),
-        E::CannotRemoveOwner => (S::CONFLICT, "CANNOT_REMOVE_OWNER"),
-        E::CannotModifySystemCategory { .. } => (S::CONFLICT, "CANNOT_MODIFY_SYSTEM_CATEGORY"),
-        E::TransactionAlreadyAmended { .. } => (S::CONFLICT, "TRANSACTION_ALREADY_AMENDED"),
         E::IdempotencyConflict { .. } => (S::CONFLICT, "IDEMPOTENCY_CONFLICT"),
-        E::CannotModifySystemLoanKind { .. } => (S::CONFLICT, "CANNOT_MODIFY_SYSTEM_LOAN_KIND"),
-        E::LoanNotActive { .. } => (S::CONFLICT, "LOAN_NOT_ACTIVE"),
-        E::InvalidStatusTransition { .. } => (S::CONFLICT, "INVALID_STATUS_TRANSITION"),
-        E::PaymentNotLatest { .. } => (S::CONFLICT, "PAYMENT_NOT_LATEST"),
-        E::PaymentAlreadyReversed { .. } => (S::CONFLICT, "PAYMENT_ALREADY_REVERSED"),
-        E::LoanAlreadyLinked { .. } => (S::CONFLICT, "LOAN_ALREADY_LINKED"),
-        E::AccountAlreadyLinked { .. } => (S::CONFLICT, "ACCOUNT_ALREADY_LINKED"),
-        E::LinkedPaymentNotReversible { .. } => (S::CONFLICT, "LINKED_PAYMENT_NOT_REVERSIBLE"),
-        E::LoanNotLinked { .. } => (S::CONFLICT, "LOAN_NOT_LINKED"),
-        E::PlanNotFound { .. } => (S::NOT_FOUND, "PLAN_NOT_FOUND"),
-        E::AccountNotCreditCard { .. } => (S::UNPROCESSABLE_ENTITY, "ACCOUNT_NOT_CREDIT_CARD"),
-        E::LoanKindNotLinkable { .. } => (S::UNPROCESSABLE_ENTITY, "LOAN_KIND_NOT_LINKABLE"),
-        E::LinkedLoanKindLocked { .. } => (S::UNPROCESSABLE_ENTITY, "LINKED_LOAN_KIND_LOCKED"),
-        E::LinkedLoanBalanceDerived { .. } => {
-            (S::UNPROCESSABLE_ENTITY, "LINKED_LOAN_BALANCE_DERIVED")
-        }
-        E::PayerIsLinkedAccount { .. } => (S::UNPROCESSABLE_ENTITY, "PAYER_IS_LINKED_ACCOUNT"),
-        E::CrossCurrencySourceAmountRequired => (
-            S::UNPROCESSABLE_ENTITY,
-            "CROSS_CURRENCY_SOURCE_AMOUNT_REQUIRED",
-        ),
         E::SameCurrencySourceAmountForbidden => (
             S::UNPROCESSABLE_ENTITY,
             "SAME_CURRENCY_SOURCE_AMOUNT_FORBIDDEN",
@@ -185,25 +153,61 @@ fn domain_error_status_and_code(err: &DomainError) -> (StatusCode, &'static str)
         E::InvalidCurrencyCode { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_CURRENCY_CODE"),
         E::InvalidYearMonth { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_YEAR_MONTH"),
         E::InvalidHexColor { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_HEX_COLOR"),
+        E::CategoryKindMismatch { .. } => (S::UNPROCESSABLE_ENTITY, "CATEGORY_KIND_MISMATCH"),
+        E::SameAccountTransfer { .. } => (S::UNPROCESSABLE_ENTITY, "SAME_ACCOUNT_TRANSFER"),
+        E::InvariantViolation { .. } => (S::UNPROCESSABLE_ENTITY, "INVARIANT_VIOLATION"),
+    }
+}
+
+fn family_status_and_code(err: &FamilyError) -> (StatusCode, &'static str) {
+    use FamilyError as E;
+    use StatusCode as S;
+    match err {
+        E::UserNotInFamily { .. } => (S::FORBIDDEN, "USER_NOT_IN_FAMILY"),
+        E::FamilyNotFound { .. } => (S::NOT_FOUND, "FAMILY_NOT_FOUND"),
+        E::MemberNotFound { .. } => (S::NOT_FOUND, "MEMBER_NOT_FOUND"),
+        E::InviteTokenNotFound => (S::NOT_FOUND, "INVITE_TOKEN_NOT_FOUND"),
+        E::FamilyDeleted => (S::GONE, "FAMILY_DELETED"),
+        E::TokenExpired => (S::GONE, "TOKEN_EXPIRED"),
+        E::TokenAlreadyUsed => (S::CONFLICT, "TOKEN_ALREADY_USED"),
+        E::MemberAlreadyExists { .. } => (S::CONFLICT, "MEMBER_ALREADY_EXISTS"),
+        E::DuplicateOwner => (S::CONFLICT, "DUPLICATE_OWNER"),
+        E::CannotRemoveOwner => (S::CONFLICT, "CANNOT_REMOVE_OWNER"),
         E::InvalidFamilyName { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_FAMILY_NAME"),
         E::InvalidDisplayName { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_DISPLAY_NAME"),
         E::InvalidEmail { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_EMAIL"),
         E::InvalidRelationship { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_RELATIONSHIP"),
         E::InvalidInviteTtl { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_INVITE_TTL"),
+    }
+}
+
+fn accounts_status_and_code(err: &AccountsError) -> (StatusCode, &'static str) {
+    use AccountsError as E;
+    use StatusCode as S;
+    match err {
         E::InvalidAccountName { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_ACCOUNT_NAME"),
         E::InvalidBankName { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_BANK_NAME"),
         E::InvalidLastFour { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_LAST_FOUR"),
         E::CreditLimitNotAllowed { .. } => (S::UNPROCESSABLE_ENTITY, "CREDIT_LIMIT_NOT_ALLOWED"),
         E::MonthNotClosed { .. } => (S::UNPROCESSABLE_ENTITY, "MONTH_NOT_CLOSED"),
+    }
+}
+
+fn ledger_status_and_code(err: &LedgerError) -> (StatusCode, &'static str) {
+    use LedgerError as E;
+    use StatusCode as S;
+    match err {
+        E::TransactionNotFound { .. } => (S::NOT_FOUND, "TRANSACTION_NOT_FOUND"),
+        E::TransactionDeleted { .. } => (S::GONE, "TRANSACTION_DELETED"),
+        E::CannotModifySystemCategory { .. } => (S::CONFLICT, "CANNOT_MODIFY_SYSTEM_CATEGORY"),
+        E::TransactionAlreadyAmended { .. } => (S::CONFLICT, "TRANSACTION_ALREADY_AMENDED"),
         E::InvalidCategoryName { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_CATEGORY_NAME"),
         E::InvalidCategoryIcon { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_CATEGORY_ICON"),
         E::InvalidTag { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_TAG"),
         E::TooManyTags { .. } => (S::UNPROCESSABLE_ENTITY, "TOO_MANY_TAGS"),
         E::InvalidDescription { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_DESCRIPTION"),
-        E::CategoryKindMismatch { .. } => (S::UNPROCESSABLE_ENTITY, "CATEGORY_KIND_MISMATCH"),
         E::CannotAmendReversal => (S::UNPROCESSABLE_ENTITY, "CANNOT_AMEND_REVERSAL"),
         E::CannotMutateLoanPayment => (S::UNPROCESSABLE_ENTITY, "CANNOT_MUTATE_LOAN_PAYMENT"),
-        E::SameAccountTransfer { .. } => (S::UNPROCESSABLE_ENTITY, "SAME_ACCOUNT_TRANSFER"),
         E::InvalidCashWithdrawalAccounts => {
             (S::UNPROCESSABLE_ENTITY, "INVALID_CASH_WITHDRAWAL_ACCOUNTS")
         }
@@ -215,6 +219,39 @@ fn domain_error_status_and_code(err: &DomainError) -> (StatusCode, &'static str)
             S::UNPROCESSABLE_ENTITY,
             "SAME_CURRENCY_DESTINATION_FORBIDDEN",
         ),
+    }
+}
+
+fn debt_status_and_code(err: &DebtError) -> (StatusCode, &'static str) {
+    use DebtError as E;
+    use StatusCode as S;
+    match err {
+        E::LoanKindNotFound { .. } => (S::NOT_FOUND, "LOAN_KIND_NOT_FOUND"),
+        E::LoanNotFound { .. } => (S::NOT_FOUND, "LOAN_NOT_FOUND"),
+        E::LoanPaymentNotFound { .. } => (S::NOT_FOUND, "LOAN_PAYMENT_NOT_FOUND"),
+        E::PlanNotFound { .. } => (S::NOT_FOUND, "PLAN_NOT_FOUND"),
+        E::LoanKindDeleted { .. } => (S::GONE, "LOAN_KIND_DELETED"),
+        E::LoanDeleted { .. } => (S::GONE, "LOAN_DELETED"),
+        E::CannotModifySystemLoanKind { .. } => (S::CONFLICT, "CANNOT_MODIFY_SYSTEM_LOAN_KIND"),
+        E::LoanNotActive { .. } => (S::CONFLICT, "LOAN_NOT_ACTIVE"),
+        E::InvalidStatusTransition { .. } => (S::CONFLICT, "INVALID_STATUS_TRANSITION"),
+        E::PaymentNotLatest { .. } => (S::CONFLICT, "PAYMENT_NOT_LATEST"),
+        E::PaymentAlreadyReversed { .. } => (S::CONFLICT, "PAYMENT_ALREADY_REVERSED"),
+        E::LoanAlreadyLinked { .. } => (S::CONFLICT, "LOAN_ALREADY_LINKED"),
+        E::AccountAlreadyLinked { .. } => (S::CONFLICT, "ACCOUNT_ALREADY_LINKED"),
+        E::LinkedPaymentNotReversible { .. } => (S::CONFLICT, "LINKED_PAYMENT_NOT_REVERSIBLE"),
+        E::LoanNotLinked { .. } => (S::CONFLICT, "LOAN_NOT_LINKED"),
+        E::AccountNotCreditCard { .. } => (S::UNPROCESSABLE_ENTITY, "ACCOUNT_NOT_CREDIT_CARD"),
+        E::LoanKindNotLinkable { .. } => (S::UNPROCESSABLE_ENTITY, "LOAN_KIND_NOT_LINKABLE"),
+        E::LinkedLoanKindLocked { .. } => (S::UNPROCESSABLE_ENTITY, "LINKED_LOAN_KIND_LOCKED"),
+        E::LinkedLoanBalanceDerived { .. } => {
+            (S::UNPROCESSABLE_ENTITY, "LINKED_LOAN_BALANCE_DERIVED")
+        }
+        E::PayerIsLinkedAccount { .. } => (S::UNPROCESSABLE_ENTITY, "PAYER_IS_LINKED_ACCOUNT"),
+        E::CrossCurrencySourceAmountRequired => (
+            S::UNPROCESSABLE_ENTITY,
+            "CROSS_CURRENCY_SOURCE_AMOUNT_REQUIRED",
+        ),
         E::InvalidLoanName { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_LOAN_NAME"),
         E::InvalidLenderName { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_LENDER_NAME"),
         E::InvalidLoanKindName { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_LOAN_KIND_NAME"),
@@ -223,9 +260,15 @@ fn domain_error_status_and_code(err: &DomainError) -> (StatusCode, &'static str)
         E::InvalidPaymentSplit { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_PAYMENT_SPLIT"),
         E::InvalidPaymentDueDay { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_PAYMENT_DUE_DAY"),
         E::InvalidPaymentDate { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_PAYMENT_DATE"),
+    }
+}
+
+fn fx_status_and_code(err: &FxError) -> (StatusCode, &'static str) {
+    use FxError as E;
+    use StatusCode as S;
+    match err {
         E::ExchangeRateUnavailable { .. } => (S::UNPROCESSABLE_ENTITY, "EXCHANGE_RATE_UNAVAILABLE"),
         E::InvalidExchangeRate { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_EXCHANGE_RATE"),
-        E::InvariantViolation { .. } => (S::UNPROCESSABLE_ENTITY, "INVARIANT_VIOLATION"),
     }
 }
 
@@ -345,46 +388,65 @@ mod tests {
     }
 
     fn family_non_validation_cases() -> Vec<(DomainError, StatusCode, &'static str)> {
-        use DomainError as E;
+        use FamilyError as F;
         use StatusCode as S;
         let (uid, fid, mid) = (UserId::new_v4(), FamilyId::new_v4(), MemberId::new_v4());
-        vec![
+        let family: Vec<(FamilyError, StatusCode, &'static str)> = vec![
             (
-                E::InsufficientRole { role: Role::Child },
-                S::FORBIDDEN,
-                "INSUFFICIENT_ROLE",
-            ),
-            (
-                E::UserNotInFamily { user_id: uid },
+                F::UserNotInFamily { user_id: uid },
                 S::FORBIDDEN,
                 "USER_NOT_IN_FAMILY",
             ),
             (
-                E::FamilyNotFound { family_id: fid },
+                F::FamilyNotFound { family_id: fid },
                 S::NOT_FOUND,
                 "FAMILY_NOT_FOUND",
             ),
             (
-                E::MemberNotFound { member_id: mid },
+                F::MemberNotFound { member_id: mid },
                 S::NOT_FOUND,
                 "MEMBER_NOT_FOUND",
             ),
             (
-                E::InviteTokenNotFound,
+                F::InviteTokenNotFound,
                 S::NOT_FOUND,
                 "INVITE_TOKEN_NOT_FOUND",
             ),
-            (E::FamilyDeleted, S::GONE, "FAMILY_DELETED"),
-            (E::TokenExpired, S::GONE, "TOKEN_EXPIRED"),
-            (E::TokenAlreadyUsed, S::CONFLICT, "TOKEN_ALREADY_USED"),
+            (F::FamilyDeleted, S::GONE, "FAMILY_DELETED"),
+            (F::TokenExpired, S::GONE, "TOKEN_EXPIRED"),
+            (F::TokenAlreadyUsed, S::CONFLICT, "TOKEN_ALREADY_USED"),
             (
-                E::MemberAlreadyExists { user_id: uid },
+                F::MemberAlreadyExists { user_id: uid },
                 S::CONFLICT,
                 "MEMBER_ALREADY_EXISTS",
             ),
-            (E::DuplicateOwner, S::CONFLICT, "DUPLICATE_OWNER"),
-            (E::CannotRemoveOwner, S::CONFLICT, "CANNOT_REMOVE_OWNER"),
-        ]
+            (F::DuplicateOwner, S::CONFLICT, "DUPLICATE_OWNER"),
+            (F::CannotRemoveOwner, S::CONFLICT, "CANNOT_REMOVE_OWNER"),
+        ];
+        let mut cases = vec![(
+            DomainError::InsufficientRole { role: Role::Child },
+            S::FORBIDDEN,
+            "INSUFFICIENT_ROLE",
+        )];
+        cases.extend(wrap(family));
+        cases
+    }
+
+    /// Wraps context-enum cases into [`DomainError`] cases (`S6-P0-4`: codes are unchanged).
+    fn wrap<C: Into<DomainError>, T>(
+        cases: Vec<(C, StatusCode, T)>,
+    ) -> Vec<(DomainError, StatusCode, T)> {
+        cases
+            .into_iter()
+            .map(|(err, status, code)| (err.into(), status, code))
+            .collect()
+    }
+
+    fn wrap_validation<C: Into<DomainError>, T>(cases: Vec<(C, T)>) -> Vec<(DomainError, T)> {
+        cases
+            .into_iter()
+            .map(|(err, code)| (err.into(), code))
+            .collect()
     }
 
     fn sprint_3_account_category_error_cases() -> Vec<(DomainError, StatusCode, &'static str)> {
@@ -413,7 +475,7 @@ mod tests {
                 "CATEGORY_DELETED",
             ),
             (
-                E::CannotModifySystemCategory { category_id: cid },
+                E::Ledger(LedgerError::CannotModifySystemCategory { category_id: cid }),
                 S::CONFLICT,
                 "CANNOT_MODIFY_SYSTEM_CATEGORY",
             ),
@@ -426,23 +488,23 @@ mod tests {
         let tid = TransactionId::now_v7();
         vec![
             (
-                E::TransactionNotFound {
+                E::Ledger(LedgerError::TransactionNotFound {
                     transaction_id: tid,
-                },
+                }),
                 S::NOT_FOUND,
                 "TRANSACTION_NOT_FOUND",
             ),
             (
-                E::TransactionDeleted {
+                E::Ledger(LedgerError::TransactionDeleted {
                     transaction_id: tid,
-                },
+                }),
                 S::GONE,
                 "TRANSACTION_DELETED",
             ),
             (
-                E::TransactionAlreadyAmended {
+                E::Ledger(LedgerError::TransactionAlreadyAmended {
                     transaction_id: tid,
-                },
+                }),
                 S::CONFLICT,
                 "TRANSACTION_ALREADY_AMENDED",
             ),
@@ -498,13 +560,16 @@ mod tests {
                 },
                 "INVALID_CURRENCY_CODE",
             ),
-            (E::InvalidEmail { reason: r("bad") }, "INVALID_EMAIL"),
             (
-                E::InvalidRelationship { reason: r("empty") },
+                E::Family(FamilyError::InvalidEmail { reason: r("bad") }),
+                "INVALID_EMAIL",
+            ),
+            (
+                E::Family(FamilyError::InvalidRelationship { reason: r("empty") }),
                 "INVALID_RELATIONSHIP",
             ),
             (
-                E::InvalidInviteTtl { reason: r("<= 0") },
+                E::Family(FamilyError::InvalidInviteTtl { reason: r("<= 0") }),
                 "INVALID_INVITE_TTL",
             ),
         ]
@@ -520,23 +585,29 @@ mod tests {
             ),
             (E::InvalidHexColor { reason: r("bad") }, "INVALID_HEX_COLOR"),
             (
-                E::InvalidAccountName { reason: r("bad") },
+                E::Accounts(AccountsError::InvalidAccountName { reason: r("bad") }),
                 "INVALID_ACCOUNT_NAME",
             ),
-            (E::InvalidBankName { reason: r("bad") }, "INVALID_BANK_NAME"),
-            (E::InvalidLastFour { reason: r("bad") }, "INVALID_LAST_FOUR"),
             (
-                E::CreditLimitNotAllowed {
+                E::Accounts(AccountsError::InvalidBankName { reason: r("bad") }),
+                "INVALID_BANK_NAME",
+            ),
+            (
+                E::Accounts(AccountsError::InvalidLastFour { reason: r("bad") }),
+                "INVALID_LAST_FOUR",
+            ),
+            (
+                E::Accounts(AccountsError::CreditLimitNotAllowed {
                     kind: AccountKind::Cash,
-                },
+                }),
                 "CREDIT_LIMIT_NOT_ALLOWED",
             ),
             (
-                E::InvalidCategoryName { reason: r("bad") },
+                E::Ledger(LedgerError::InvalidCategoryName { reason: r("bad") }),
                 "INVALID_CATEGORY_NAME",
             ),
             (
-                E::InvalidCategoryIcon { reason: r("bad") },
+                E::Ledger(LedgerError::InvalidCategoryIcon { reason: r("bad") }),
                 "INVALID_CATEGORY_ICON",
             ),
         ]
@@ -546,10 +617,16 @@ mod tests {
         use DomainError as E;
         let r = |msg: &str| msg.to_owned();
         vec![
-            (E::InvalidTag { reason: r("bad") }, "INVALID_TAG"),
-            (E::TooManyTags { max: 20 }, "TOO_MANY_TAGS"),
             (
-                E::InvalidDescription { reason: r("bad") },
+                E::Ledger(LedgerError::InvalidTag { reason: r("bad") }),
+                "INVALID_TAG",
+            ),
+            (
+                E::Ledger(LedgerError::TooManyTags { max: 20 }),
+                "TOO_MANY_TAGS",
+            ),
+            (
+                E::Ledger(LedgerError::InvalidDescription { reason: r("bad") }),
                 "INVALID_DESCRIPTION",
             ),
             (
@@ -559,8 +636,14 @@ mod tests {
                 },
                 "CATEGORY_KIND_MISMATCH",
             ),
-            (E::CannotAmendReversal, "CANNOT_AMEND_REVERSAL"),
-            (E::CannotMutateLoanPayment, "CANNOT_MUTATE_LOAN_PAYMENT"),
+            (
+                E::Ledger(LedgerError::CannotAmendReversal),
+                "CANNOT_AMEND_REVERSAL",
+            ),
+            (
+                E::Ledger(LedgerError::CannotMutateLoanPayment),
+                "CANNOT_MUTATE_LOAN_PAYMENT",
+            ),
             (
                 E::SameAccountTransfer {
                     account_id: AccountId::new_v4(),
@@ -568,21 +651,21 @@ mod tests {
                 "SAME_ACCOUNT_TRANSFER",
             ),
             (
-                E::InvalidCashWithdrawalAccounts,
+                E::Ledger(LedgerError::InvalidCashWithdrawalAccounts),
                 "INVALID_CASH_WITHDRAWAL_ACCOUNTS",
             ),
             (
-                E::CrossCurrencyDestinationRequired,
+                E::Ledger(LedgerError::CrossCurrencyDestinationRequired),
                 "CROSS_CURRENCY_DESTINATION_REQUIRED",
             ),
             (
-                E::SameCurrencyDestinationForbidden,
+                E::Ledger(LedgerError::SameCurrencyDestinationForbidden),
                 "SAME_CURRENCY_DESTINATION_FORBIDDEN",
             ),
             (
-                E::MonthNotClosed {
+                E::Accounts(AccountsError::MonthNotClosed {
                     year_month: YearMonth::try_new("2026-11").unwrap(),
-                },
+                }),
                 "MONTH_NOT_CLOSED",
             ),
             (
@@ -593,14 +676,14 @@ mod tests {
     }
 
     fn sprint_4_debt_non_validation_cases() -> Vec<(DomainError, StatusCode, &'static str)> {
-        use DomainError as E;
+        use DebtError as E;
         use StatusCode as S;
         let (lk_id, loan_id, pay_id) = (
             LoanKindId::new_v4(),
             LoanId::new_v4(),
             LoanPaymentId::now_v7(),
         );
-        vec![
+        wrap(vec![
             (
                 E::LoanKindNotFound {
                     loan_kind_id: lk_id,
@@ -655,17 +738,17 @@ mod tests {
                 S::CONFLICT,
                 "PAYMENT_ALREADY_REVERSED",
             ),
-        ]
+        ])
     }
 
     /// ADR-0014 revision 2026-12-10 (`LN-22..27`, `LN-57`).
     fn sprint_5_linking_cases() -> Vec<(DomainError, StatusCode, &'static str)> {
-        use DomainError as E;
+        use DebtError as E;
         use StatusCode as S;
         let (account_id, loan_id) = (AccountId::new_v4(), LoanId::new_v4());
         let payment_id = LoanPaymentId::now_v7();
         let loan_kind_id = LoanKindId::new_v4();
-        vec![
+        let mut cases = wrap(vec![
             (
                 E::LoanAlreadyLinked { loan_id },
                 S::CONFLICT,
@@ -719,18 +802,19 @@ mod tests {
                 S::UNPROCESSABLE_ENTITY,
                 "CROSS_CURRENCY_SOURCE_AMOUNT_REQUIRED",
             ),
-            (
-                E::SameCurrencySourceAmountForbidden,
-                S::UNPROCESSABLE_ENTITY,
-                "SAME_CURRENCY_SOURCE_AMOUNT_FORBIDDEN",
-            ),
-        ]
+        ]);
+        cases.push((
+            DomainError::SameCurrencySourceAmountForbidden,
+            S::UNPROCESSABLE_ENTITY,
+            "SAME_CURRENCY_SOURCE_AMOUNT_FORBIDDEN",
+        ));
+        cases
     }
 
     fn sprint_4_debt_validation_cases() -> Vec<(DomainError, &'static str)> {
-        use DomainError as E;
+        use DebtError as E;
         let r = |msg: &str| msg.to_owned();
-        vec![
+        let mut cases = wrap_validation(vec![
             (E::InvalidLoanName { reason: r("bad") }, "INVALID_LOAN_NAME"),
             (
                 E::InvalidLenderName { reason: r("bad") },
@@ -774,13 +858,14 @@ mod tests {
                 },
                 "INVALID_PAYMENT_DATE",
             ),
-            (
-                E::ExchangeRateUnavailable {
-                    missing_pairs: vec!["USD/MDL".to_owned()],
-                },
-                "EXCHANGE_RATE_UNAVAILABLE",
-            ),
-        ]
+        ]);
+        cases.push((
+            DomainError::Fx(FxError::ExchangeRateUnavailable {
+                missing_pairs: vec!["USD/MDL".to_owned()],
+            }),
+            "EXCHANGE_RATE_UNAVAILABLE",
+        ));
+        cases
     }
 
     fn d(year: i32, month: u32, day: u32) -> chrono::NaiveDate {

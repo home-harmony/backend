@@ -12,7 +12,9 @@ use api::{
 };
 use domain::{
     errors::DomainError,
-    family::{FamilyRepository, InviteTtl, MemberDisplayName, Relationship, TokenScope},
+    family::{
+        FamilyError, FamilyRepository, InviteTtl, MemberDisplayName, Relationship, TokenScope,
+    },
     shared_kernel::{EventPublisher, FamilyId, MemberId},
 };
 
@@ -197,7 +199,7 @@ async fn list_members_workflow<R: FamilyRepository>(
 ) -> Result<ListMembersResponse, DomainError> {
     let family = load_family_or_not_found(repo, family_id).await?;
     if family.is_deleted() {
-        return Err(DomainError::FamilyDeleted);
+        return Err(DomainError::Family(FamilyError::FamilyDeleted));
     }
     let items = family.active_members().map(MemberResponse::from).collect();
     Ok(ListMembersResponse { items })
@@ -225,7 +227,9 @@ where
             let member = family
                 .active_members()
                 .find(|m| m.id() == member_id)
-                .ok_or(DomainError::MemberNotFound { member_id })?;
+                .ok_or(DomainError::Family(FamilyError::MemberNotFound {
+                    member_id,
+                }))?;
             Ok((MemberResponse::from(member), events))
         })
         .await?;

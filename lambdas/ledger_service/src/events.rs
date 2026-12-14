@@ -5,11 +5,12 @@ use chrono::{DateTime, NaiveDate, SubsecRound, Utc};
 use tracing::info;
 
 use domain::{
+    debt::DebtEvent,
     errors::DomainError,
     events::DomainEvent,
     ledger::{
-        RecordLoanPaymentTxParams, RecordOutcome, ReverseLoanPaymentOutcome, Transaction,
-        TransactionDescription, TransactionIdempotencyPayload, TransactionKind,
+        LedgerEvent, RecordLoanPaymentTxParams, RecordOutcome, ReverseLoanPaymentOutcome,
+        Transaction, TransactionDescription, TransactionIdempotencyPayload, TransactionKind,
         TransactionRepository, derive_loan_payment_idempotency_key, loan_payment_occurred_at,
         loan_payment_row_amounts,
     },
@@ -47,7 +48,7 @@ where
     /// Processes one [`DomainEvent`]; unrelated events are acknowledged without action.
     pub async fn handle_event(&self, event: &DomainEvent) -> Result<(), DomainError> {
         match event {
-            DomainEvent::LoanPaymentRecorded {
+            DomainEvent::Debt(DebtEvent::LoanPaymentRecorded {
                 family_id,
                 loan_name,
                 payment_id,
@@ -58,7 +59,7 @@ where
                 amount,
                 source_amount,
                 ..
-            } => {
+            }) => {
                 let description = Some(TransactionDescription::try_new(loan_name.as_str())?);
                 let input = RecordedPaymentEvent {
                     family_id: *family_id,
@@ -73,12 +74,12 @@ where
                 };
                 self.handle_recorded(&input).await
             }
-            DomainEvent::LoanPaymentReversed {
+            DomainEvent::Debt(DebtEvent::LoanPaymentReversed {
                 family_id,
                 payment_id,
                 reversed_by,
                 ..
-            } => {
+            }) => {
                 self.handle_reversed(*family_id, *payment_id, *reversed_by)
                     .await
             }
@@ -182,12 +183,12 @@ where
                 );
                 // `LD-29` (revised 2026-12-09): both events on every delivery, the first rebuilt
                 // from the stored row, so a lost first publish of either one is repaired.
-                let ledgerized = DomainEvent::LoanPaymentLedgerized {
+                let ledgerized = DomainEvent::Ledger(LedgerEvent::LoanPaymentLedgerized {
                     family_id,
                     payment_id,
                     transaction_id: existing.id(),
                     occurred_at: self.now.trunc_subsecs(6),
-                };
+                });
                 self.publisher
                     .publish(&[existing.to_recorded_event(), ledgerized])
                     .await
@@ -271,18 +272,20 @@ fn build_replayed_reversal_event(
                 existing.id()
             ),
         })?;
-    Ok(DomainEvent::LoanPaymentReversalLedgerized {
-        family_id: existing.family_id(),
-        payment_id,
-        reversal_transaction_id: existing.id(),
-        amendment_of_id,
-        source_account_id: existing.source_account_id(),
-        destination_account_id: existing.destination_account_id(),
-        amount: existing.amount().clone(),
-        original_occurred_at: existing.occurred_at(),
-        reversed_by: existing.recorded_by(),
-        occurred_at: now.trunc_subsecs(6),
-    })
+    Ok(DomainEvent::Ledger(
+        LedgerEvent::LoanPaymentReversalLedgerized {
+            family_id: existing.family_id(),
+            payment_id,
+            reversal_transaction_id: existing.id(),
+            amendment_of_id,
+            source_account_id: existing.source_account_id(),
+            destination_account_id: existing.destination_account_id(),
+            amount: existing.amount().clone(),
+            original_occurred_at: existing.occurred_at(),
+            reversed_by: existing.recorded_by(),
+            occurred_at: now.trunc_subsecs(6),
+        },
+    ))
 }
 
 /// The payload a redelivered event's existing row must match; the amounts follow `LD-33`.

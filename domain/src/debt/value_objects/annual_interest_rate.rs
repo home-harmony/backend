@@ -8,7 +8,7 @@ use std::fmt;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::errors::DomainError;
+use crate::{debt::DebtError, errors::DomainError};
 
 const MAX_FRACTION_SCALE: u32 = 6;
 const HUNDRED: Decimal = Decimal::from_parts(100, 0, 0, false, 0);
@@ -24,17 +24,17 @@ impl AnnualInterestRate {
     /// Constructs an `AnnualInterestRate` from a decimal fraction in `0..=9.999999` (<= 6 dp).
     pub fn from_fraction(fraction: Decimal) -> Result<Self, DomainError> {
         if fraction < Decimal::ZERO || fraction > MAX_FRACTION {
-            return Err(DomainError::InvalidInterestRate {
+            return Err(DomainError::Debt(DebtError::InvalidInterestRate {
                 reason: format!("interest rate fraction {fraction} must be within 0..=9.999999"),
-            });
+            }));
         }
         let normalized = fraction.normalize();
         if normalized.scale() > MAX_FRACTION_SCALE {
-            return Err(DomainError::InvalidInterestRate {
+            return Err(DomainError::Debt(DebtError::InvalidInterestRate {
                 reason: format!(
                     "interest rate fraction {fraction} exceeds {MAX_FRACTION_SCALE} decimal places"
                 ),
-            });
+            }));
         }
         Ok(Self(normalized))
     }
@@ -42,27 +42,26 @@ impl AnnualInterestRate {
     /// Constructs an `AnnualInterestRate` from a percentage (`0..=999.9999`, `percent / 100` <= 6 dp).
     pub fn from_percent(percent: Decimal) -> Result<Self, DomainError> {
         if percent < Decimal::ZERO || percent > MAX_PERCENT {
-            return Err(DomainError::InvalidInterestRate {
+            return Err(DomainError::Debt(DebtError::InvalidInterestRate {
                 reason: format!("interest rate percent {percent} must be within 0..=999.9999"),
-            });
+            }));
         }
-        let fraction =
-            percent
-                .checked_div(HUNDRED)
-                .ok_or_else(|| DomainError::InvalidInterestRate {
-                    reason: "interest rate division overflow".to_owned(),
-                })?;
+        let fraction = percent.checked_div(HUNDRED).ok_or_else(|| {
+            DomainError::Debt(DebtError::InvalidInterestRate {
+                reason: "interest rate division overflow".to_owned(),
+            })
+        })?;
         Self::from_fraction(fraction)
     }
 
     /// Parses a trimmed percent string (e.g. `"24.99"`) into an `AnnualInterestRate`.
     pub fn from_percent_str(raw: &str) -> Result<Self, DomainError> {
         let trimmed = raw.trim();
-        let percent = trimmed
-            .parse::<Decimal>()
-            .map_err(|_| DomainError::InvalidInterestRate {
+        let percent = trimmed.parse::<Decimal>().map_err(|_| {
+            DomainError::Debt(DebtError::InvalidInterestRate {
                 reason: format!("invalid interest rate percent '{trimmed}'"),
-            })?;
+            })
+        })?;
         Self::from_percent(percent)
     }
 
@@ -136,21 +135,21 @@ mod tests {
         for bad in ["1000", "-0.01", "24.99991", "", "abc"] {
             assert!(matches!(
                 AnnualInterestRate::from_percent_str(bad),
-                Err(DomainError::InvalidInterestRate { .. })
+                Err(DomainError::Debt(DebtError::InvalidInterestRate { .. }))
             ));
         }
 
         assert!(matches!(
             AnnualInterestRate::from_fraction(dec!(10.0)),
-            Err(DomainError::InvalidInterestRate { .. })
+            Err(DomainError::Debt(DebtError::InvalidInterestRate { .. }))
         ));
         assert!(matches!(
             AnnualInterestRate::from_fraction(dec!(-0.000001)),
-            Err(DomainError::InvalidInterestRate { .. })
+            Err(DomainError::Debt(DebtError::InvalidInterestRate { .. }))
         ));
         assert!(matches!(
             AnnualInterestRate::from_fraction(dec!(0.1234567)),
-            Err(DomainError::InvalidInterestRate { .. })
+            Err(DomainError::Debt(DebtError::InvalidInterestRate { .. }))
         ));
     }
 

@@ -24,11 +24,11 @@ use domain::{
     ledger::{
         AccountAccessReader, AmendOutcome, AmendTransactionParams, AmendedPair, Category,
         CategoryIcon, CategoryKind, CategoryName, CategoryParams, CategoryRepository,
-        CreateCategoryParams, DatedRate, ExchangeRateReader, FamilyCurrencyReader,
-        ListedTransaction, RecordCashWithdrawalParams, RecordExpenseParams, RecordIncomeParams,
-        RecordOutcome, RecordTransferParams, Tag, Transaction, TransactionDescription,
-        TransactionIdempotencyPayload, TransactionKind, TransactionListFilter,
-        TransactionRepository, UpdateCategoryParams,
+        CreateCategoryParams, DatedRate, ExchangeRateReader, FamilyCurrencyReader, LedgerError,
+        LedgerEvent, ListedTransaction, RecordCashWithdrawalParams, RecordExpenseParams,
+        RecordIncomeParams, RecordOutcome, RecordTransferParams, Tag, Transaction,
+        TransactionDescription, TransactionIdempotencyPayload, TransactionKind,
+        TransactionListFilter, TransactionRepository, UpdateCategoryParams,
     },
     shared_kernel::{
         AccountId, CategoryId, CurrencyCode, ExchangeRateId, FamilyActor, FamilyId, HexColor,
@@ -1465,7 +1465,7 @@ async fn soft_delete_hides_transaction_and_rejects_double_delete_amended_and_rev
     let events = soft_delete_tx(&repos.transactions, &fam, tx_del.id(), t1).await?;
     assert_eq!(events.len(), 1);
     assert!(
-        matches!(events[0], DomainEvent::TransactionDeleted { transaction_id, .. } if transaction_id == tx_del.id())
+        matches!(events[0], DomainEvent::Ledger(LedgerEvent::TransactionDeleted { transaction_id, .. }) if transaction_id == tx_del.id())
     );
 
     let reloaded = repos
@@ -1493,9 +1493,9 @@ async fn soft_delete_hides_transaction_and_rejects_double_delete_amended_and_rev
 
     assert_eq!(
         soft_delete_tx(&repos.transactions, &fam, tx_del.id(), t1).await,
-        Err(DomainError::TransactionDeleted {
+        Err(DomainError::Ledger(LedgerError::TransactionDeleted {
             transaction_id: tx_del.id()
-        })
+        }))
     );
     assert_eq!(
         amend_expense_raw(
@@ -1509,25 +1509,27 @@ async fn soft_delete_hides_transaction_and_rejects_double_delete_amended_and_rev
             Uuid::new_v4()
         )
         .await,
-        Err(DomainError::TransactionDeleted {
+        Err(DomainError::Ledger(LedgerError::TransactionDeleted {
             transaction_id: tx_del.id()
-        })
+        }))
     );
     assert_eq!(
         soft_delete_tx(&repos.transactions, &fam, tx_amended.id(), t1).await,
-        Err(DomainError::TransactionAlreadyAmended {
-            transaction_id: tx_amended.id()
-        })
+        Err(DomainError::Ledger(
+            LedgerError::TransactionAlreadyAmended {
+                transaction_id: tx_amended.id()
+            }
+        ))
     );
     assert_eq!(
         soft_delete_tx(&repos.transactions, &fam, pair.reversal.id(), t1).await,
-        Err(DomainError::CannotAmendReversal)
+        Err(DomainError::Ledger(LedgerError::CannotAmendReversal))
     );
     assert_eq!(
         soft_delete_tx(&repos.transactions, &other_fam, tx_del.id(), t1).await,
-        Err(DomainError::TransactionNotFound {
+        Err(DomainError::Ledger(LedgerError::TransactionNotFound {
             transaction_id: tx_del.id()
-        })
+        }))
     );
     Ok(())
 }
@@ -1548,23 +1550,29 @@ async fn assert_system_category_rejected(
     });
     assert!(matches!(
         repo.insert_new(&synthetic_sys).await,
-        Err(DomainError::CannotModifySystemCategory { .. })
+        Err(DomainError::Ledger(
+            LedgerError::CannotModifySystemCategory { .. }
+        ))
     ));
 
     let rename_err = rename_custom_category(repo, family_id, salary.id(), "Hacked").await;
     assert_eq!(
         rename_err,
-        Err(DomainError::CannotModifySystemCategory {
-            category_id: salary.id()
-        })
+        Err(DomainError::Ledger(
+            LedgerError::CannotModifySystemCategory {
+                category_id: salary.id()
+            }
+        ))
     );
     let delete_err =
         soft_delete_category(repo, family_id, salary.id(), Utc::now().trunc_subsecs(6)).await;
     assert_eq!(
         delete_err,
-        Err(DomainError::CannotModifySystemCategory {
-            category_id: salary.id()
-        })
+        Err(DomainError::Ledger(
+            LedgerError::CannotModifySystemCategory {
+                category_id: salary.id()
+            }
+        ))
     );
     Ok(())
 }
@@ -2828,10 +2836,10 @@ fn assert_one_amend_created_and_one_already_amended(
     match (r1, r2) {
         (
             Ok((AmendOutcome::Created(pair), ev)),
-            Err(DomainError::TransactionAlreadyAmended { transaction_id }),
+            Err(DomainError::Ledger(LedgerError::TransactionAlreadyAmended { transaction_id })),
         )
         | (
-            Err(DomainError::TransactionAlreadyAmended { transaction_id }),
+            Err(DomainError::Ledger(LedgerError::TransactionAlreadyAmended { transaction_id })),
             Ok((AmendOutcome::Created(pair), ev)),
         ) if transaction_id == target_id => {
             assert_eq!(ev.len(), 2);

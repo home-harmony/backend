@@ -552,16 +552,22 @@ fn eur_account(owner_member_id: MemberId) -> Result<AccountAccess> {
     })
 }
 
-struct FixedObligationsReader(CurrencyCode, Decimal);
+/// Gives every listed loan the same linked obligation (`currency`, `amount`).
+struct FixedObligationsReader(CurrencyCode, Decimal, Vec<domain::shared_kernel::LoanId>);
 
 impl domain::debt::LinkedObligationsReader for FixedObligationsReader {
-    async fn sum_monthly_obligations(
+    async fn obligations_by_loan(
         &self,
         _family_id: FamilyId,
-        _loan_id: domain::shared_kernel::LoanId,
-        _loan_currency: &CurrencyCode,
-    ) -> Result<domain::shared_kernel::NonNegativeMoney, domain::errors::DomainError> {
-        domain::shared_kernel::NonNegativeMoney::new(self.1, self.0.clone())
+    ) -> Result<
+        std::collections::HashMap<
+            domain::shared_kernel::LoanId,
+            domain::shared_kernel::NonNegativeMoney,
+        >,
+        domain::errors::DomainError,
+    > {
+        let money = domain::shared_kernel::NonNegativeMoney::new(self.1, self.0.clone())?;
+        Ok(self.2.iter().map(|id| (*id, money.clone())).collect())
     }
 }
 
@@ -705,6 +711,7 @@ async fn post_generate_repayment_plan_preserves_4dp_and_clamps_subcent_fx_minimu
         "0",
         dec!(50.00),
     )?;
+    let eur_loan_id = eur_loan.id();
     let mismatch_app = debt_planner_service::build_router(debt_planner_service::AppState::new(
         Arc::new(InMemoryLoanKindRepo::with_kinds(vec![kind])),
         Arc::new(InMemoryLoanRepo::with_loans(vec![(eur_loan, kind_name)])),
@@ -713,6 +720,7 @@ async fn post_generate_repayment_plan_preserves_4dp_and_clamps_subcent_fx_minimu
         Arc::new(FixedObligationsReader(
             CurrencyCode::try_new("MDL")?,
             dec!(10.00),
+            vec![eur_loan_id],
         )),
         Arc::new(SpyPublisher::new()),
     ));

@@ -9,7 +9,7 @@ use domain::accounts::value_objects::account_fields::{
 };
 use domain::accounts::{AccountName, BankName, LastFour};
 use domain::debt::value_objects::loan_fields::{LenderNameError, LoanKindNameError, LoanNameError};
-use domain::debt::{AnnualInterestRate, LenderName, LoanKindName, LoanName};
+use domain::debt::{AnnualInterestRate, DebtError, LenderName, LoanKindName, LoanName};
 use domain::errors::DomainError;
 use domain::family::value_objects::email::EmailError;
 use domain::family::value_objects::family_name::FamilyNameError;
@@ -17,14 +17,14 @@ use domain::family::value_objects::invite_ttl::InviteTtlError;
 use domain::family::value_objects::member_display_name::MemberDisplayNameError;
 use domain::family::value_objects::relationship::RelationshipError;
 use domain::family::{
-    Email, FamilyName, InviteTokenHash, InviteTtl, MAX_INVITE_TTL_SECONDS, MemberDisplayName,
-    Relationship,
+    Email, FamilyError, FamilyName, InviteTokenHash, InviteTtl, MAX_INVITE_TTL_SECONDS,
+    MemberDisplayName, Relationship,
 };
 use domain::ledger::value_objects::ledger_fields::{
     CategoryIconError, CategoryNameError, TagError, TransactionDescriptionError,
 };
 use domain::ledger::{
-    CategoryIcon, CategoryName, MAX_TAGS_PER_TRANSACTION, Tag, TransactionDescription,
+    CategoryIcon, CategoryName, LedgerError, MAX_TAGS_PER_TRANSACTION, Tag, TransactionDescription,
     validate_tags,
 };
 use domain::shared_kernel::currency_code::CurrencyCodeError;
@@ -61,7 +61,7 @@ fn vo_05_family_name_trims_and_enforces_1_to_200_unicode_chars() {
         assert!(matches!(err, FamilyNameError::NotEmptyViolated));
         assert!(matches!(
             DomainError::from(err),
-            DomainError::InvalidFamilyName { .. }
+            DomainError::Family(FamilyError::InvalidFamilyName { .. })
         ));
     }
 
@@ -79,7 +79,7 @@ fn vo_05_family_name_trims_and_enforces_1_to_200_unicode_chars() {
     assert!(matches!(err, FamilyNameError::LenCharMaxViolated));
     assert!(matches!(
         DomainError::from(err),
-        DomainError::InvalidFamilyName { .. }
+        DomainError::Family(FamilyError::InvalidFamilyName { .. })
     ));
 }
 
@@ -93,7 +93,7 @@ fn vo_07_display_name_trims_and_enforces_1_to_100_unicode_chars() {
         assert!(matches!(err, MemberDisplayNameError::NotEmptyViolated));
         assert!(matches!(
             DomainError::from(err),
-            DomainError::InvalidDisplayName { .. }
+            DomainError::Family(FamilyError::InvalidDisplayName { .. })
         ));
     }
 
@@ -108,7 +108,7 @@ fn vo_07_display_name_trims_and_enforces_1_to_100_unicode_chars() {
     assert!(matches!(err, MemberDisplayNameError::LenCharMaxViolated));
     assert!(matches!(
         DomainError::from(err),
-        DomainError::InvalidDisplayName { .. }
+        DomainError::Family(FamilyError::InvalidDisplayName { .. })
     ));
 }
 
@@ -122,7 +122,7 @@ fn vo_08_email_trims_lowercases_and_enforces_bounded_rfc_syntax() {
         assert!(matches!(err, EmailError::NotEmptyViolated));
         assert!(matches!(
             DomainError::from(err),
-            DomainError::InvalidEmail { .. }
+            DomainError::Family(FamilyError::InvalidEmail { .. })
         ));
     }
 
@@ -158,7 +158,7 @@ fn vo_08_email_trims_lowercases_and_enforces_bounded_rfc_syntax() {
         assert!(matches!(err, EmailError::PredicateViolated));
         assert!(matches!(
             DomainError::from(err),
-            DomainError::InvalidEmail { .. }
+            DomainError::Family(FamilyError::InvalidEmail { .. })
         ));
     }
 }
@@ -173,7 +173,7 @@ fn vo_09_relationship_trims_and_enforces_1_to_50_unicode_chars() {
         assert!(matches!(err, RelationshipError::NotEmptyViolated));
         assert!(matches!(
             DomainError::from(err),
-            DomainError::InvalidRelationship { .. }
+            DomainError::Family(FamilyError::InvalidRelationship { .. })
         ));
     }
 
@@ -188,7 +188,7 @@ fn vo_09_relationship_trims_and_enforces_1_to_50_unicode_chars() {
     assert!(matches!(err, RelationshipError::LenCharMaxViolated));
     assert!(matches!(
         DomainError::from(err),
-        DomainError::InvalidRelationship { .. }
+        DomainError::Family(FamilyError::InvalidRelationship { .. })
     ));
 }
 
@@ -209,7 +209,7 @@ fn vo_10_invite_ttl_enforces_1_to_30_days_whole_seconds() {
         assert!(matches!(err, InviteTtlError::GreaterViolated));
         assert!(matches!(
             DomainError::from(err),
-            DomainError::InvalidInviteTtl { .. }
+            DomainError::Family(FamilyError::InvalidInviteTtl { .. })
         ));
     }
 
@@ -217,27 +217,27 @@ fn vo_10_invite_ttl_enforces_1_to_30_days_whole_seconds() {
     assert!(matches!(over_max, InviteTtlError::LessOrEqualViolated));
     assert!(matches!(
         InviteTtl::from_days(31),
-        Err(DomainError::InvalidInviteTtl { .. })
+        Err(DomainError::Family(FamilyError::InvalidInviteTtl { .. }))
     ));
     assert!(matches!(
         InviteTtl::from_hours(i64::MAX),
-        Err(DomainError::InvalidInviteTtl { .. })
+        Err(DomainError::Family(FamilyError::InvalidInviteTtl { .. }))
     ));
     assert!(matches!(
         InviteTtl::from_days(i64::MAX),
-        Err(DomainError::InvalidInviteTtl { .. })
+        Err(DomainError::Family(FamilyError::InvalidInviteTtl { .. }))
     ));
     assert!(matches!(
         InviteTtl::try_from_duration(Duration::zero()),
-        Err(DomainError::InvalidInviteTtl { .. })
+        Err(DomainError::Family(FamilyError::InvalidInviteTtl { .. }))
     ));
     assert!(matches!(
         InviteTtl::try_from_duration(Duration::milliseconds(1500)),
-        Err(DomainError::InvalidInviteTtl { .. })
+        Err(DomainError::Family(FamilyError::InvalidInviteTtl { .. }))
     ));
     assert!(matches!(
         InviteTtl::try_from_duration(Duration::seconds(2_592_001)),
-        Err(DomainError::InvalidInviteTtl { .. })
+        Err(DomainError::Family(FamilyError::InvalidInviteTtl { .. }))
     ));
 }
 
@@ -484,7 +484,7 @@ fn vo_18_category_tag_and_description_vos_enforce_bounds_hygiene_and_tag_cap() {
     let twenty_one: Vec<String> = (1..=21).map(|i| format!("tag-{i}")).collect();
     assert_eq!(
         validate_tags(&twenty_one),
-        Err(DomainError::TooManyTags { max: 20 })
+        Err(DomainError::Ledger(LedgerError::TooManyTags { max: 20 }))
     );
     let dedup = validate_tags([" food ", "food", "groceries"]).unwrap();
     assert_eq!(dedup.len(), 2);
@@ -505,20 +505,20 @@ fn vo_19_loan_name_enforces_trimmed_bounds_and_hygiene() {
         assert!(matches!(err, LoanNameError::NotEmptyViolated));
         assert!(matches!(
             DomainError::from(err),
-            DomainError::InvalidLoanName { .. }
+            DomainError::Debt(DebtError::InvalidLoanName { .. })
         ));
     }
     let too_long = LoanName::try_new("a".repeat(201)).unwrap_err();
     assert!(matches!(too_long, LoanNameError::LenCharMaxViolated));
     assert!(matches!(
         DomainError::from(too_long),
-        DomainError::InvalidLoanName { .. }
+        DomainError::Debt(DebtError::InvalidLoanName { .. })
     ));
     let bad = LoanName::try_new("Car\u{202E}loan").unwrap_err();
     assert!(matches!(bad, LoanNameError::PredicateViolated));
     assert!(matches!(
         DomainError::from(bad),
-        DomainError::InvalidLoanName { .. }
+        DomainError::Debt(DebtError::InvalidLoanName { .. })
     ));
 }
 
@@ -533,19 +533,19 @@ fn vo_20_lender_name_enforces_trimmed_bounds_and_hygiene() {
     assert!(matches!(empty, LenderNameError::NotEmptyViolated));
     assert!(matches!(
         DomainError::from(empty),
-        DomainError::InvalidLenderName { .. }
+        DomainError::Debt(DebtError::InvalidLenderName { .. })
     ));
     let too_long = LenderName::try_new("b".repeat(201)).unwrap_err();
     assert!(matches!(too_long, LenderNameError::LenCharMaxViolated));
     assert!(matches!(
         DomainError::from(too_long),
-        DomainError::InvalidLenderName { .. }
+        DomainError::Debt(DebtError::InvalidLenderName { .. })
     ));
     let bad = LenderName::try_new("Bank\nCorp").unwrap_err();
     assert!(matches!(bad, LenderNameError::PredicateViolated));
     assert!(matches!(
         DomainError::from(bad),
-        DomainError::InvalidLenderName { .. }
+        DomainError::Debt(DebtError::InvalidLenderName { .. })
     ));
 }
 
@@ -566,19 +566,19 @@ fn vo_21_loan_kind_name_enforces_trimmed_bounds_and_hygiene() {
     assert!(matches!(empty, LoanKindNameError::NotEmptyViolated));
     assert!(matches!(
         DomainError::from(empty),
-        DomainError::InvalidLoanKindName { .. }
+        DomainError::Debt(DebtError::InvalidLoanKindName { .. })
     ));
     let too_long = LoanKindName::try_new("c".repeat(201)).unwrap_err();
     assert!(matches!(too_long, LoanKindNameError::LenCharMaxViolated));
     assert!(matches!(
         DomainError::from(too_long),
-        DomainError::InvalidLoanKindName { .. }
+        DomainError::Debt(DebtError::InvalidLoanKindName { .. })
     ));
     let bad = LoanKindName::try_new("Kind\0").unwrap_err();
     assert!(matches!(bad, LoanKindNameError::PredicateViolated));
     assert!(matches!(
         DomainError::from(bad),
-        DomainError::InvalidLoanKindName { .. }
+        DomainError::Debt(DebtError::InvalidLoanKindName { .. })
     ));
 }
 
@@ -609,13 +609,13 @@ fn vo_22_annual_interest_rate_converts_percent_and_fraction_exactly() {
     for bad_pct in ["1000", "-0.01", "24.99991"] {
         assert!(matches!(
             AnnualInterestRate::from_percent_str(bad_pct),
-            Err(DomainError::InvalidInterestRate { .. })
+            Err(DomainError::Debt(DebtError::InvalidInterestRate { .. }))
         ));
     }
     for bad_frac in [dec!(10), dec!(-0.000001)] {
         assert!(matches!(
             AnnualInterestRate::from_fraction(bad_frac),
-            Err(DomainError::InvalidInterestRate { .. })
+            Err(DomainError::Debt(DebtError::InvalidInterestRate { .. }))
         ));
     }
 }

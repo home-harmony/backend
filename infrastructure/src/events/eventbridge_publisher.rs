@@ -129,7 +129,7 @@ mod tests {
     use aws_sdk_eventbridge::types::PutEventsResultEntry;
     use chrono::Utc;
 
-    use domain::family::FamilyName;
+    use domain::family::{FamilyEvent, FamilyName};
     use domain::shared_kernel::{CurrencyCode, FamilyId, MemberId, Role, UserId};
 
     use super::*;
@@ -155,13 +155,13 @@ mod tests {
         assert_eq!(one.len(), 1);
 
         let twenty_five = vec![
-            DomainEvent::MemberJoined {
+            DomainEvent::Family(FamilyEvent::MemberJoined {
                 family_id: FamilyId::new_v4(),
                 member_id: MemberId::new_v4(),
                 user_id: UserId::new_v4(),
                 role: Role::Member,
                 occurred_at: Utc::now(),
-            };
+            });
             25
         ];
         let batch_sizes: Vec<usize> = twenty_five
@@ -194,11 +194,11 @@ mod tests {
     }
 
     fn sample_event() -> DomainEvent {
-        DomainEvent::FamilyCreated {
+        DomainEvent::Family(FamilyEvent::FamilyCreated {
             family_id: FamilyId::new_v4(),
             name: FamilyName::try_new("Smith Family").unwrap(),
             home_currency: CurrencyCode::try_new("USD").unwrap(),
             occurred_at: Utc::now(),
-        }
+        })
     }
 }

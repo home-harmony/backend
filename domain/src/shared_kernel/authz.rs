@@ -1,17 +1,18 @@
 //! `Role`, `GuestPermission`, `FamilyMemberCapability`, and `FamilyActor` authorization model.
 //!
 //! # Conceptual Separation
-//! - [`GuestPermission`]: The 8 configurable capability flags an `Owner` may delegate to a
+//! - [`GuestPermission`]: The 10 configurable capability flags an `Owner` may delegate to a
 //!   `Role::Guest` at invite or role-change time (persisted as JSONB in `family_members.permissions`).
 //! - [`FamilyMemberCapability`]: Flat enum of every atomic authorization right held by a family
-//!   member — both the 8 Guest-delegatable rights and role-locked rights (`ViewFamilyWorkspace`,
-//!   `ManageFamily`, `ManageAnyAccount`, `ManageLoans`).
+//!   member — both the 10 Guest-delegatable rights and role-locked rights (`ViewFamilyWorkspace`,
+//!   `ManageFamily`, `ManageAnyAccount`, `ManageLoans`, `ManageRecurring`, `ManageBudget`,
+//!   `ManageGoals`, `ContributeToGoal`).
 //! - [`FamilyActor`]: Immutable, `Copy` value object representing a verified active member acting
 //!   in a Family Workspace, with Invariant 10 enforced once at construction.
 //!
 //! Composite HTTP route gates (`AnyOf` / `AllOf`) live in `api::auth::RouteAccessPolicy`, not here.
 //!
-//! # Baseline Capability Matrix (4 Roles × 12 Capabilities)
+//! # Baseline Capability Matrix (4 Roles × 18 Capabilities)
 //!
 //! | Capability               | `Owner` | `Member` | `Child` | `Guest` (base) |
 //! | :----------------------- | :-----: | :------: | :-----: | :------------: |
@@ -23,10 +24,16 @@
 //! | `ViewLoans`              | Allow   | Allow    | Deny    | Guest grant*   |
 //! | `ViewBudget`             | Allow   | Allow    | Deny    | Guest grant*   |
 //! | `ViewReports`            | Allow   | Allow    | Deny    | Guest grant*   |
+//! | `ViewRecurring`          | Allow   | Allow    | Deny    | Guest grant*   |
+//! | `ViewGoals`              | Allow   | Allow    | Allow   | Guest grant*   |
 //! | `ViewFamilyWorkspace`    | Allow   | Allow    | Allow   | Allow          |
 //! | `ManageFamily`           | Allow   | Deny     | Deny    | Deny           |
 //! | `ManageAnyAccount`       | Allow   | Deny     | Deny    | Deny           |
 //! | `ManageLoans`            | Allow   | Allow    | Deny    | Deny           |
+//! | `ManageRecurring`        | Allow   | Allow    | Deny    | Deny           |
+//! | `ManageBudget`           | Allow   | Deny     | Deny    | Deny           |
+//! | `ManageGoals`            | Allow   | Allow    | Deny    | Deny           |
+//! | `ContributeToGoal`       | Allow   | Allow    | Allow   | Deny           |
 //!
 //! \* **Guest grant**: granted to `Role::Guest` only when the matching [`GuestPermission`] flag is
 //! present in `family_members.permissions`. Predefined roles (`Owner`, `Member`, `Child`) ignore
@@ -54,17 +61,24 @@ pub enum GuestPermission {
     ViewLoans,
     ViewBudget,
     ViewReports,
+    /// Sprint 6 (`FM-35`, `FM-41`).
+    ViewRecurring,
+    /// Sprint 6 (`FM-38`, `FM-41`).
+    ViewGoals,
 }
 
 /// Family workspace role assigned to each family member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
-    /// Creator/administrator: all 8 ledger/view capabilities plus exclusive `ManageFamily` and `ManageAnyAccount`.
+    /// Creator/administrator: all 10 ledger/view capabilities plus exclusive `ManageFamily`,
+    /// `ManageAnyAccount` and `ManageBudget`.
     Owner,
-    /// Adult household member: all 8 ledger/view capabilities, no `ManageFamily` or `ManageAnyAccount`.
+    /// Adult household member: all 10 ledger/view capabilities, no `ManageFamily`, `ManageAnyAccount`
+    /// or `ManageBudget`.
     Member,
-    /// Restricted member: own transactions and own accounts only; blocked from loans/budgets/reports.
+    /// Restricted member: own transactions and own accounts, view goals and contribute to them;
+    /// blocked from loans, recurring payments, budgets and reports.
     Child,
     /// Guest or extended household participant: workspace read plus Owner-assigned [`GuestPermission`] flags.
     Guest,
@@ -72,7 +86,7 @@ pub enum Role {
 
 /// Atomic authorization right held by a family member within a Family Workspace.
 ///
-/// Covers both the 8 Guest-delegatable capabilities (1:1 with [`GuestPermission`]) and
+/// Covers both the 10 Guest-delegatable capabilities (1:1 with [`GuestPermission`]) and
 /// role-locked capabilities that can never be delegated to a `Guest`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -96,6 +110,20 @@ pub enum FamilyMemberCapability {
     ManageAnyAccount = 1 << 10,
     /// Creating, updating, or soft-deleting loans and custom loan kinds (`Owner` / `Member`). Recording/reversing payments uses `ViewLoans` plus account recording rights.
     ManageLoans = 1 << 11,
+
+    // ── Sprint 6 (`S6-P0-12`, `FM-35..43`) ─────────────────────────────────────
+    /// Delegatable: reading recurring payments and their records.
+    ViewRecurring = 1 << 12,
+    /// Delegatable: reading savings goals and their contributions.
+    ViewGoals = 1 << 13,
+    /// Creating, editing, deleting recurring payments and recording / reversing their payments (`Owner` / `Member`).
+    ManageRecurring = 1 << 14,
+    /// Creating the monthly budget draft, editing its envelopes and approving it (`Owner` only, ADR-0013).
+    ManageBudget = 1 << 15,
+    /// Creating, editing, deleting savings goals (`Owner` / `Member`).
+    ManageGoals = 1 << 16,
+    /// Recording and reversing goal contributions (`Owner` / `Member` / `Child`); account rights apply on top.
+    ContributeToGoal = 1 << 17,
 }
 
 /// Compact `Copy` bitset storing resolved [`FamilyMemberCapability`] flags.
@@ -115,9 +143,9 @@ pub struct FamilyActor {
 }
 
 impl GuestPermission {
-    /// Returns all 8 Guest-delegatable ledger/view permission flags.
+    /// Returns all 10 Guest-delegatable ledger/view permission flags.
     #[must_use]
-    pub const fn all() -> [Self; 8] {
+    pub const fn all() -> [Self; 10] {
         [
             Self::RecordOwnTransactions,
             Self::RecordAnyTransaction,
@@ -127,6 +155,8 @@ impl GuestPermission {
             Self::ViewLoans,
             Self::ViewBudget,
             Self::ViewReports,
+            Self::ViewRecurring,
+            Self::ViewGoals,
         ]
     }
 
@@ -142,14 +172,16 @@ impl GuestPermission {
             Self::ViewLoans => FamilyMemberCapability::ViewLoans,
             Self::ViewBudget => FamilyMemberCapability::ViewBudget,
             Self::ViewReports => FamilyMemberCapability::ViewReports,
+            Self::ViewRecurring => FamilyMemberCapability::ViewRecurring,
+            Self::ViewGoals => FamilyMemberCapability::ViewGoals,
         }
     }
 }
 
 impl FamilyMemberCapability {
-    /// Returns all 12 defined atomic family member capabilities.
+    /// Returns all 18 defined atomic family member capabilities.
     #[must_use]
-    pub const fn all() -> [Self; 12] {
+    pub const fn all() -> [Self; 18] {
         [
             Self::RecordOwnTransactions,
             Self::RecordAnyTransaction,
@@ -163,6 +195,12 @@ impl FamilyMemberCapability {
             Self::ManageFamily,
             Self::ManageAnyAccount,
             Self::ManageLoans,
+            Self::ViewRecurring,
+            Self::ViewGoals,
+            Self::ManageRecurring,
+            Self::ManageBudget,
+            Self::ManageGoals,
+            Self::ContributeToGoal,
         ]
     }
 }
@@ -433,6 +471,12 @@ const fn role_grants_capability(capability: FamilyMemberCapability, role: Role) 
         ManageFamily => (true, false, false, false),
         ManageAnyAccount => (true, false, false, false),
         ManageLoans => (true, true, false, false),
+        ViewRecurring => (true, true, false, false),
+        ViewGoals => (true, true, true, false),
+        ManageRecurring => (true, true, false, false),
+        ManageBudget => (true, false, false, false),
+        ManageGoals => (true, true, false, false),
+        ContributeToGoal => (true, true, true, false),
     };
 
     match role {
@@ -550,13 +594,14 @@ mod tests {
 
     #[test]
     fn default_permissions_match_role_contract() {
-        assert_eq!(Role::Owner.default_permissions().len(), 8);
-        assert_eq!(Role::Member.default_permissions().len(), 8);
+        assert_eq!(Role::Owner.default_permissions().len(), 10);
+        assert_eq!(Role::Member.default_permissions().len(), 10);
         assert_eq!(
             Role::Child.default_permissions(),
             vec![
                 GuestPermission::RecordOwnTransactions,
-                GuestPermission::ManageOwnAccounts
+                GuestPermission::ManageOwnAccounts,
+                GuestPermission::ViewGoals,
             ]
         );
         assert!(Role::Guest.default_permissions().is_empty());

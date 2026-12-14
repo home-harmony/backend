@@ -977,6 +977,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "budget_service"
+version = "0.1.0"
+dependencies = [
+ "api",
+ "infrastructure",
+ "lambda_http",
+ "tokio",
+ "tower",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3043,6 +3055,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "planning_service"
+version = "0.1.0"
+dependencies = [
+ "api",
+ "infrastructure",
+ "lambda_http",
+ "tokio",
+ "tower",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "portable-atomic"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3364,6 +3388,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "recurring_service"
+version = "0.1.0"
+dependencies = [
+ "api",
+ "infrastructure",
+ "lambda_http",
+ "tokio",
+ "tower",
+ "tracing-subscriber",
 ]
 
 [[package]]

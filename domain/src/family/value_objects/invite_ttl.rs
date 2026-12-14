@@ -19,7 +19,7 @@
 
 use nutype::nutype;
 
-use crate::errors::DomainError;
+use crate::{errors::DomainError, family::FamilyError};
 
 const SECONDS_PER_HOUR: i64 = 3_600;
 const SECONDS_PER_DAY: i64 = 86_400;
@@ -49,22 +49,21 @@ pub struct InviteTtl(i64);
 impl InviteTtl {
     /// Creates an `InviteTtl` from a positive number of hours (`<= 30 days`).
     pub fn from_hours(hours: i64) -> Result<Self, DomainError> {
-        let secs =
-            hours
-                .checked_mul(SECONDS_PER_HOUR)
-                .ok_or_else(|| DomainError::InvalidInviteTtl {
-                    reason: "Invite TTL in hours overflows i64 seconds".to_string(),
-                })?;
+        let secs = hours.checked_mul(SECONDS_PER_HOUR).ok_or_else(|| {
+            DomainError::Family(FamilyError::InvalidInviteTtl {
+                reason: "Invite TTL in hours overflows i64 seconds".to_string(),
+            })
+        })?;
         Self::try_new(secs).map_err(DomainError::from)
     }
 
     /// Creates an `InviteTtl` from a positive number of days (`<= 30 days`).
     pub fn from_days(days: i64) -> Result<Self, DomainError> {
-        let secs =
-            days.checked_mul(SECONDS_PER_DAY)
-                .ok_or_else(|| DomainError::InvalidInviteTtl {
-                    reason: "Invite TTL in days overflows i64 seconds".to_string(),
-                })?;
+        let secs = days.checked_mul(SECONDS_PER_DAY).ok_or_else(|| {
+            DomainError::Family(FamilyError::InvalidInviteTtl {
+                reason: "Invite TTL in days overflows i64 seconds".to_string(),
+            })
+        })?;
         Self::try_new(secs).map_err(DomainError::from)
     }
 
@@ -72,14 +71,14 @@ impl InviteTtl {
     /// fractional sub-second, or over-limit durations.
     pub fn try_from_duration(duration: chrono::Duration) -> Result<Self, DomainError> {
         if duration <= chrono::Duration::zero() {
-            return Err(DomainError::InvalidInviteTtl {
+            return Err(DomainError::Family(FamilyError::InvalidInviteTtl {
                 reason: "Invite expiration duration must be positive".to_string(),
-            });
+            }));
         }
         if duration.subsec_nanos() != 0 {
-            return Err(DomainError::InvalidInviteTtl {
+            return Err(DomainError::Family(FamilyError::InvalidInviteTtl {
                 reason: "Invite expiration duration must be a whole number of seconds".to_string(),
-            });
+            }));
         }
         Self::try_new(duration.num_seconds()).map_err(DomainError::from)
     }

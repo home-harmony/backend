@@ -8,8 +8,8 @@ use uuid::Uuid;
 use domain::{
     accounts::AccountKind,
     debt::{
-        LinkedCard, Loan, LoanPayment, LoanPaymentIdempotencyPayload, LoanPaymentListFilter,
-        LoanPaymentParams, PaymentPurpose, RecordLoanPaymentOutcome,
+        DebtError, LinkedCard, Loan, LoanPayment, LoanPaymentIdempotencyPayload,
+        LoanPaymentListFilter, LoanPaymentParams, PaymentPurpose, RecordLoanPaymentOutcome,
     },
     errors::DomainError,
     events::DomainEvent,
@@ -390,7 +390,9 @@ async fn fetch_payment_by_id(
         .bind(payment_id.into_inner())
         .fetch_optional(conn)
         .await?
-        .ok_or(DomainError::LoanPaymentNotFound { payment_id })?;
+        .ok_or(DomainError::Debt(DebtError::LoanPaymentNotFound {
+            payment_id,
+        }))?;
     Ok(reconstitute_loan_payment(row)?)
 }
 
@@ -495,7 +497,7 @@ async fn lock_loan(
         .bind(loan_id.into_inner())
         .fetch_optional(conn)
         .await?
-        .ok_or(DomainError::LoanNotFound { loan_id })?;
+        .ok_or(DomainError::Debt(DebtError::LoanNotFound { loan_id }))?;
     Ok(reconstitute_loan(row)?)
 }
 

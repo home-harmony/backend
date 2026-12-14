@@ -12,11 +12,11 @@ use domain::errors::DomainError;
 use domain::events::DomainEvent;
 use domain::ledger::{
     AccountAccess, AmendTransactionParams, AmendedPair, Category, CategoryIcon, CategoryKind,
-    CategoryName, CategoryParams, CreateCategoryParams, RecordCashWithdrawalParams,
-    RecordExpenseParams, RecordIncomeParams, RecordLoanPaymentTxParams, RecordTransferParams, Tag,
-    Transaction, TransactionCapabilities, TransactionDescription, TransactionIdempotencyPayload,
-    TransactionKind, TransactionParams, UpdateCategoryParams, derive_loan_payment_idempotency_key,
-    derive_reversal_idempotency_key, loan_payment_occurred_at,
+    CategoryName, CategoryParams, CreateCategoryParams, LedgerError, LedgerEvent,
+    RecordCashWithdrawalParams, RecordExpenseParams, RecordIncomeParams, RecordLoanPaymentTxParams,
+    RecordTransferParams, Tag, Transaction, TransactionCapabilities, TransactionDescription,
+    TransactionIdempotencyPayload, TransactionKind, TransactionParams, UpdateCategoryParams,
+    derive_loan_payment_idempotency_key, derive_reversal_idempotency_key, loan_payment_occurred_at,
 };
 use domain::shared_kernel::{
     AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, GuestPermission, HexColor,
@@ -626,9 +626,11 @@ fn sample_description() -> Result<Option<TransactionDescription>, DomainError> {
 fn assert_ld_01_system_category_immutable(caller: &CallerSpec) -> Result<(), DomainError> {
     let mut cat = system_category(CategoryKind::Expense, "Food & Dining")?;
     let before = cat.clone();
-    let expected = Err(DomainError::CannotModifySystemCategory {
-        category_id: cat.id(),
-    });
+    let expected = Err(DomainError::Ledger(
+        LedgerError::CannotModifySystemCategory {
+            category_id: cat.id(),
+        },
+    ));
 
     let actor = caller.actor(MemberId::new_v4());
     assert!(cat.is_system() && cat.family_id().is_none(), "LD-01");
@@ -1077,7 +1079,9 @@ fn assert_ld_07_invalid_destinations_for_source(src_kind: AccountKind) -> Result
         )?);
         assert_eq!(
             res,
-            Err(DomainError::InvalidCashWithdrawalAccounts),
+            Err(DomainError::Ledger(
+                LedgerError::InvalidCashWithdrawalAccounts
+            )),
             "LD-07: {src_kind:?} -> {dst_kind:?} must fail"
         );
     }
@@ -1099,7 +1103,9 @@ fn assert_ld_08_same_currency_rejects_dest_amount(code: &str) -> Result<(), Doma
         ));
         assert_eq!(
             transfer_res,
-            Err(DomainError::SameCurrencyDestinationForbidden),
+            Err(DomainError::Ledger(
+                LedgerError::SameCurrencyDestinationForbidden
+            )),
             "LD-08: same-currency transfer ({code}) must reject destination_amount"
         );
 
@@ -1112,7 +1118,9 @@ fn assert_ld_08_same_currency_rejects_dest_amount(code: &str) -> Result<(), Doma
         ));
         assert_eq!(
             withdrawal_res,
-            Err(DomainError::SameCurrencyDestinationForbidden),
+            Err(DomainError::Ledger(
+                LedgerError::SameCurrencyDestinationForbidden
+            )),
             "LD-08: same-currency withdrawal ({code}) must reject destination_amount"
         );
     }
@@ -1144,7 +1152,9 @@ fn assert_ld_09_missing_destination_amount_rejected() -> Result<(), DomainError>
     let member_id = MemberId::new_v4();
     let src = account_with_currency(member_id, AccountKind::DebitCard, "MDL")?;
     let dst = account_with_currency(member_id, AccountKind::Cash, "EUR")?;
-    let expected = Err(DomainError::CrossCurrencyDestinationRequired);
+    let expected = Err(DomainError::Ledger(
+        LedgerError::CrossCurrencyDestinationRequired,
+    ));
 
     let transfer_res = Transaction::record_transfer(transfer_params_with_amounts(
         member_id,
@@ -1955,7 +1965,7 @@ fn sample_cross_currency_tx(
 fn assert_recorded_event(tx: &Transaction, events: &[DomainEvent], rule: &str) {
     assert_eq!(
         events,
-        &[DomainEvent::TransactionRecorded {
+        &[DomainEvent::Ledger(LedgerEvent::TransactionRecorded {
             family_id: tx.family_id(),
             transaction_id: tx.id(),
             recorded_by: tx.recorded_by(),
@@ -1967,8 +1977,8 @@ fn assert_recorded_event(tx: &Transaction, events: &[DomainEvent], rule: &str) {
             category_id: tx.category_id(),
             amendment_of_id: tx.amendment_of_id(),
             occurred_at: tx.occurred_at(),
-        }],
-        "{rule}: expected exact [DomainEvent::TransactionRecorded]"
+        })],
+        "{rule}: expected exact [DomainEvent::Ledger(LedgerEvent::TransactionRecorded)]"
     );
 }
 
@@ -2339,7 +2349,7 @@ fn assert_ld_15_rejects_reversal_target() -> Result<(), DomainError> {
         let res = Transaction::amend_at(p, base_time() + Duration::minutes(20));
         assert_eq!(
             res,
-            Err(DomainError::CannotAmendReversal),
+            Err(DomainError::Ledger(LedgerError::CannotAmendReversal)),
             "LD-15: cannot amend Reversal (is_already_amended={is_already_amended})"
         );
     }
@@ -2362,9 +2372,11 @@ fn assert_ld_15_rejects_already_amended_target() -> Result<(), DomainError> {
     let res = Transaction::amend_at(p, base_time() + Duration::minutes(10));
     assert_eq!(
         res,
-        Err(DomainError::TransactionAlreadyAmended {
-            transaction_id: original.id()
-        }),
+        Err(DomainError::Ledger(
+            LedgerError::TransactionAlreadyAmended {
+                transaction_id: original.id()
+            }
+        )),
         "LD-15: already-amended target must fail"
     );
     Ok(())
@@ -2392,9 +2404,9 @@ fn assert_ld_15_rejects_soft_deleted_target() -> Result<(), DomainError> {
     let res = Transaction::amend_at(p, base_time() + Duration::minutes(10));
     assert_eq!(
         res,
-        Err(DomainError::TransactionDeleted {
+        Err(DomainError::Ledger(LedgerError::TransactionDeleted {
             transaction_id: original.id()
-        }),
+        })),
         "LD-15: soft-deleted target must fail"
     );
     Ok(())
@@ -2438,9 +2450,11 @@ fn assert_ld_16_soft_delete_default_clock() -> Result<(), DomainError> {
         std::slice::from_ref(&src),
     )?;
     assert!(tx.is_deleted(), "LD-16: default clock");
-    let deleted_ts = tx.deleted_at().ok_or(DomainError::TransactionDeleted {
-        transaction_id: tx.id(),
-    })?;
+    let deleted_ts =
+        tx.deleted_at()
+            .ok_or(DomainError::Ledger(LedgerError::TransactionDeleted {
+                transaction_id: tx.id(),
+            }))?;
     assert_deleted_event(&tx, member_id, deleted_ts, &events, "LD-16");
     Ok(())
 }
@@ -2468,15 +2482,21 @@ fn assert_ld_16_soft_delete_rejects_invalid_states() -> Result<(), DomainError> 
     let rev_res = pair
         .reversal
         .soft_delete_at(owner_actor, false, touched, ts);
-    assert_eq!(rev_res, Err(DomainError::CannotAmendReversal), "LD-16");
+    assert_eq!(
+        rev_res,
+        Err(DomainError::Ledger(LedgerError::CannotAmendReversal)),
+        "LD-16"
+    );
     assert!(pair.reversal.deleted_at().is_none(), "LD-16");
 
     let amended_res = original.soft_delete_at(owner_actor, true, touched, ts);
     assert_eq!(
         amended_res,
-        Err(DomainError::TransactionAlreadyAmended {
-            transaction_id: original.id()
-        }),
+        Err(DomainError::Ledger(
+            LedgerError::TransactionAlreadyAmended {
+                transaction_id: original.id()
+            }
+        )),
         "LD-16: already amended"
     );
     assert!(original.deleted_at().is_none(), "LD-16");
@@ -2494,9 +2514,9 @@ fn assert_ld_16_rejects_second_delete(
     let second = tx.soft_delete_at(owner_actor, false, touched, first_ts + Duration::minutes(5));
     assert_eq!(
         second,
-        Err(DomainError::TransactionDeleted {
+        Err(DomainError::Ledger(LedgerError::TransactionDeleted {
             transaction_id: tx.id()
-        }),
+        })),
         "LD-16: already deleted"
     );
     assert_eq!(tx.deleted_at(), Some(first_ts), "LD-16: keep original ts");
@@ -2742,7 +2762,7 @@ fn assert_amend_events(
     assert!(
         matches!(
             &events[0],
-            DomainEvent::TransactionReversed {
+            DomainEvent::Ledger(LedgerEvent::TransactionReversed {
                 family_id,
                 reversal_transaction_id,
                 corrected_transaction_id,
@@ -2753,7 +2773,7 @@ fn assert_amend_events(
                 destination_amount,
                 reversed_by,
                 ..
-            } if *family_id == original.family_id()
+            }) if *family_id == original.family_id()
                 && *reversal_transaction_id == pair.reversal.id()
                 && *corrected_transaction_id == pair.corrected.id()
                 && *amendment_of_id == original.id()
@@ -2778,7 +2798,7 @@ fn assert_deleted_event(
 ) {
     assert_eq!(
         events,
-        &[DomainEvent::TransactionDeleted {
+        &[DomainEvent::Ledger(LedgerEvent::TransactionDeleted {
             family_id: tx.family_id(),
             transaction_id: tx.id(),
             kind: tx.kind(),
@@ -2790,8 +2810,8 @@ fn assert_deleted_event(
             original_occurred_at: tx.occurred_at(),
             deleted_by: caller_id,
             occurred_at: now,
-        }],
-        "{rule}: expected exact [DomainEvent::TransactionDeleted]"
+        })],
+        "{rule}: expected exact [DomainEvent::Ledger(LedgerEvent::TransactionDeleted)]"
     );
 }
 
@@ -2960,7 +2980,7 @@ fn assert_ld_23_deleted_event_payload() -> Result<(), DomainError> {
     )?;
     assert_eq!(
         events,
-        vec![DomainEvent::TransactionDeleted {
+        vec![DomainEvent::Ledger(LedgerEvent::TransactionDeleted {
             family_id: tx.family_id(),
             transaction_id: tx.id(),
             kind: TransactionKind::Expense,
@@ -2972,7 +2992,7 @@ fn assert_ld_23_deleted_event_payload() -> Result<(), DomainError> {
             original_occurred_at: original_at,
             deleted_by: member_id,
             occurred_at: now,
-        }],
+        })],
         "LD-23: TransactionDeleted payload"
     );
     Ok(())
@@ -2985,7 +3005,7 @@ fn assert_ld_23_reversed_event_payload() -> Result<(), DomainError> {
     let (member_id, src, cat, original) = fixture_expense_at(10_000, original_at, original_at)?;
 
     let (pair, events) = amend_backdated(&original, member_id, &src, &cat, corrected_at, now)?;
-    let expected = DomainEvent::TransactionReversed {
+    let expected = DomainEvent::Ledger(LedgerEvent::TransactionReversed {
         family_id: original.family_id(),
         reversal_transaction_id: pair.reversal.id(),
         corrected_transaction_id: pair.corrected.id(),
@@ -3000,7 +3020,7 @@ fn assert_ld_23_reversed_event_payload() -> Result<(), DomainError> {
         corrected_occurred_at: corrected_at,
         reversed_by: member_id,
         occurred_at: original_at,
-    };
+    });
     assert_eq!(
         events.first(),
         Some(&expected),
@@ -3519,7 +3539,7 @@ fn assert_ld_27_own_loan_payment_immutable(caller: &CallerSpec) -> Result<(), Do
         &row,
         &touched,
         actor,
-        &DomainError::CannotMutateLoanPayment,
+        &DomainError::Ledger(LedgerError::CannotMutateLoanPayment),
     )
 }
 
@@ -3539,7 +3559,7 @@ fn assert_ld_27_other_members_loan_payment_immutable(
         &row,
         &touched,
         actor,
-        &DomainError::CannotMutateLoanPayment,
+        &DomainError::Ledger(LedgerError::CannotMutateLoanPayment),
     )
 }
 
@@ -3562,7 +3582,7 @@ fn assert_ld_27_default_clock_amend_rejected() -> Result<(), DomainError> {
     )?;
     assert_eq!(
         Transaction::amend(p).map(|_| ()),
-        Err(DomainError::CannotMutateLoanPayment),
+        Err(DomainError::Ledger(LedgerError::CannotMutateLoanPayment)),
         "LD-27: default-clock amend by Role::Owner"
     );
     assert!(row.deleted_at().is_none(), "LD-27: deleted_at stays None");
@@ -3892,23 +3912,23 @@ fn ld_28_record_loan_payment_builds_transaction_and_ordered_events() -> Result<(
     assert_eq!(events.len(), 2);
     assert!(matches!(
         &events[0],
-        DomainEvent::TransactionRecorded {
+        DomainEvent::Ledger(LedgerEvent::TransactionRecorded {
             family_id: ev_fid,
             transaction_id: ev_tx_id,
             kind: TransactionKind::LoanPayment,
             source_account_id: Some(ev_src),
             destination_account_id: None,
             ..
-        } if *ev_fid == family_id && *ev_tx_id == tx.id() && *ev_src == source_account.account_id
+        }) if *ev_fid == family_id && *ev_tx_id == tx.id() && *ev_src == source_account.account_id
     ));
     assert_eq!(
         events[1],
-        DomainEvent::LoanPaymentLedgerized {
+        DomainEvent::Ledger(LedgerEvent::LoanPaymentLedgerized {
             family_id,
             payment_id,
             transaction_id: tx.id(),
             occurred_at: now,
-        }
+        })
     );
     Ok(())
 }
@@ -4022,18 +4042,20 @@ fn ld_31_reverse_loan_payment_creates_standalone_reversal_and_emits_reversal_led
     assert_eq!(reversal.created_at(), t_rev);
     assert_eq!(
         events,
-        vec![DomainEvent::LoanPaymentReversalLedgerized {
-            family_id,
-            payment_id,
-            reversal_transaction_id: reversal.id(),
-            amendment_of_id: orig.id(),
-            source_account_id: None,
-            destination_account_id: Some(source_account.account_id),
-            amount,
-            original_occurred_at: orig.occurred_at(),
-            reversed_by,
-            occurred_at: t_rev,
-        }]
+        vec![DomainEvent::Ledger(
+            LedgerEvent::LoanPaymentReversalLedgerized {
+                family_id,
+                payment_id,
+                reversal_transaction_id: reversal.id(),
+                amendment_of_id: orig.id(),
+                source_account_id: None,
+                destination_account_id: Some(source_account.account_id),
+                amount,
+                original_occurred_at: orig.occurred_at(),
+                reversed_by,
+                occurred_at: t_rev,
+            }
+        )]
     );
     Ok(())
 }
@@ -4081,11 +4103,11 @@ fn ld_31_reversal_of_cross_currency_linked_loan_payment_mirrors_both_legs()
     assert_eq!(reversal.destination_amount(), Some(&source_amount));
     assert!(matches!(
         events.as_slice(),
-        [DomainEvent::LoanPaymentReversalLedgerized {
+        [DomainEvent::Ledger(LedgerEvent::LoanPaymentReversalLedgerized {
             source_account_id: Some(src),
             destination_account_id: Some(dst),
             ..
-        }] if *src == card.account_id && *dst == payer.account_id
+        })] if *src == card.account_id && *dst == payer.account_id
     ));
     Ok(())
 }
@@ -4202,9 +4224,11 @@ fn ld_32_reverse_loan_payment_guards_already_amended_non_loan_payment_and_keeps_
 
     assert_eq!(
         Transaction::reverse_loan_payment_at(&loan_tx, true, payment_id, member_id, now),
-        Err(DomainError::TransactionAlreadyAmended {
-            transaction_id: loan_tx.id(),
-        })
+        Err(DomainError::Ledger(
+            LedgerError::TransactionAlreadyAmended {
+                transaction_id: loan_tx.id(),
+            }
+        ))
     );
 
     let expense = sample_expense_tx(base_time(), Uuid::new_v4())?;

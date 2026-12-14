@@ -9,10 +9,24 @@ CREATE TABLE IF NOT EXISTS recurring_payment_records (
   actual_amount_value     NUMERIC(19,4) NOT NULL,
   actual_amount_currency  CHAR(3)       NOT NULL,
   paid_date               DATE          NOT NULL,
+  payment_account_id      UUID          NOT NULL,          -- copied from the item at record time
+  category_id             UUID          NOT NULL REFERENCES ledger_categories(id),  -- snapshot of the item's category
+  recorded_by             UUID          NOT NULL,
+  prev_next_due_date      DATE,                            -- restored on reversal; NULL for irregular (S6-P0-6)
   linked_transaction_id   UUID,
   created_at              TIMESTAMPTZ   NOT NULL DEFAULT now(),
   idempotency_key         UUID          NOT NULL,
+  reversed_at             TIMESTAMPTZ,
+  reversed_by             UUID,
+  reversal_transaction_id UUID,
+  ledger_attempts         SMALLINT      NOT NULL DEFAULT 0 CHECK (ledger_attempts >= 0),  -- reconciliation sweep (RC-33, RC-34)
+  last_republished_at     TIMESTAMPTZ,
+  ledger_failed_at        TIMESTAMPTZ,
   UNIQUE (family_id, idempotency_key),
   FOREIGN KEY (family_id, recurring_payment_id) REFERENCES recurring_payments(family_id, id),
-  FOREIGN KEY (family_id, linked_transaction_id) REFERENCES ledger_transactions(family_id, id)
+  FOREIGN KEY (family_id, payment_account_id) REFERENCES payment_accounts(family_id, id),
+  FOREIGN KEY (family_id, recorded_by) REFERENCES family_members(family_id, id),
+  FOREIGN KEY (family_id, reversed_by) REFERENCES family_members(family_id, id),
+  FOREIGN KEY (family_id, linked_transaction_id) REFERENCES ledger_transactions(family_id, id),
+  FOREIGN KEY (family_id, reversal_transaction_id) REFERENCES ledger_transactions(family_id, id)
 );

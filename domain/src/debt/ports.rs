@@ -1,5 +1,6 @@
 //! Ports of the Debt Planner context (RPITIT static dispatch).
 
+use std::collections::HashMap;
 use std::future::Future;
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -17,7 +18,6 @@ use crate::errors::DomainError;
 use crate::events::DomainEvent;
 use crate::ledger::AccountAccess;
 use crate::shared_kernel::{
-    currency_code::CurrencyCode,
     ids::{AccountId, FamilyId, LoanId, LoanKindId, LoanPaymentId, TransactionId},
     money::{NonNegativeMoney, SignedMoney},
     ports::Updated,
@@ -88,8 +88,8 @@ pub trait LoanRepository: Send + Sync {
     /// Registers a loan linked to `account_id` in one OCC-retried transaction (`LN-57`): locks
     /// the card's `payment_accounts` row (`FOR UPDATE`, [`DomainError::AccountNotFound`] if it
     /// is not in `family_id`), calls `op(&card)`, then fails with
-    /// [`DomainError::AccountAlreadyLinked`] if another non-deleted loan links the card
-    /// (`LN-23`), else inserts the loan.
+    /// [`DebtError::AccountAlreadyLinked`](super::DebtError::AccountAlreadyLinked) if another
+    /// non-deleted loan links the card (`LN-23`), else inserts the loan.
     fn register_linked<F>(
         &self,
         family_id: FamilyId,
@@ -101,8 +101,8 @@ pub trait LoanRepository: Send + Sync {
 
     /// Links `loan_id` to `account_id` in one OCC-retried transaction (`LN-22`, `LN-23`): locks
     /// the card row (`FOR UPDATE`) and the loan row, calls `op(&mut loan, &card)`, then fails
-    /// with [`DomainError::AccountAlreadyLinked`] if another non-deleted loan links the card,
-    /// else writes the loan. Returns the updated loan.
+    /// with [`DebtError::AccountAlreadyLinked`](super::DebtError::AccountAlreadyLinked) if
+    /// another non-deleted loan links the card, else writes the loan. Returns the updated loan.
     fn link_account<F>(
         &self,
         family_id: FamilyId,
@@ -252,8 +252,11 @@ pub trait LoanKindRepository: Send + Sync {
     /// Atomic read -> mutate -> write of one [`LoanKind`] inside an OCC-retried transaction.
     ///
     /// Loads both custom (`family_id = $2`) and system (`family_id IS NULL`) rows so domain
-    /// methods surface [`DomainError::CannotModifySystemLoanKind`] (`409`) for system rows
-    /// and [`DomainError::LoanKindNotFound`] (`404`) when missing or owned by another family.
+    /// methods surface
+    /// [`DebtError::CannotModifySystemLoanKind`](super::DebtError::CannotModifySystemLoanKind)
+    /// (`409`) for system rows and
+    /// [`DebtError::LoanKindNotFound`](super::DebtError::LoanKindNotFound) (`404`) when missing
+    /// or owned by another family.
     fn update<T, F>(
         &self,
         family_id: FamilyId,
@@ -326,22 +329,59 @@ pub async fn apply_linked_balances<R: LinkedAccountBalanceReader>(
     Ok(())
 }
 
-/// Consumer-owned read port summing recurring obligations linked to a loan (`ADR-0010`).
+/// Consumer-owned read port giving each loan's monthly linked-insurance share (`ADR-0010`,
+/// `S6-P0-5`, `LN-58`, `LN-60`).
 ///
-/// Used to compute `DebtServiceCost(loan) = monthly_payment + sum(linked obligations)`.
-/// In Sprint 4 (`Recurring Payments` lands in Sprint 5), [`ZeroLinkedObligationsReader`]
-/// returns `0` in the loan's currency.
+/// Used to compute `DebtServiceCost(loan) = monthly_payment + linked obligations`. One call per
+/// family and request (never per loan, plan R2). A loan with no linked insurance is absent from
+/// the map; callers read an absent loan as `0` in its currency. Until the real reader lands in
+/// Sprint 6 B2, [`ZeroLinkedObligationsReader`] returns an empty map.
 pub trait LinkedObligationsReader: Send + Sync {
-    /// Returns the monthly total of active recurring obligations linked to `loan_id`.
-    fn sum_monthly_obligations(
+    /// Returns, per loan of `family_id`, the summed monthly shares of its active linked insurance.
+    fn obligations_by_loan(
         &self,
         family_id: FamilyId,
-        loan_id: LoanId,
-        currency: &CurrencyCode,
-    ) -> impl Future<Output = Result<NonNegativeMoney, DomainError>> + Send;
+    ) -> impl Future<Output = Result<HashMap<LoanId, NonNegativeMoney>, DomainError>> + Send;
 }
 
-/// Sprint 4 stub [`LinkedObligationsReader`] returning `0` until Recurring Payments ships in Sprint 5.
+/// A currency pair as `QUOTE/BASE` text (e.g. `"USD/MDL"`), the format of `missing_pairs`.
+pub type CurrencyPair = String;
+
+/// Which budget a [`SurplusView`] was read from (`LN-63`): the month's `active` budget, or its
+/// `draft` when none is active. Stored as `debt_repayment_plans.extra_budget_source`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurplusSource {
+    /// The current month's budget is `active`.
+    BudgetActive,
+    /// The current month's budget is still a `draft`.
+    BudgetDraft,
+}
+
+/// The current month's True Discretionary Surplus (TDS, `BG-14`) as the planner reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurplusView {
+    /// TDS in the family's home currency; `None` exactly when TDS is `null` (`BG-36`).
+    pub amount: Option<SignedMoney>,
+    /// Which budget the amount came from.
+    pub source: SurplusSource,
+    /// Rates missing for the TDS (non-empty only when `amount` is `None`).
+    pub missing_pairs: Vec<CurrencyPair>,
+}
+
+/// Consumer-owned read port giving the planner the current month's TDS (`S6-P0-8`, `LN-63`,
+/// `LN-65`; ADR-0023 amendment 2026-12-14). Implemented in `infrastructure` with `budget`'s
+/// computation, so `debt` does not import `budget`. Real implementation lands in Sprint 6 B4.
+pub trait SurplusReader: Send + Sync {
+    /// The TDS of `family_id`'s budget for the UTC month of `today`; `None` when that month has
+    /// no budget (only the current month counts).
+    fn current_month_surplus(
+        &self,
+        family_id: FamilyId,
+        today: NaiveDate,
+    ) -> impl Future<Output = Result<Option<SurplusView>, DomainError>> + Send;
+}
+
+/// Stub [`LinkedObligationsReader`] with no linked insurance (empty map) until Sprint 6 B2.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ZeroLinkedObligationsReader;
 
@@ -350,7 +390,7 @@ impl PendingLedgerizationPayment {
     /// or dropped ledgerization publish (`LN-21`).
     #[must_use]
     pub fn to_recorded_event(&self) -> DomainEvent {
-        DomainEvent::LoanPaymentRecorded {
+        DomainEvent::Debt(super::DebtEvent::LoanPaymentRecorded {
             family_id: self.payment.family_id(),
             loan_id: self.payment.loan_id(),
             loan_name: self.loan_name.clone(),
@@ -365,17 +405,15 @@ impl PendingLedgerizationPayment {
             interest_portion: self.payment.interest_portion().clone(),
             remaining_balance: self.payment.remaining_balance().clone(),
             occurred_at: self.payment.created_at(),
-        }
+        })
     }
 }
 
 impl LinkedObligationsReader for ZeroLinkedObligationsReader {
-    async fn sum_monthly_obligations(
+    async fn obligations_by_loan(
         &self,
         _family_id: FamilyId,
-        _loan_id: LoanId,
-        currency: &CurrencyCode,
-    ) -> Result<NonNegativeMoney, DomainError> {
-        Ok(NonNegativeMoney::zero(currency.clone()))
+    ) -> Result<HashMap<LoanId, NonNegativeMoney>, DomainError> {
+        Ok(HashMap::new())
     }
 }

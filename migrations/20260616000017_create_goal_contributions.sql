@@ -9,10 +9,25 @@ CREATE TABLE IF NOT EXISTS goal_contributions (
   amount_value          NUMERIC(19,4) NOT NULL,
   amount_currency       CHAR(3)       NOT NULL,
   contributed_date      DATE          NOT NULL,
+  source_account_id     UUID,                              -- NULL: money not taken from a family account
+  destination_account_id UUID,                             -- snapshot of the goal's linked_account_id at record time
+  recorded_by           UUID          NOT NULL,
+  note                  VARCHAR(200),
   linked_transaction_id UUID,
   created_at            TIMESTAMPTZ   NOT NULL DEFAULT now(),
   idempotency_key       UUID          NOT NULL,
+  reversed_at           TIMESTAMPTZ,
+  reversed_by           UUID,
+  reversal_transaction_id UUID,
+  ledger_attempts       SMALLINT      NOT NULL DEFAULT 0 CHECK (ledger_attempts >= 0),  -- reconciliation sweep (SG-35, SG-36)
+  last_republished_at   TIMESTAMPTZ,
+  ledger_failed_at      TIMESTAMPTZ,
   UNIQUE (family_id, idempotency_key),
   FOREIGN KEY (family_id, goal_id) REFERENCES planning_savings_goals(family_id, id),
-  FOREIGN KEY (family_id, linked_transaction_id) REFERENCES ledger_transactions(family_id, id)
+  FOREIGN KEY (family_id, source_account_id) REFERENCES payment_accounts(family_id, id),
+  FOREIGN KEY (family_id, destination_account_id) REFERENCES payment_accounts(family_id, id),
+  FOREIGN KEY (family_id, recorded_by) REFERENCES family_members(family_id, id),
+  FOREIGN KEY (family_id, reversed_by) REFERENCES family_members(family_id, id),
+  FOREIGN KEY (family_id, linked_transaction_id) REFERENCES ledger_transactions(family_id, id),
+  FOREIGN KEY (family_id, reversal_transaction_id) REFERENCES ledger_transactions(family_id, id)
 );

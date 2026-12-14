@@ -11,7 +11,7 @@ use serde_json::json;
 
 use domain::{
     events::DomainEvent,
-    family::{Family, InviteTtl},
+    family::{Family, FamilyEvent, InviteTtl},
     shared_kernel::{FamilyId, GuestPermission, InviteTokenId, Role, UserId},
 };
 use family_service::{AppState, build_router};
@@ -51,7 +51,10 @@ async fn post_invite_creates_member_invite_with_default_ttl_and_emits_event() ->
 
     let events = spy.events().await;
     assert_eq!(events.len(), 1);
-    assert!(matches!(events[0], DomainEvent::MemberInvited { .. }));
+    assert!(matches!(
+        events[0],
+        DomainEvent::Family(FamilyEvent::MemberInvited { .. })
+    ));
     Ok(())
 }
 
@@ -357,7 +360,10 @@ async fn post_member_accepts_invite_without_family_header_and_emits_member_joine
 
     let events = spy.events().await;
     assert_eq!(events.len(), 1);
-    assert!(matches!(events[0], DomainEvent::MemberJoined { .. }));
+    assert!(matches!(
+        events[0],
+        DomainEvent::Family(FamilyEvent::MemberJoined { .. })
+    ));
     Ok(())
 }
 

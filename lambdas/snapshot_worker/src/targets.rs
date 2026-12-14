@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use domain::{
     errors::DomainError,
     events::DomainEvent,
+    ledger::LedgerEvent,
     shared_kernel::{AccountId, FamilyId, YearMonth},
 };
 
@@ -47,13 +48,13 @@ pub fn merge_earliest(
 }
 
 fn ledger_facts(event: &DomainEvent) -> Option<LedgerFacts> {
-    if let DomainEvent::TransactionRecorded {
+    if let DomainEvent::Ledger(LedgerEvent::TransactionRecorded {
         family_id,
         source_account_id,
         destination_account_id,
         occurred_at,
         ..
-    } = event
+    }) = event
     {
         return Some((
             *family_id,
@@ -66,27 +67,29 @@ fn ledger_facts(event: &DomainEvent) -> Option<LedgerFacts> {
 
 fn reversal_or_delete_facts(event: &DomainEvent) -> Option<LedgerFacts> {
     match event {
-        DomainEvent::TransactionReversed {
-            family_id,
-            source_account_id,
-            destination_account_id,
-            original_occurred_at,
-            ..
-        }
-        | DomainEvent::TransactionDeleted {
-            family_id,
-            source_account_id,
-            destination_account_id,
-            original_occurred_at,
-            ..
-        }
-        | DomainEvent::LoanPaymentReversalLedgerized {
-            family_id,
-            source_account_id,
-            destination_account_id,
-            original_occurred_at,
-            ..
-        } => Some((
+        DomainEvent::Ledger(
+            LedgerEvent::TransactionReversed {
+                family_id,
+                source_account_id,
+                destination_account_id,
+                original_occurred_at,
+                ..
+            }
+            | LedgerEvent::TransactionDeleted {
+                family_id,
+                source_account_id,
+                destination_account_id,
+                original_occurred_at,
+                ..
+            }
+            | LedgerEvent::LoanPaymentReversalLedgerized {
+                family_id,
+                source_account_id,
+                destination_account_id,
+                original_occurred_at,
+                ..
+            },
+        ) => Some((
             *family_id,
             [*source_account_id, *destination_account_id],
             *original_occurred_at,

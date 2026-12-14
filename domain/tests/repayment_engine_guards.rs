@@ -10,8 +10,8 @@ use rust_decimal_macros::dec;
 
 use domain::{
     debt::{
-        PlanLoanInput, PlanLoanStatus, RepaymentPlanCalculator, RepaymentPlanInput, Strategy,
-        compute_monthly_interest,
+        DebtError, PlanLoanInput, PlanLoanStatus, RepaymentPlanCalculator, RepaymentPlanInput,
+        Strategy, compute_monthly_interest,
     },
     errors::DomainError,
     shared_kernel::{CurrencyCode, LoanId, NonNegativeMoney, YearMonth},
@@ -120,7 +120,10 @@ fn rejects_rate_outside_range_or_beyond_six_decimals() -> TestResult {
         let bad = loan(LoanId::new_v4(), dec!(100.00), rate, dec!(10.00))?;
         let err = RepaymentPlanCalculator::simulate(&input(Strategy::Avalanche, vec![bad])?).err();
         assert!(
-            matches!(err, Some(DomainError::InvalidInterestRate { .. })),
+            matches!(
+                err,
+                Some(DomainError::Debt(DebtError::InvalidInterestRate { .. }))
+            ),
             "rate {rate} must be rejected, got {err:?}"
         );
     }
