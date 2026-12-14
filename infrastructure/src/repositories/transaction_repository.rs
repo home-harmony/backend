@@ -17,12 +17,10 @@ use domain::{
         ListedTransaction, MutationTargetState, RecordOutcome, RecordTransactionContext,
         ReverseLoanPaymentOutcome, Tag, Transaction, TransactionDescription,
         TransactionIdempotencyPayload, TransactionKind, TransactionListFilter, TransactionParams,
-        TransactionRepository, derive_loan_payment_idempotency_key,
-        derive_reversal_idempotency_key,
+        TransactionRepository, TransactionSource, derive_reversal_idempotency_key,
     },
     shared_kernel::{
-        AccountId, CategoryId, CurrencyCode, FamilyId, LoanPaymentId, MemberId, PositiveMoney,
-        TransactionId,
+        AccountId, CategoryId, CurrencyCode, FamilyId, MemberId, PositiveMoney, TransactionId,
     },
 };
 
@@ -39,6 +37,7 @@ const LIST_TX_BASE_SQL: &str = "\
            t.source_account_id, t.destination_account_id, t.destination_amount_value, \
            t.destination_amount_currency, t.category_id, t.amendment_of_id, t.tags, \
            t.description, t.occurred_at, t.created_at, t.idempotency_key, t.deleted_at, \
+           t.source_type, t.source_id, \
            EXISTS (\
                SELECT 1 FROM ledger_transactions am \
                WHERE am.family_id = t.family_id \
@@ -60,7 +59,8 @@ const SELECT_TX_BY_ID_SQL: &str = "\
     SELECT id, family_id, recorded_by, kind, amount_value, amount_currency, \
            source_account_id, destination_account_id, destination_amount_value, \
            destination_amount_currency, category_id, amendment_of_id, tags, \
-           description, occurred_at, created_at, idempotency_key, deleted_at \
+           description, occurred_at, created_at, idempotency_key, deleted_at, \
+           source_type, source_id \
     FROM ledger_transactions \
     WHERE family_id = $1 AND id = $2";
 
@@ -68,7 +68,8 @@ const SELECT_TX_BY_ID_FOR_UPDATE_SQL: &str = "\
     SELECT id, family_id, recorded_by, kind, amount_value, amount_currency, \
            source_account_id, destination_account_id, destination_amount_value, \
            destination_amount_currency, category_id, amendment_of_id, tags, \
-           description, occurred_at, created_at, idempotency_key, deleted_at \
+           description, occurred_at, created_at, idempotency_key, deleted_at, \
+           source_type, source_id \
     FROM ledger_transactions \
     WHERE family_id = $1 AND id = $2 \
     FOR UPDATE";
@@ -77,7 +78,8 @@ const SELECT_TX_BY_IDEMPOTENCY_SQL: &str = "\
     SELECT id, family_id, recorded_by, kind, amount_value, amount_currency, \
            source_account_id, destination_account_id, destination_amount_value, \
            destination_amount_currency, category_id, amendment_of_id, tags, \
-           description, occurred_at, created_at, idempotency_key, deleted_at \
+           description, occurred_at, created_at, idempotency_key, deleted_at, \
+           source_type, source_id \
     FROM ledger_transactions \
     WHERE family_id = $1 AND idempotency_key = $2";
 
@@ -85,7 +87,8 @@ const SELECT_TX_BY_IDEMPOTENCY_FOR_UPDATE_SQL: &str = "\
     SELECT id, family_id, recorded_by, kind, amount_value, amount_currency, \
            source_account_id, destination_account_id, destination_amount_value, \
            destination_amount_currency, category_id, amendment_of_id, tags, \
-           description, occurred_at, created_at, idempotency_key, deleted_at \
+           description, occurred_at, created_at, idempotency_key, deleted_at, \
+           source_type, source_id \
     FROM ledger_transactions \
     WHERE family_id = $1 AND idempotency_key = $2 \
     FOR UPDATE";
@@ -101,8 +104,10 @@ const INSERT_TX_SQL: &str = "\
         (id, family_id, recorded_by, kind, amount_value, amount_currency, \
          source_account_id, destination_account_id, destination_amount_value, \
          destination_amount_currency, category_id, amendment_of_id, tags, \
-         description, occurred_at, created_at, idempotency_key, deleted_at) \
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)";
+         description, occurred_at, created_at, idempotency_key, deleted_at, \
+         source_type, source_id) \
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
+            $19, $20)";
 
 const SOFT_DELETE_TX_SQL: &str = "\
     UPDATE ledger_transactions \
@@ -151,6 +156,8 @@ struct TransactionRow {
     created_at: DateTime<Utc>,
     idempotency_key: Uuid,
     deleted_at: Option<DateTime<Utc>>,
+    source_type: Option<String>,
+    source_id: Option<Uuid>,
 }
 
 /// One `LIST_TX_BASE_SQL` row: the transaction plus its amendment flag and joined leg accounts.
@@ -189,6 +196,14 @@ struct AmendAttemptParams<'a> {
     target_id: TransactionId,
     idempotency_key: Uuid,
     expected: &'a TransactionIdempotencyPayload,
+}
+
+/// The original row and its standalone `Reversal` row of [`run_reverse_by_key`].
+#[derive(Clone, Copy)]
+struct ReverseKeys {
+    family_id: FamilyId,
+    original_key: Uuid,
+    reversal_key: Uuid,
 }
 
 enum TxFailure {
@@ -408,10 +423,11 @@ impl TransactionRepository for DsqlTransactionRepository {
         .map_err(|err| internal_err("Failed to soft-delete Transaction aggregate", err))?
     }
 
-    async fn reverse_loan_payment<F>(
+    async fn reverse_by_idempotency_key<F>(
         &self,
         family_id: FamilyId,
-        payment_id: LoanPaymentId,
+        original_key: Uuid,
+        reversal_key: Uuid,
         build: F,
     ) -> Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), DomainError>
     where
@@ -419,11 +435,16 @@ impl TransactionRepository for DsqlTransactionRepository {
             + Send
             + Sync,
     {
+        let keys = ReverseKeys {
+            family_id,
+            original_key,
+            reversal_key,
+        };
         retry_on_occ(&self.occ_config, || {
-            attempt_reverse_loan_payment(&self.pool, family_id, payment_id, &build)
+            attempt_reverse_by_key(&self.pool, keys, &build)
         })
         .await
-        .map_err(|err| internal_err("Failed to reverse loan payment Transaction", err))?
+        .map_err(|err| internal_err("Failed to reverse sourced Transaction", err))?
     }
 }
 
@@ -728,35 +749,36 @@ async fn try_replay_amendment(
     }))
 }
 
-async fn attempt_reverse_loan_payment<F>(
+async fn attempt_reverse_by_key<F>(
     pool: &PgPool,
-    family_id: FamilyId,
-    payment_id: LoanPaymentId,
+    keys: ReverseKeys,
     build: &F,
 ) -> Result<Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error>
 where
     F: Fn(&Transaction, bool) -> Result<(Transaction, Vec<DomainEvent>), DomainError>,
 {
     let mut tx = pool.begin().await?;
-    let result = run_reverse_loan_payment(&mut tx, family_id, payment_id, build).await;
-    finish_reverse_loan_payment_tx(pool, tx, family_id, payment_id, result).await
+    let result = run_reverse_by_key(&mut tx, keys, build).await;
+    finish_reverse_by_key_tx(pool, tx, keys, result).await
 }
 
-async fn run_reverse_loan_payment<F>(
+async fn run_reverse_by_key<F>(
     conn: &mut PgConnection,
-    family_id: FamilyId,
-    payment_id: LoanPaymentId,
+    keys: ReverseKeys,
     build: &F,
 ) -> Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), TxFailure>
 where
     F: Fn(&Transaction, bool) -> Result<(Transaction, Vec<DomainEvent>), DomainError>,
 {
-    let reversal_key = derive_reversal_idempotency_key(family_id, payment_id.into_inner());
+    let ReverseKeys {
+        family_id,
+        original_key,
+        reversal_key,
+    } = keys;
     if let Some(row) = fetch_tx_by_idempotency_key(conn, family_id, reversal_key).await? {
         let existing = reconstitute_transaction(row)?;
         return Ok((ReverseLoanPaymentOutcome::Replayed(existing), Vec::new()));
     }
-    let original_key = derive_loan_payment_idempotency_key(family_id, payment_id);
     let Some(orig_row) =
         fetch_tx_by_idempotency_key_for_update(conn, family_id, original_key).await?
     else {
@@ -775,52 +797,46 @@ where
     Ok((ReverseLoanPaymentOutcome::Created(reversal), events))
 }
 
-async fn finish_reverse_loan_payment_tx(
+async fn finish_reverse_by_key_tx(
     pool: &PgPool,
     tx: SqlxTransaction<'_, Postgres>,
-    family_id: FamilyId,
-    payment_id: LoanPaymentId,
+    keys: ReverseKeys,
     result: Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), TxFailure>,
 ) -> Result<Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error> {
     match result {
-        Ok(value) => commit_reverse_loan_payment_tx(pool, tx, family_id, payment_id, value).await,
+        Ok(value) => commit_reverse_by_key_tx(pool, tx, keys, value).await,
         Err(TxFailure::Domain(err)) => {
             tx.rollback().await?;
             Ok(Err(err))
         }
         Err(TxFailure::UniqueViolation(orig_err)) => {
             let _ = tx.rollback().await;
-            resolve_reverse_loan_payment_race(pool, family_id, payment_id, orig_err).await
+            resolve_reverse_by_key_race(pool, keys, orig_err).await
         }
         Err(TxFailure::Db(err)) => Err(err),
     }
 }
 
-async fn commit_reverse_loan_payment_tx(
+async fn commit_reverse_by_key_tx(
     pool: &PgPool,
     tx: SqlxTransaction<'_, Postgres>,
-    family_id: FamilyId,
-    payment_id: LoanPaymentId,
+    keys: ReverseKeys,
     value: (ReverseLoanPaymentOutcome, Vec<DomainEvent>),
 ) -> Result<Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error> {
     match tx.commit().await {
         Ok(()) => Ok(Ok(value)),
-        Err(err) if is_unique_violation(&err) => {
-            resolve_reverse_loan_payment_race(pool, family_id, payment_id, err).await
-        }
+        Err(err) if is_unique_violation(&err) => resolve_reverse_by_key_race(pool, keys, err).await,
         Err(err) => Err(err),
     }
 }
 
-async fn resolve_reverse_loan_payment_race(
+async fn resolve_reverse_by_key_race(
     pool: &PgPool,
-    family_id: FamilyId,
-    payment_id: LoanPaymentId,
+    keys: ReverseKeys,
     original_err: sqlx::Error,
 ) -> Result<Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), DomainError>, sqlx::Error> {
-    let reversal_key = derive_reversal_idempotency_key(family_id, payment_id.into_inner());
     let mut tx = pool.begin_with("BEGIN READ ONLY").await?;
-    let row = fetch_tx_by_idempotency_key(&mut tx, family_id, reversal_key).await?;
+    let row = fetch_tx_by_idempotency_key(&mut tx, keys.family_id, keys.reversal_key).await?;
     tx.commit().await?;
 
     let Some(row) = row else {
@@ -1102,6 +1118,8 @@ async fn insert_transaction_row(
         .bind(tx.created_at())
         .bind(tx.idempotency_key())
         .bind(tx.deleted_at())
+        .bind(tx.source().map(TransactionSource::type_str))
+        .bind(tx.source().map(TransactionSource::id))
         .execute(conn)
         .await;
 
@@ -1203,6 +1221,7 @@ fn reconstitute_transaction(row: TransactionRow) -> Result<Transaction, DomainEr
     )?;
     let tags = parse_tags(row.tags)?;
     let description = parse_optional_description(row.description)?;
+    let source = parse_optional_source(row.source_type.as_deref(), row.source_id)?;
 
     Ok(Transaction::reconstitute(TransactionParams {
         id: TransactionId::from_uuid_unchecked(row.id),
@@ -1223,7 +1242,27 @@ fn reconstitute_transaction(row: TransactionRow) -> Result<Transaction, DomainEr
         created_at: row.created_at,
         idempotency_key: row.idempotency_key,
         deleted_at: row.deleted_at,
+        source,
     }))
+}
+
+/// `source_type` + `source_id` (`LD-48`): both NULL or both set, with a known type and a UUID v7
+/// id; anything else is a corrupt row.
+fn parse_optional_source(
+    source_type: Option<&str>,
+    source_id: Option<Uuid>,
+) -> Result<Option<TransactionSource>, DomainError> {
+    match (source_type, source_id) {
+        (Some(raw_type), Some(id)) => TransactionSource::from_stored(raw_type, id)
+            .map(Some)
+            .ok_or_else(|| DomainError::Internal {
+                message: format!("Invalid persisted transaction source: {raw_type} {id}"),
+            }),
+        (None, None) => Ok(None),
+        _ => Err(DomainError::Internal {
+            message: "Corrupt persisted source_type/source_id columns".to_owned(),
+        }),
+    }
 }
 
 fn parse_optional_destination_amount(
@@ -1297,6 +1336,8 @@ mod tests {
             created_at: now,
             idempotency_key: Uuid::new_v4(),
             deleted_at: None,
+            source_type: None,
+            source_id: None,
         }
     }
 
@@ -1352,6 +1393,38 @@ mod tests {
             reconstitute_transaction(bad_tags),
             Err(DomainError::Internal { .. })
         ));
+    }
+
+    #[test]
+    fn reconstitute_transaction_reads_source_and_rejects_corrupt_source() {
+        let record_uuid = Uuid::now_v7();
+        let mut sourced = valid_tx_row();
+        sourced.source_type = Some("recurring_record".to_owned());
+        sourced.source_id = Some(record_uuid);
+        let tx = reconstitute_transaction(sourced).expect("valid sourced row");
+        assert_eq!(tx.source().map(TransactionSource::id), Some(record_uuid));
+        assert_eq!(
+            tx.source().map(TransactionSource::type_str),
+            Some("recurring_record")
+        );
+
+        let unsourced = reconstitute_transaction(valid_tx_row()).expect("valid row");
+        assert_eq!(unsourced.source(), None);
+
+        let mut unknown_type = valid_tx_row();
+        unknown_type.source_type = Some("mystery".to_owned());
+        unknown_type.source_id = Some(Uuid::now_v7());
+        let mut non_v7_id = valid_tx_row();
+        non_v7_id.source_type = Some("goal_contribution".to_owned());
+        non_v7_id.source_id = Some(Uuid::new_v4());
+        let mut half_set = valid_tx_row();
+        half_set.source_type = Some("recurring_record".to_owned());
+        for corrupt in [unknown_type, non_v7_id, half_set] {
+            assert!(matches!(
+                reconstitute_transaction(corrupt),
+                Err(DomainError::Internal { .. })
+            ));
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! `cargo test -p infrastructure -- --ignored`
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, SubsecRound, Utc};
+use chrono::{DateTime, Duration, NaiveDate, SubsecRound, Utc};
 use sqlx::{PgPool, postgres::PgPoolOptions, types::Decimal};
 use testcontainers_modules::{
     postgres::Postgres,
@@ -26,13 +26,15 @@ use domain::{
         CategoryIcon, CategoryKind, CategoryName, CategoryParams, CategoryRepository,
         CreateCategoryParams, DatedRate, ExchangeRateReader, FamilyCurrencyReader, LedgerError,
         LedgerEvent, ListedTransaction, RecordCashWithdrawalParams, RecordExpenseParams,
-        RecordIncomeParams, RecordOutcome, RecordTransferParams, Tag, Transaction,
-        TransactionDescription, TransactionIdempotencyPayload, TransactionKind,
-        TransactionListFilter, TransactionRepository, UpdateCategoryParams,
+        RecordIncomeParams, RecordOutcome, RecordRecurringExpenseTxParams, RecordTransferParams,
+        Tag, Transaction, TransactionDescription, TransactionIdempotencyPayload, TransactionKind,
+        TransactionListFilter, TransactionRepository, TransactionSource, UpdateCategoryParams,
+        derive_recurring_record_idempotency_key, loan_payment_occurred_at,
     },
     shared_kernel::{
         AccountId, CategoryId, CurrencyCode, ExchangeRateId, FamilyActor, FamilyId, HexColor,
-        MemberId, PositiveMoney, Role, SignedMoney, TransactionId, UserId,
+        MemberId, PositiveMoney, RecurringPaymentId, RecurringPaymentRecordId, Role, SignedMoney,
+        TransactionId, UserId,
     },
 };
 use infrastructure::{
@@ -286,6 +288,99 @@ async fn record_persists_income_expense_transfer_and_cash_withdrawal_with_uuid_v
     }
     let exp_tags: Vec<&str> = exp.tags().iter().map(Tag::as_str).collect();
     assert_eq!(exp_tags, vec!["groceries", "weekly"]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn record_round_trips_transaction_source_and_api_rows_have_none() -> Result<()> {
+    let (_container, repos) = start_repos().await?;
+    let fam = seed_family(&repos.families, "Sourced Rows").await?;
+    let now = Utc::now().trunc_subsecs(6);
+    let account = register_account(
+        &repos.accounts,
+        &fam,
+        "Bills",
+        AccountKind::BankAccount,
+        "USD",
+        now,
+    )
+    .await?;
+    let groceries = CategoryId::from_uuid_unchecked(SYSTEM_CATEGORIES[4].id);
+
+    let record_id = RecurringPaymentRecordId::now_v7();
+    let sourced = record_recurring_expense(
+        &repos.transactions,
+        &fam,
+        account.id(),
+        groceries,
+        record_id,
+        now,
+    )
+    .await?;
+    assert_eq!(
+        sourced.source(),
+        Some(TransactionSource::RecurringRecord(record_id))
+    );
+    let loaded = repos
+        .transactions
+        .find_by_id(fam.family_id, sourced.id())
+        .await?
+        .context("sourced row should load")?;
+    assert_eq!(
+        loaded.source(),
+        Some(TransactionSource::RecurringRecord(record_id))
+    );
+    assert_eq!(loaded, sourced);
+
+    let (stored_type, stored_id): (Option<String>, Option<Uuid>) = sqlx::query_as(
+        "SELECT source_type, source_id FROM ledger_transactions WHERE family_id = $1 AND id = $2",
+    )
+    .bind(fam.family_id.into_inner())
+    .bind(sourced.id().into_inner())
+    .fetch_one(&repos.pool)
+    .await?;
+    assert_eq!(stored_type.as_deref(), Some("recurring_record"));
+    assert_eq!(stored_id, Some(record_id.into_inner()));
+
+    let api_row = record_expense(
+        &repos.transactions,
+        &fam,
+        account.id(),
+        groceries,
+        Decimal::new(1_500, 2),
+        now,
+        Uuid::now_v7(),
+    )
+    .await?;
+    let api_loaded = repos
+        .transactions
+        .find_by_id(fam.family_id, api_row.id())
+        .await?
+        .context("API row should load")?;
+    assert_eq!(api_loaded.source(), None);
+
+    let listed = repos
+        .transactions
+        .list_keyset(
+            fam.family_id,
+            &TransactionListFilter {
+                fetch_limit: 10,
+                ..TransactionListFilter::default()
+            },
+        )
+        .await?;
+    let listed_source = |id: TransactionId| {
+        listed
+            .iter()
+            .find(|row| row.transaction.id() == id)
+            .map(|row| row.transaction.source())
+    };
+    assert_eq!(
+        listed_source(sourced.id()),
+        Some(Some(TransactionSource::RecurringRecord(record_id)))
+    );
+    assert_eq!(listed_source(api_row.id()), Some(None));
     Ok(())
 }
 
@@ -1877,6 +1972,69 @@ async fn record_income(
         )
         .await?;
     assert_eq!(events.len(), 1);
+    match outcome {
+        RecordOutcome::Created(tx) => Ok(tx),
+        RecordOutcome::Replayed(_) => anyhow::bail!("expected Created outcome"),
+    }
+}
+
+async fn record_recurring_expense(
+    repo: &DsqlTransactionRepository,
+    fam: &FamilyFixture,
+    source_id: AccountId,
+    cat_id: CategoryId,
+    record_id: RecurringPaymentRecordId,
+    now: DateTime<Utc>,
+) -> Result<Transaction> {
+    let amount = PositiveMoney::new(Decimal::new(125_000, 2), CurrencyCode::try_new("USD")?)?;
+    let paid_date = NaiveDate::from_ymd_opt(2026, 12, 5).context("valid date")?;
+    let description = Some(TransactionDescription::try_new("Rent")?);
+    let expected = TransactionIdempotencyPayload {
+        recorded_by: fam.owner_member_id,
+        kind: TransactionKind::Expense,
+        amount: amount.clone(),
+        destination_amount: None,
+        source_account_id: Some(source_id),
+        destination_account_id: None,
+        category_id: Some(cat_id),
+        tags: vec![],
+        description: description.clone(),
+        occurred_at: loan_payment_occurred_at(paid_date),
+    };
+    let family_id = fam.family_id;
+    let recorded_by = fam.owner_member_id;
+    let (outcome, _) = repo
+        .record(
+            family_id,
+            derive_recurring_record_idempotency_key(family_id, record_id),
+            &expected,
+            Some(source_id),
+            None,
+            Some(cat_id),
+            |ctx| {
+                Transaction::record_recurring_expense_at(
+                    RecordRecurringExpenseTxParams {
+                        family_id,
+                        recurring_payment_id: RecurringPaymentId::new_v4(),
+                        record_id,
+                        recorded_by,
+                        source_account: ctx.source_account.as_ref().ok_or(
+                            DomainError::AccountNotFound {
+                                account_id: source_id,
+                            },
+                        )?,
+                        category: ctx.category.as_ref().ok_or(DomainError::CategoryNotFound {
+                            category_id: cat_id,
+                        })?,
+                        paid_date,
+                        amount: amount.clone(),
+                        description: description.clone(),
+                    },
+                    now,
+                )
+            },
+        )
+        .await?;
     match outcome {
         RecordOutcome::Created(tx) => Ok(tx),
         RecordOutcome::Replayed(_) => anyhow::bail!("expected Created outcome"),

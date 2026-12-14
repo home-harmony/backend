@@ -3691,6 +3691,7 @@ fn loan_payment_row(recorder: MemberId, source: AccountId) -> Result<Transaction
         created_at: base_time(),
         idempotency_key: Uuid::new_v4(),
         deleted_at: None,
+        source: None,
     }))
 }
 
@@ -3712,6 +3713,7 @@ fn with_deleted_at(tx: &Transaction, deleted_at: Option<DateTime<Utc>>) -> Trans
         created_at: tx.created_at(),
         idempotency_key: tx.idempotency_key(),
         deleted_at,
+        source: tx.source(),
     })
 }
 

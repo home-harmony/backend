@@ -13,7 +13,10 @@ pub use super::transaction::AmendedPair;
 
 use super::{
     category::Category,
-    transaction::{Transaction, TransactionIdempotencyPayload},
+    transaction::{
+        Transaction, TransactionIdempotencyPayload, derive_loan_payment_idempotency_key,
+        derive_reversal_idempotency_key,
+    },
     value_objects::{CategoryKind, TransactionKind},
 };
 use crate::accounts::value_objects::AccountKind;
@@ -161,7 +164,8 @@ pub enum AmendOutcome {
     Replayed(AmendedPair),
 }
 
-/// Outcome of an idempotent [`TransactionRepository::reverse_loan_payment`] call (`LD-32`).
+/// Outcome of an idempotent [`TransactionRepository::reverse_loan_payment`] or
+/// [`TransactionRepository::reverse_by_idempotency_key`] call (`LD-32`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReverseLoanPaymentOutcome {
     /// A standalone `Reversal` transaction was persisted.
@@ -279,6 +283,34 @@ pub trait TransactionRepository: Send + Sync {
         &self,
         family_id: FamilyId,
         payment_id: LoanPaymentId,
+        build: F,
+    ) -> impl Future<Output = Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), DomainError>> + Send
+    where
+        F: Fn(&Transaction, bool) -> Result<(Transaction, Vec<DomainEvent>), DomainError>
+            + Send
+            + Sync,
+    {
+        self.reverse_by_idempotency_key(
+            family_id,
+            derive_loan_payment_idempotency_key(family_id, payment_id),
+            derive_reversal_idempotency_key(family_id, payment_id.into_inner()),
+            build,
+        )
+    }
+
+    /// Atomically creates the standalone `Reversal` row keyed `reversal_key` for the row stored
+    /// under `original_key` (loan payments `LD-32`, recurring payment records `LD-39`).
+    ///
+    /// Returns [`ReverseLoanPaymentOutcome::Replayed`] when a row with `reversal_key` already
+    /// exists, and [`ReverseLoanPaymentOutcome::OriginalNotLedgerized`] when no row has
+    /// `original_key`. Otherwise locks the original (`FOR UPDATE`), checks whether it has an
+    /// active amendment, invokes `build(original, is_already_amended)` and inserts the result
+    /// inside an OCC-retried transaction. `build` may execute more than once on OCC retry.
+    fn reverse_by_idempotency_key<F>(
+        &self,
+        family_id: FamilyId,
+        original_key: Uuid,
+        reversal_key: Uuid,
         build: F,
     ) -> impl Future<Output = Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), DomainError>> + Send
     where

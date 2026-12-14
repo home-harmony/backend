@@ -1,4 +1,5 @@
-//! Layer 2a integration & offline SQS tests for `ledger_events` (`LD-28`, `LD-29`).
+//! Layer 2a integration & offline SQS tests for `ledger_events` (`LD-28`, `LD-29`, `LD-36`,
+//! `LD-39`).
 //!
 //! Run offline unit tests:
 //! `cargo test -p ledger_service --test ledger_events_pg`
@@ -26,20 +27,27 @@ use domain::{
     events::DomainEvent,
     family::{Family, FamilyName, FamilyRepository, MemberDisplayName},
     ledger::{
-        AccountAccess, AmendOutcome, AmendedPair, LedgerEvent, ListedTransaction,
+        AccountAccess, AmendOutcome, AmendedPair, Category, CategoryKind, CategoryName,
+        CategoryRepository, CreateCategoryParams, LedgerEvent, ListedTransaction,
         MutationTargetState, RecordOutcome, RecordTransactionContext, ReverseLoanPaymentOutcome,
-        Transaction, TransactionIdempotencyPayload, TransactionListFilter, TransactionRepository,
-        derive_loan_payment_idempotency_key,
+        Transaction, TransactionIdempotencyPayload, TransactionKind, TransactionListFilter,
+        TransactionRepository, derive_loan_payment_idempotency_key,
+        derive_recurring_record_idempotency_key, derive_recurring_record_reversal_idempotency_key,
     },
+    recurring::{RecurringEvent, RecurringName},
     shared_kernel::{
         AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, LoanId, LoanPaymentId,
-        MemberId, NonNegativeMoney, PositiveMoney, Role, SignedMoney, TransactionId, UserId,
+        MemberId, NonNegativeMoney, PositiveMoney, RecurringPaymentId, RecurringPaymentRecordId,
+        Role, SignedMoney, TransactionId, UserId,
     },
 };
 use infrastructure::{
     db::{migrations::run_postgres_migrations, seed::seed_system_loan_kinds},
     events::SpyPublisher,
-    repositories::{DsqlFamilyRepository, DsqlPaymentAccountRepository, DsqlTransactionRepository},
+    repositories::{
+        DsqlCategoryRepository, DsqlFamilyRepository, DsqlPaymentAccountRepository,
+        DsqlTransactionRepository,
+    },
 };
 use ledger_service::events::{LedgerEventConsumer, handle_sqs_batch};
 
@@ -121,10 +129,11 @@ impl TransactionRepository for EmptyTxRepo {
         Ok(Vec::new())
     }
 
-    async fn reverse_loan_payment<F>(
+    async fn reverse_by_idempotency_key<F>(
         &self,
         _family_id: FamilyId,
-        _payment_id: LoanPaymentId,
+        _original_key: Uuid,
+        _reversal_key: Uuid,
         _build: F,
     ) -> Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), DomainError>
     where
@@ -220,10 +229,11 @@ impl TransactionRepository for RecordedTxRepo {
         Ok(Vec::new())
     }
 
-    async fn reverse_loan_payment<F>(
+    async fn reverse_by_idempotency_key<F>(
         &self,
         _family_id: FamilyId,
-        _payment_id: LoanPaymentId,
+        _original_key: Uuid,
+        _reversal_key: Uuid,
         _build: F,
     ) -> Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), DomainError>
     where
@@ -490,10 +500,11 @@ impl TransactionRepository for StatefulReplayTxRepo {
         Ok(Vec::new())
     }
 
-    async fn reverse_loan_payment<F>(
+    async fn reverse_by_idempotency_key<F>(
         &self,
         _: FamilyId,
-        _: LoanPaymentId,
+        _: Uuid,
+        _: Uuid,
         _: F,
     ) -> Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), DomainError>
     where
@@ -626,6 +637,295 @@ async fn ld_32_ledger_events_handles_duplicate_loan_payment_reversed_idempotentl
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p ledger_service --test ledger_events_pg -- --ignored)"]
+async fn ld_36_ledger_events_writes_one_expense_row_and_republishes_on_every_recurring_delivery()
+-> Result<()> {
+    let (_container, pool) = start_migrated_postgres().await?;
+    let tx_repo = DsqlTransactionRepository::new(pool.clone());
+    let fixture = seed_recurring_fixture(&pool, "Recurring Events Family").await?;
+    let record_id = RecurringPaymentRecordId::now_v7();
+    let event = sample_recurring_payment_recorded(&fixture, record_id)?;
+    let now = utc(2026, 12, 5, 18, 30)?;
+    let sqs = sqs_event(vec![sqs_record(
+        "recurring-delivery",
+        &eventbridge_envelope(&event),
+    )]);
+
+    let mut per_delivery = Vec::new();
+    for delivery in 0..3 {
+        let publisher = SpyPublisher::new();
+        let res = handle_sqs_batch(&tx_repo, &publisher, &sqs, now).await;
+        assert!(
+            res.batch_item_failures.is_empty(),
+            "LD-36: delivery {delivery} must be acknowledged"
+        );
+        per_delivery.push(publisher.events().await);
+    }
+
+    let key = derive_recurring_record_idempotency_key(fixture.family_id, record_id);
+    let row_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ledger_transactions \
+         WHERE family_id = $1 AND kind = 'expense' AND idempotency_key = $2",
+    )
+    .bind(fixture.family_id.into_inner())
+    .bind(key)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(row_count, 1, "LD-36: exactly 1 expense row for the record");
+    let total_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ledger_transactions WHERE family_id = $1")
+            .bind(fixture.family_id.into_inner())
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(total_rows, 1, "LD-36: no other row is written");
+
+    let mut transaction_ids = Vec::new();
+    for (delivery, events) in per_delivery.iter().enumerate() {
+        let [
+            DomainEvent::Ledger(LedgerEvent::TransactionRecorded { transaction_id, .. }),
+            DomainEvent::Ledger(LedgerEvent::RecurringPaymentLedgerized {
+                family_id,
+                recurring_payment_id,
+                record_id: ledgerized_record_id,
+                transaction_id: ledgerized_tx_id,
+                ..
+            }),
+        ] = events.as_slice()
+        else {
+            anyhow::bail!(
+                "LD-36: delivery {delivery} must publish [TransactionRecorded, \
+                 RecurringPaymentLedgerized], got {events:?}"
+            );
+        };
+        assert_eq!(*family_id, fixture.family_id);
+        assert_eq!(*recurring_payment_id, fixture.recurring_payment_id);
+        assert_eq!(*ledgerized_record_id, record_id);
+        assert_eq!(
+            transaction_id, ledgerized_tx_id,
+            "LD-36: both events of delivery {delivery} carry the row id"
+        );
+        transaction_ids.push(*transaction_id);
+    }
+    assert!(
+        transaction_ids.windows(2).all(|w| w[0] == w[1]),
+        "LD-36: every delivery carries the same transaction_id"
+    );
+    assert!(
+        per_delivery.windows(2).all(|w| w[0][0] == w[1][0]),
+        "LD-36: replayed TransactionRecorded is rebuilt from the stored row, identical to the first"
+    );
+
+    let stored = tx_repo
+        .find_by_id(fixture.family_id, transaction_ids[0])
+        .await?
+        .context("stored expense row")?;
+    assert_eq!(stored.idempotency_key(), key);
+    assert_eq!(stored.kind(), TransactionKind::Expense);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p ledger_service --test ledger_events_pg -- --ignored)"]
+async fn ld_39_ledger_events_reverses_recurring_record_once_across_duplicate_deliveries()
+-> Result<()> {
+    let (_container, pool) = start_migrated_postgres().await?;
+    let tx_repo = DsqlTransactionRepository::new(pool.clone());
+    let fixture = seed_recurring_fixture(&pool, "Recurring Reversal Family").await?;
+    let record_id = RecurringPaymentRecordId::now_v7();
+    let recorded = sample_recurring_payment_recorded(&fixture, record_id)?;
+    let rec_res = handle_sqs_batch(
+        &tx_repo,
+        &SpyPublisher::new(),
+        &sqs_event(vec![sqs_record("rec", &eventbridge_envelope(&recorded))]),
+        utc(2026, 12, 5, 18, 30)?,
+    )
+    .await;
+    assert!(rec_res.batch_item_failures.is_empty());
+
+    let reversed = sample_recurring_record_reversed(&fixture, record_id);
+    let rev_sqs = sqs_event(vec![sqs_record("rev", &eventbridge_envelope(&reversed))]);
+    let now = utc(2026, 12, 9, 8, 0)?;
+    let publisher = SpyPublisher::new();
+    for delivery in 0..2 {
+        let res = handle_sqs_batch(&tx_repo, &publisher, &rev_sqs, now).await;
+        assert!(
+            res.batch_item_failures.is_empty(),
+            "LD-39 (a): delivery {delivery} must be acknowledged"
+        );
+    }
+
+    let reversal_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ledger_transactions \
+         WHERE family_id = $1 AND kind = 'reversal' AND idempotency_key = $2",
+    )
+    .bind(fixture.family_id.into_inner())
+    .bind(derive_recurring_record_reversal_idempotency_key(
+        fixture.family_id,
+        record_id,
+    ))
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(reversal_count, 1, "LD-39 (a): exactly 1 Reversal row");
+    let all_reversals: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ledger_transactions WHERE family_id = $1 AND kind = 'reversal'",
+    )
+    .bind(fixture.family_id.into_inner())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(all_reversals, 1, "LD-39 (a): no other Reversal row");
+
+    let published = publisher.events().await;
+    let reversal_ids: Vec<TransactionId> = published
+        .iter()
+        .filter_map(|e| match e {
+            DomainEvent::Ledger(LedgerEvent::RecurringPaymentReversalLedgerized {
+                reversal_transaction_id,
+                ..
+            }) => Some(*reversal_transaction_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reversal_ids.len(),
+        2,
+        "LD-39 (a): RecurringPaymentReversalLedgerized published on both deliveries"
+    );
+    assert_eq!(
+        reversal_ids[0], reversal_ids[1],
+        "LD-39 (a): both deliveries carry the same reversal_transaction_id"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p ledger_service --test ledger_events_pg -- --ignored)"]
+async fn ld_39_ledger_events_leaves_recurring_reversal_unacknowledged_without_expense_row()
+-> Result<()> {
+    let (_container, pool) = start_migrated_postgres().await?;
+    let tx_repo = DsqlTransactionRepository::new(pool.clone());
+    let fixture = seed_recurring_fixture(&pool, "Recurring Early Reversal").await?;
+    let record_id = RecurringPaymentRecordId::now_v7();
+    let reversed = sample_recurring_record_reversed(&fixture, record_id);
+    let publisher = SpyPublisher::new();
+
+    let res = handle_sqs_batch(
+        &tx_repo,
+        &publisher,
+        &sqs_event(vec![sqs_record(
+            "early-rev",
+            &eventbridge_envelope(&reversed),
+        )]),
+        utc(2026, 12, 9, 8, 0)?,
+    )
+    .await;
+
+    let failed: Vec<&str> = res
+        .batch_item_failures
+        .iter()
+        .map(|item| item.item_identifier.as_str())
+        .collect();
+    assert_eq!(
+        failed,
+        vec!["early-rev"],
+        "LD-39 (b): the message is not acknowledged"
+    );
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ledger_transactions WHERE family_id = $1")
+            .bind(fixture.family_id.into_inner())
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(rows, 0, "LD-39 (b): no Reversal row");
+    assert!(
+        publisher.events().await.is_empty(),
+        "LD-39 (b): nothing published"
+    );
+    Ok(())
+}
+
+struct RecurringFixture {
+    family_id: FamilyId,
+    member_id: MemberId,
+    recurring_payment_id: RecurringPaymentId,
+    account_id: AccountId,
+    category_id: CategoryId,
+}
+
+/// Family `F`, active `MDL` payment account `A`, active family expense category `C`.
+async fn seed_recurring_fixture(pool: &PgPool, name: &str) -> Result<RecurringFixture> {
+    let fam_repo = DsqlFamilyRepository::new(pool.clone());
+    let acct_repo = DsqlPaymentAccountRepository::new(pool.clone());
+    let cat_repo = DsqlCategoryRepository::new(pool.clone());
+    let (family_id, owner) = seed_family(&fam_repo, name).await?;
+    let account = seed_account_in(
+        &acct_repo,
+        family_id,
+        owner,
+        "Bills",
+        CurrencyCode::try_new("MDL")?,
+    )
+    .await?;
+    let category = Category::create_custom(CreateCategoryParams {
+        family_id,
+        actor: owner,
+        name: CategoryName::try_new("Housing")?,
+        kind: CategoryKind::Expense,
+        icon: None,
+        color: None,
+    })?;
+    cat_repo.insert_new(&category).await?;
+    Ok(RecurringFixture {
+        family_id,
+        member_id: owner.member_id(),
+        recurring_payment_id: RecurringPaymentId::new_v4(),
+        account_id: account.id(),
+        category_id: category.id(),
+    })
+}
+
+fn sample_recurring_payment_recorded(
+    fixture: &RecurringFixture,
+    record_id: RecurringPaymentRecordId,
+) -> Result<DomainEvent> {
+    Ok(DomainEvent::Recurring(
+        RecurringEvent::RecurringPaymentRecorded {
+            family_id: fixture.family_id,
+            recurring_payment_id: fixture.recurring_payment_id,
+            recurring_payment_name: RecurringName::try_new("Rent")?,
+            record_id,
+            payment_account_id: fixture.account_id,
+            category_id: fixture.category_id,
+            actual_amount: PositiveMoney::new(
+                Decimal::new(125_000, 2),
+                CurrencyCode::try_new("MDL")?,
+            )?,
+            paid_date: NaiveDate::from_ymd_opt(2026, 12, 5).context("valid date")?,
+            recorded_by: fixture.member_id,
+            occurred_at: utc(2026, 12, 5, 18, 0)?,
+        },
+    ))
+}
+
+fn sample_recurring_record_reversed(
+    fixture: &RecurringFixture,
+    record_id: RecurringPaymentRecordId,
+) -> DomainEvent {
+    DomainEvent::Recurring(RecurringEvent::RecurringPaymentRecordReversed {
+        family_id: fixture.family_id,
+        recurring_payment_id: fixture.recurring_payment_id,
+        record_id,
+        reversed_by: fixture.member_id,
+        occurred_at: Utc::now().trunc_subsecs(6),
+    })
+}
+
+fn utc(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> Result<DateTime<Utc>> {
+    NaiveDate::from_ymd_opt(year, month, day)
+        .and_then(|d| d.and_hms_opt(hour, minute, 0))
+        .map(|dt| dt.and_utc())
+        .context("valid UTC timestamp")
+}
+
 async fn start_migrated_postgres() -> Result<(ContainerAsync<Postgres>, PgPool)> {
     let container = Postgres::default().with_tag("16-alpine").start().await?;
     let host = container.get_host().await?;
@@ -664,7 +964,16 @@ async fn seed_eur_account(
     owner: FamilyActor,
     name: &str,
 ) -> Result<PaymentAccount> {
-    let eur = CurrencyCode::try_new("EUR")?;
+    seed_account_in(repo, family_id, owner, name, CurrencyCode::try_new("EUR")?).await
+}
+
+async fn seed_account_in(
+    repo: &DsqlPaymentAccountRepository,
+    family_id: FamilyId,
+    owner: FamilyActor,
+    name: &str,
+    currency: CurrencyCode,
+) -> Result<PaymentAccount> {
     let (account, _) = PaymentAccount::register_at(
         RegisterAccountParams {
             family_id,
@@ -672,8 +981,8 @@ async fn seed_eur_account(
             owner_member_id: owner.member_id(),
             name: AccountName::try_new(name)?,
             kind: AccountKind::BankAccount,
-            currency: eur.clone(),
-            opening_balance: SignedMoney::zero(eur),
+            currency: currency.clone(),
+            opening_balance: SignedMoney::zero(currency),
             credit_limit: None,
             last_four: None,
             bank_name: None,

@@ -398,8 +398,9 @@ Resources:
             Path: /loans/{id}/payments/{payment_id}/reverse
             Method: POST
 
-  # ─── Recurring Payments Microservice Lambda (Sprint 6, S6-P0-2) ─────────────
-  # B0 skeleton: routes are authorized by RECURRING_ROUTE_POLICIES and answer 501 until B1–B2.
+  # ─── Recurring Payments Microservice Lambda (Sprint 6, S6-P0-2, B1) ─────────
+  # Routes are authorized by RECURRING_ROUTE_POLICIES; records publish RecurringPaymentRecorded /
+  # RecurringPaymentRecordReversed (source familyledger.recurring_service) to ledger_events.
   FamilyLedgerRecurringServiceFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -735,12 +736,22 @@ Resources:
     Type: AWS::Events::Rule
     Properties:
       Name: !Sub "familyledger-ledger-loan-payment-events-${Environment}"
-      Description: "Routes LoanPaymentRecorded and LoanPaymentReversed events to ledger_events"
+      Description: "Routes loan payment and recurring payment record events (and their reversals) to ledger_events"
       EventBusName:
         Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
+      # Each detail-type is published by exactly one service and its sweep, so the source x
+      # detail-type cross product matches nothing extra.
       EventPattern:
-        source: [familyledger.debt_planner_service, familyledger.debt_events]
-        detail-type: [LoanPaymentRecorded, LoanPaymentReversed]
+        source:
+          - familyledger.debt_planner_service
+          - familyledger.debt_events
+          - familyledger.recurring_service
+          - familyledger.recurring_events
+        detail-type:
+          - LoanPaymentRecorded
+          - LoanPaymentReversed
+          - RecurringPaymentRecorded
+          - RecurringPaymentRecordReversed
       Targets:
         - Id: LedgerEventsQueue
           Arn: !GetAtt LedgerEventsQueue.Arn
@@ -785,7 +796,7 @@ Resources:
     DependsOn: LedgerEventsQueueConsumePolicy
     Properties:
       FunctionName: !Sub "familyledger-ledger-events-${Environment}"
-      Description: "Ledgerizes LoanPaymentRecorded and LoanPaymentReversed events into immutable ledger transactions"
+      Description: "Ledgerizes loan payment and recurring payment record events (and reversals) into immutable ledger transactions"
       CodeUri: ../../target/lambda/ledger_events/
       Handler: bootstrap
       Timeout: 30
@@ -982,6 +993,169 @@ Resources:
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
       # Each failed payment is counted once (the run that marks it); no data is not an incident.
+      TreatMissingData: notBreaching
+
+  # ─── Recurring Record Choreography: recurring_events (Sprint 6 B1, RC-33, RC-34) ─
+  # Mirrors debt_events: ledger_events answers RecurringPaymentRecorded / ...RecordReversed with
+  # RecurringPaymentLedgerized / RecurringPaymentReversalLedgerized, which recurring_events stores;
+  # the 15-minute sweep republishes records still pending after 10 minutes.
+  RecurringEventsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "familyledger-recurring-events-dlq-${Environment}"
+      MessageRetentionPeriod: 1209600 # 14 days
+      SqsManagedSseEnabled: true
+
+  RecurringEventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "familyledger-recurring-events-${Environment}"
+      VisibilityTimeout: 360 # 6 x consumer timeout (60 s)
+      MessageRetentionPeriod: 345600 # 4 days
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt RecurringEventsDeadLetterQueue.Arn
+        maxReceiveCount: 5
+
+  RecurringLedgerEventsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "familyledger-recurring-ledger-events-${Environment}"
+      Description: "Routes RecurringPaymentLedgerized and RecurringPaymentReversalLedgerized events back to recurring_events"
+      EventBusName:
+        Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
+      EventPattern:
+        source: [familyledger.ledger_events]
+        detail-type: [RecurringPaymentLedgerized, RecurringPaymentReversalLedgerized]
+      Targets:
+        - Id: RecurringEventsQueue
+          Arn: !GetAtt RecurringEventsQueue.Arn
+
+  RecurringEventsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref RecurringEventsQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowRecurringLedgerEventsRule
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt RecurringEventsQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt RecurringLedgerEventsRule.Arn
+
+  RecurringEventsQueueConsumePolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub "familyledger-recurring-events-sqs-${Environment}"
+      Roles:
+        - !Sub "familyledger-service-role-${Environment}"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowRecurringEventsQueueConsume
+            Effect: Allow
+            Action:
+              - sqs:ReceiveMessage
+              - sqs:DeleteMessage
+              - sqs:GetQueueAttributes
+              - sqs:ChangeMessageVisibility
+            Resource: !GetAtt RecurringEventsQueue.Arn
+
+  FamilyLedgerRecurringEventsFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: RecurringEventsQueueConsumePolicy
+    Properties:
+      FunctionName: !Sub "familyledger-recurring-events-${Environment}"
+      Description: "Links RecurringPaymentLedgerized and RecurringPaymentReversalLedgerized transactions and runs 15-min reconciliation sweeps"
+      CodeUri: ../../target/lambda/recurring_events/
+      Handler: bootstrap
+      Timeout: 60
+      Role:
+        Fn::ImportValue: !Sub "${DataStackName}-ServiceRoleArn"
+      Environment:
+        Variables:
+          DSQL_ENDPOINT: !Sub "${DsqlClusterIdentifier}.dsql.${AWS::Region}.on.aws"
+          DSQL_USER: !Ref DsqlUser
+          EVENT_BUS_NAME:
+            Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
+      Events:
+        LedgerEvents:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt RecurringEventsQueue.Arn
+            BatchSize: 10
+            MaximumBatchingWindowInSeconds: 5
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            ScalingConfig:
+              MaximumConcurrency: 2
+        ReconciliationSweep:
+          Type: ScheduleV2
+          Properties:
+            Name: !Sub "familyledger-recurring-sweep-${Environment}"
+            Description: "Republishes pending RecurringPaymentRecorded and RecurringPaymentRecordReversed events (>= 10 min)"
+            ScheduleExpression: "rate(15 minutes)"
+            ScheduleExpressionTimezone: UTC
+            Input: '{"job":"reconciliation_sweep"}'
+            RetryPolicy:
+              MaximumRetryAttempts: 2
+
+  RecurringEventsDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "familyledger-recurring-events-dlq-${Environment}"
+      AlarmDescription: "recurring_events messages reached the DLQ; investigate recurring record linking failures"
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt RecurringEventsDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  RecurringStalePendingRecordsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "familyledger-recurring-stale-pending-records-${Environment}"
+      AlarmDescription: "One or more recurring payment records stayed pending ledgerization > 1 hour"
+      Namespace: FamilyLedger/Recurring
+      MetricName: StalePendingRecurringRecords
+      Dimensions:
+        - Name: Environment
+          Value: !Ref Environment
+      Statistic: Maximum
+      # Two 15-minute sweep runs per period, so one late run never leaves an empty period.
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      # A sweep that stops emitting (Lambda/Scheduler down) must surface as INSUFFICIENT_DATA.
+      TreatMissingData: missing
+
+  RecurringFailedRecordLedgerizationsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "familyledger-recurring-failed-ledgerizations-${Environment}"
+      AlarmDescription: "A recurring payment record exhausted its ledger republishes (ledger_failed_at set)"
+      Namespace: FamilyLedger/Recurring
+      MetricName: FailedRecurringRecordLedgerizations
+      Dimensions:
+        - Name: Environment
+          Value: !Ref Environment
+      Statistic: Sum
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      # Each failed record is counted once (the run that marks it); no data is not an incident.
       TreatMissingData: notBreaching
 
   # ─── Exchange-rate fetcher (ADR-0016 amendment 2026-12-10, FX-06) ───────────
@@ -1181,6 +1355,14 @@ Outputs:
     Value: !Ref DebtEventsQueue
   DebtEventsDeadLetterQueueUrl:
     Value: !Ref DebtEventsDeadLetterQueue
+  RecurringEventsFunctionName:
+    Value: !Ref FamilyLedgerRecurringEventsFunction
+  RecurringEventsFunctionArn:
+    Value: !GetAtt FamilyLedgerRecurringEventsFunction.Arn
+  RecurringEventsQueueUrl:
+    Value: !Ref RecurringEventsQueue
+  RecurringEventsDeadLetterQueueUrl:
+    Value: !Ref RecurringEventsDeadLetterQueue
   ExchangeRateFetcherFunctionName:
     Value: !Ref FamilyLedgerExchangeRateFetcherFunction
   ExchangeRateFetcherFunctionArn:

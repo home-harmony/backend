@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 
 use infrastructure::db::migrations::{dsql_migrator, postgres_migrator, validate_dsql_invariants};
 
-const EXPECTED_MIGRATION_COUNT: usize = 46;
+const EXPECTED_MIGRATION_COUNT: usize = 47;
 
 const EXPECTED_TABLES: [&str; 18] = [
     "family_families",
@@ -31,7 +31,7 @@ const EXPECTED_TABLES: [&str; 18] = [
     "exchange_rates",
 ];
 
-const EXPECTED_INDEXES: [(usize, &str); 28] = [
+const EXPECTED_INDEXES: [(usize, &str); 29] = [
     (18, "idx_members_family"),
     (19, "idx_accounts_family"),
     (20, "idx_balance_snapshots_account"),
@@ -60,6 +60,7 @@ const EXPECTED_INDEXES: [(usize, &str); 28] = [
     (43, "idx_loan_payments_pending_reversal"),
     (44, "idx_loans_linked_account"),
     (45, "idx_repayment_plans_family"),
+    (46, "idx_recurring_records_pending_ledger"),
 ];
 
 const BANNED_SQL_TOKENS: [&str; 7] = [
@@ -86,6 +87,7 @@ fn embedded_dsql_migrator_has_ordered_non_transactional_migrations() -> Result<(
     expected.extend(20261204000001..=20261204000004);
     expected.extend(20261209000001..=20261209000002);
     expected.extend(20261210000001..=20261210000002);
+    expected.push(20261214000001);
     assert_eq!(versions, expected);
     Ok(())
 }

@@ -19,6 +19,7 @@ use crate::accounts::events::AccountsEvent;
 use crate::debt::events::DebtEvent;
 use crate::family::events::FamilyEvent;
 use crate::ledger::events::LedgerEvent;
+use crate::recurring::events::RecurringEvent;
 use crate::shared_kernel::ids::FamilyId;
 
 /// All domain events emitted across all bounded contexts.
@@ -33,8 +34,9 @@ pub enum DomainEvent {
     Ledger(LedgerEvent),
     /// Debt & Loans (Sprint 4–5).
     Debt(DebtEvent),
-    // Sprint 6 adds `Recurring(RecurringEvent)`, `Budget(BudgetEvent)`, `Planning(PlanningEvent)`
-    // in the slices that build them.
+    /// Recurring Payments (Sprint 6 B1).
+    Recurring(RecurringEvent),
+    // Sprint 6 adds `Budget(BudgetEvent)` and `Planning(PlanningEvent)` in B3 and B5.
 }
 
 impl DomainEvent {
@@ -46,6 +48,7 @@ impl DomainEvent {
             Self::Accounts(event) => event.family_id(),
             Self::Ledger(event) => event.family_id(),
             Self::Debt(event) => event.family_id(),
+            Self::Recurring(event) => event.family_id(),
         }
     }
 
@@ -56,6 +59,7 @@ impl DomainEvent {
             Self::Accounts(event) => event.occurred_at(),
             Self::Ledger(event) => event.occurred_at(),
             Self::Debt(event) => event.occurred_at(),
+            Self::Recurring(event) => event.occurred_at(),
         }
     }
 
@@ -66,6 +70,7 @@ impl DomainEvent {
             Self::Accounts(event) => event.detail_type(),
             Self::Ledger(event) => event.detail_type(),
             Self::Debt(event) => event.detail_type(),
+            Self::Recurring(event) => event.detail_type(),
         }
     }
 }

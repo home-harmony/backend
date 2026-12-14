@@ -41,12 +41,11 @@ use domain::{
         ExchangeRateReader, FamilyCurrencyReader, LedgerError, ListedTransaction,
         MutationTargetState, RecordOutcome, RecordTransactionContext, ReverseLoanPaymentOutcome,
         Transaction, TransactionIdempotencyPayload, TransactionKind, TransactionListFilter,
-        TransactionRepository, derive_loan_payment_idempotency_key,
-        derive_reversal_idempotency_key,
+        TransactionRepository, derive_reversal_idempotency_key,
     },
     shared_kernel::{
         AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, GuestPermission, HexColor,
-        LoanPaymentId, MemberId, Role, TransactionId, Updated, UserId,
+        MemberId, Role, TransactionId, Updated, UserId,
     },
 };
 use infrastructure::events::SpyPublisher;
@@ -593,10 +592,11 @@ impl TransactionRepository for InMemoryTransactionRepo {
         Ok(events)
     }
 
-    async fn reverse_loan_payment<F>(
+    async fn reverse_by_idempotency_key<F>(
         &self,
         family_id: FamilyId,
-        payment_id: LoanPaymentId,
+        original_key: Uuid,
+        reversal_key: Uuid,
         build: F,
     ) -> Result<(ReverseLoanPaymentOutcome, Vec<DomainEvent>), DomainError>
     where
@@ -605,7 +605,6 @@ impl TransactionRepository for InMemoryTransactionRepo {
             + Sync,
     {
         self.check_fail_all()?;
-        let reversal_key = derive_reversal_idempotency_key(family_id, payment_id.into_inner());
         let mut guard = self.transactions.lock().await;
         if let Some(existing) = guard
             .iter()
@@ -614,7 +613,6 @@ impl TransactionRepository for InMemoryTransactionRepo {
         {
             return Ok((ReverseLoanPaymentOutcome::Replayed(existing), Vec::new()));
         }
-        let original_key = derive_loan_payment_idempotency_key(family_id, payment_id);
         let Some(original) = guard
             .iter()
             .find(|t| t.family_id() == family_id && t.idempotency_key() == original_key)

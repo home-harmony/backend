@@ -45,13 +45,19 @@ use crate::{
     shared_kernel::{
         authz::{FamilyActor, FamilyMemberCapability},
         currency_code::CurrencyCode,
-        ids::{AccountId, CategoryId, FamilyId, LoanPaymentId, MemberId, TransactionId},
+        ids::{
+            AccountId, CategoryId, FamilyId, GoalContributionId, LoanPaymentId, MemberId,
+            RecurringPaymentId, RecurringPaymentRecordId, TransactionId,
+        },
         money::{PositiveMoney, SignedMoney},
     },
 };
 
 const REVERSAL_IDEMPOTENCY_DOMAIN: &[u8] = b"home-harmony:reversal-idempotency:v1:";
 const LOAN_PAYMENT_IDEMPOTENCY_DOMAIN: &[u8] = b"home-harmony:loan-payment-idempotency:v1:";
+const RECURRING_RECORD_IDEMPOTENCY_DOMAIN: &[u8] = b"home-harmony:recurring-record-idempotency:v1:";
+const RECURRING_RECORD_REVERSAL_IDEMPOTENCY_DOMAIN: &[u8] =
+    b"home-harmony:recurring-record-reversal-idempotency:v1:";
 const TIMESTAMPTZ_SUBSEC_DIGITS: u16 = 6;
 const RECORD_CAPABILITIES: [FamilyMemberCapability; 2] = [
     FamilyMemberCapability::RecordOwnTransactions,
@@ -77,6 +83,8 @@ pub struct TransactionParams {
     pub created_at: DateTime<Utc>,
     pub idempotency_key: Uuid,
     pub deleted_at: Option<DateTime<Utc>>,
+    /// `source_type` / `source_id` (`LD-48`); `None` for rows of the transactions API.
+    pub source: Option<TransactionSource>,
 }
 
 /// Parameters for recording an external [`TransactionKind::Income`] inflow.
@@ -143,6 +151,24 @@ pub struct RecordLoanPaymentTxParams<'a> {
     /// What left the payer account, in its currency, for a cross-currency payment (`LD-33`
     /// (b)/(d)); `None` when the payer is in the loan's currency.
     pub source_amount: Option<PositiveMoney>,
+    pub description: Option<TransactionDescription>,
+}
+
+/// Parameters for writing the `expense` row of a recurring payment record (`LD-34`), taken from
+/// `RecurringPaymentRecorded`.
+#[derive(Debug, Clone)]
+pub struct RecordRecurringExpenseTxParams<'a> {
+    pub family_id: FamilyId,
+    pub recurring_payment_id: RecurringPaymentId,
+    pub record_id: RecurringPaymentRecordId,
+    pub recorded_by: MemberId,
+    /// The record's payment account, soft-deleted included.
+    pub source_account: &'a AccountAccess,
+    /// The record's category, soft-deleted included.
+    pub category: &'a Category,
+    pub paid_date: NaiveDate,
+    pub amount: PositiveMoney,
+    /// The item's name at record time.
     pub description: Option<TransactionDescription>,
 }
 
@@ -227,6 +253,55 @@ pub struct Transaction {
     idempotency_key: Uuid,
     /// Soft-delete timestamp. `None` means the transaction is active.
     deleted_at: Option<DateTime<Utc>>,
+    /// What wrote the row, when it was not the transactions API (`LD-48`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<TransactionSource>,
+}
+
+/// The record a ledger row was written for (`LD-48`); stored as `source_type` + `source_id`.
+/// Such a row changes only through its source's reverse (`LD-49`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", content = "id", rename_all = "snake_case")]
+pub enum TransactionSource {
+    /// A recurring payment record (`source_type = 'recurring_record'`).
+    RecurringRecord(RecurringPaymentRecordId),
+    /// A savings goal contribution (`source_type = 'goal_contribution'`).
+    GoalContribution(GoalContributionId),
+}
+
+impl TransactionSource {
+    /// Stored `source_type`.
+    #[must_use]
+    pub const fn type_str(self) -> &'static str {
+        match self {
+            Self::RecurringRecord(_) => "recurring_record",
+            Self::GoalContribution(_) => "goal_contribution",
+        }
+    }
+
+    /// Stored `source_id`.
+    #[must_use]
+    pub fn id(self) -> Uuid {
+        match self {
+            Self::RecurringRecord(id) => id.into_inner(),
+            Self::GoalContribution(id) => id.into_inner(),
+        }
+    }
+
+    /// Rebuilds the marker from `(source_type, source_id)`; `None` for an unknown type or an id
+    /// that is not UUID v7.
+    #[must_use]
+    pub fn from_stored(source_type: &str, source_id: Uuid) -> Option<Self> {
+        match source_type {
+            "recurring_record" => RecurringPaymentRecordId::try_from_uuid(source_id)
+                .ok()
+                .map(Self::RecurringRecord),
+            "goal_contribution" => GoalContributionId::try_from_uuid(source_id)
+                .ok()
+                .map(Self::GoalContribution),
+            _ => None,
+        }
+    }
 }
 
 struct RecordedSpec {
@@ -273,6 +348,7 @@ impl Transaction {
             created_at: normalize_timestamp(params.created_at),
             idempotency_key: params.idempotency_key,
             deleted_at: params.deleted_at,
+            source: params.source,
         }
     }
 
@@ -474,6 +550,88 @@ impl Transaction {
             reversed_by,
             created_at,
         );
+        Ok((reversal, vec![event]))
+    }
+
+    /// Writes the `expense` row of a recurring payment record at an explicit `now` (`LD-34`,
+    /// `LD-35`, `LD-48`): dated `paid_date` at 12:00 UTC, described with the item's name, keyed
+    /// by [`derive_recurring_record_idempotency_key`] and marked with its source.
+    pub fn record_recurring_expense_at(
+        params: RecordRecurringExpenseTxParams<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
+        ensure_account_active(params.source_account)?;
+        let category_id = validate_required_category(Some(params.category), CategoryKind::Expense)?;
+        validate_currency(&params.source_account.currency, params.amount.currency())?;
+        let created_at = normalize_timestamp(now);
+        let (mut transaction, recorded) = build_transaction_with_id(
+            TransactionId::now_v7(),
+            RecordedSpec {
+                family_id: params.family_id,
+                recorded_by: params.recorded_by,
+                kind: TransactionKind::Expense,
+                amount: params.amount,
+                destination_amount: None,
+                source_account_id: Some(params.source_account.account_id),
+                destination_account_id: None,
+                category_id: Some(category_id),
+                amendment_of_id: None,
+                tags: Vec::new(),
+                description: params.description,
+                occurred_at: loan_payment_occurred_at(params.paid_date),
+                created_at,
+                idempotency_key: derive_recurring_record_idempotency_key(
+                    params.family_id,
+                    params.record_id,
+                ),
+            },
+        );
+        transaction.source = Some(TransactionSource::RecurringRecord(params.record_id));
+        let ledgerized = DomainEvent::Ledger(LedgerEvent::RecurringPaymentLedgerized {
+            family_id: params.family_id,
+            recurring_payment_id: params.recurring_payment_id,
+            record_id: params.record_id,
+            transaction_id: transaction.id,
+            occurred_at: created_at,
+        });
+        Ok((transaction, vec![recorded, ledgerized]))
+    }
+
+    /// Writes the `Reversal` row of a reversed recurring payment record at an explicit `now`
+    /// (`LD-37`, `LD-38`): mirrors `original`, keeps its date and category, has no source and no
+    /// corrected row, and emits only `RecurringPaymentReversalLedgerized`.
+    pub fn reverse_recurring_expense_at(
+        original: &Transaction,
+        is_already_amended: bool,
+        recurring_payment_id: RecurringPaymentId,
+        record_id: RecurringPaymentRecordId,
+        reversed_by: MemberId,
+        now: DateTime<Utc>,
+    ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
+        guard_recurring_expense_reversal(original, is_already_amended, record_id)?;
+        let created_at = normalize_timestamp(now);
+        let mut reversal = build_reversal_transaction(
+            TransactionId::now_v7(),
+            original,
+            reversed_by,
+            record_id.into_inner(),
+            created_at,
+        );
+        reversal.idempotency_key =
+            derive_recurring_record_reversal_idempotency_key(original.family_id, record_id);
+        let event = DomainEvent::Ledger(LedgerEvent::RecurringPaymentReversalLedgerized {
+            family_id: original.family_id,
+            recurring_payment_id,
+            record_id,
+            reversal_transaction_id: reversal.id,
+            amendment_of_id: original.id,
+            source_account_id: reversal.source_account_id,
+            destination_account_id: reversal.destination_account_id,
+            amount: reversal.amount.clone(),
+            original_occurred_at: original.occurred_at,
+            reversed_by,
+            occurred_at: created_at,
+        });
         Ok((reversal, vec![event]))
     }
 
@@ -724,6 +882,12 @@ impl Transaction {
         self.deleted_at
     }
 
+    /// What wrote this row, when it was not the transactions API (`LD-48`).
+    #[must_use]
+    pub const fn source(&self) -> Option<TransactionSource> {
+        self.source
+    }
+
     #[must_use]
     pub fn is_deleted(&self) -> bool {
         self.deleted_at.is_some()
@@ -753,8 +917,11 @@ impl Transaction {
     fn matches_idempotency_payload(&self, candidate: &TransactionIdempotencyPayload) -> bool {
         // Loan names are mutable on `Loan`, so a sweep replay after a rename carries the new
         // `loan_name` in `description` while all immutable financial fields match (`H1`).
+        // Recurring items are renameable too: a sourced row's key is derived from its source
+        // record, so the key match already pins the record and the name may differ.
         let description_matches = (self.kind == TransactionKind::LoanPayment
             && candidate.kind == TransactionKind::LoanPayment)
+            || self.source.is_some()
             || self.description == candidate.description;
         self.recorded_by == candidate.recorded_by
             && self.kind == candidate.kind
@@ -791,6 +958,34 @@ pub fn derive_loan_payment_idempotency_key(family_id: FamilyId, payment_id: Loan
         LOAN_PAYMENT_IDEMPOTENCY_DOMAIN,
         family_id,
         payment_id.into_inner(),
+    )
+}
+
+/// The RFC 9562 UUID v8 idempotency key of the `expense` row written for a recurring payment
+/// record (`LD-34`), with its own domain separator.
+#[must_use]
+pub fn derive_recurring_record_idempotency_key(
+    family_id: FamilyId,
+    record_id: RecurringPaymentRecordId,
+) -> Uuid {
+    derive_domain_separated_key(
+        RECURRING_RECORD_IDEMPOTENCY_DOMAIN,
+        family_id,
+        record_id.into_inner(),
+    )
+}
+
+/// The RFC 9562 UUID v8 idempotency key of the `Reversal` row of a recurring payment record
+/// (`LD-37`), with its own domain separator.
+#[must_use]
+pub fn derive_recurring_record_reversal_idempotency_key(
+    family_id: FamilyId,
+    record_id: RecurringPaymentRecordId,
+) -> Uuid {
+    derive_domain_separated_key(
+        RECURRING_RECORD_REVERSAL_IDEMPOTENCY_DOMAIN,
+        family_id,
+        record_id.into_inner(),
     )
 }
 
@@ -879,6 +1074,11 @@ fn guard_mutable_target(
             return Err(DomainError::Ledger(LedgerError::CannotMutateLoanPayment));
         }
         _ => {}
+    }
+    if target.source.is_some() {
+        return Err(DomainError::Ledger(
+            LedgerError::CannotMutateSourcedTransaction,
+        ));
     }
     if target.is_deleted() {
         return Err(DomainError::Ledger(LedgerError::TransactionDeleted {
@@ -1188,6 +1388,40 @@ fn guard_loan_payment_reversal(
     Ok(())
 }
 
+/// `LD-38`: only the un-amended `expense` row written for `record_id` can be reversed this way.
+fn guard_recurring_expense_reversal(
+    original: &Transaction,
+    is_already_amended: bool,
+    record_id: RecurringPaymentRecordId,
+) -> Result<(), DomainError> {
+    if original.kind != TransactionKind::Expense {
+        return Err(DomainError::InvariantViolation {
+            message: "Only expense transactions can be reversed via reverse_recurring_expense_at"
+                .to_owned(),
+        });
+    }
+    if original.idempotency_key
+        != derive_recurring_record_idempotency_key(original.family_id, record_id)
+    {
+        return Err(DomainError::InvariantViolation {
+            message: "record_id does not match the expense transaction idempotency_key".to_owned(),
+        });
+    }
+    if original.deleted_at.is_some() {
+        return Err(DomainError::Ledger(LedgerError::TransactionDeleted {
+            transaction_id: original.id,
+        }));
+    }
+    if is_already_amended {
+        return Err(DomainError::Ledger(
+            LedgerError::TransactionAlreadyAmended {
+                transaction_id: original.id,
+            },
+        ));
+    }
+    Ok(())
+}
+
 fn build_loan_payment_reversal_ledgerized_event(
     original: &Transaction,
     reversal: &Transaction,
@@ -1267,6 +1501,8 @@ fn build_reversal_transaction(
             client_idempotency_key,
         ),
         deleted_at: None,
+        // A reversal row has no source; it is refused as every reversal is (`LD-50`).
+        source: None,
     }
 }
 
@@ -1352,6 +1588,7 @@ fn build_transaction_with_id(id: TransactionId, spec: RecordedSpec) -> (Transact
         created_at: normalize_timestamp(spec.created_at),
         idempotency_key: spec.idempotency_key,
         deleted_at: None,
+        source: None,
     };
     (transaction, event)
 }
@@ -1434,6 +1671,7 @@ mod tests {
             created_at: now,
             idempotency_key: Uuid::new_v4(),
             deleted_at: None,
+            source: None,
         })
     }
 
@@ -1616,6 +1854,7 @@ mod tests {
             created_at: now,
             idempotency_key: key,
             deleted_at: None,
+            source: None,
         });
 
         assert!(
@@ -1650,7 +1889,8 @@ mod tests {
     }
 
     #[test]
-    fn verify_idempotent_replay_allows_changed_description_only_for_loan_payments() {
+    fn verify_idempotent_replay_allows_changed_description_only_for_loan_payments_and_sourced_rows()
+    {
         let now = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
         let account_id = AccountId::new_v4();
         let recorded_by = MemberId::new_v4();
@@ -1675,6 +1915,7 @@ mod tests {
             created_at: now,
             idempotency_key: key,
             deleted_at: None,
+            source: None,
         });
         let mut renamed_payload = TransactionIdempotencyPayload {
             recorded_by,
@@ -1715,6 +1956,7 @@ mod tests {
             created_at: now,
             idempotency_key: key,
             deleted_at: None,
+            source: None,
         });
         let changed_expense = TransactionIdempotencyPayload {
             recorded_by,
@@ -1730,6 +1972,41 @@ mod tests {
         };
         assert_eq!(
             expense_tx.verify_idempotent_replay(&changed_expense),
+            Err(DomainError::IdempotencyConflict {
+                idempotency_key: key
+            })
+        );
+
+        // A recurring row replayed by the sweep after the item was renamed.
+        let sourced_tx = Transaction::reconstitute(TransactionParams {
+            id: TransactionId::now_v7(),
+            family_id: expense_tx.family_id(),
+            recorded_by,
+            kind: TransactionKind::Expense,
+            amount: expense_tx.amount().clone(),
+            destination_amount: None,
+            source_account_id: Some(account_id),
+            destination_account_id: None,
+            category_id: expense_tx.category_id(),
+            amendment_of_id: None,
+            tags: Vec::new(),
+            description: desc("Rent"),
+            occurred_at: now,
+            created_at: now,
+            idempotency_key: key,
+            deleted_at: None,
+            source: Some(TransactionSource::RecurringRecord(
+                RecurringPaymentRecordId::now_v7(),
+            )),
+        });
+        assert_eq!(
+            sourced_tx.verify_idempotent_replay(&changed_expense),
+            Ok(())
+        );
+        let mut changed_amount = changed_expense;
+        changed_amount.amount = positive(dec!(260.00), "EUR");
+        assert_eq!(
+            sourced_tx.verify_idempotent_replay(&changed_amount),
             Err(DomainError::IdempotencyConflict {
                 idempotency_key: key
             })

@@ -49,6 +49,11 @@ pub enum LedgerError {
     #[error("Cannot amend or delete a loan payment transaction")]
     CannotMutateLoanPayment,
 
+    /// Rows written for a recurring record or a goal contribution change only through their
+    /// source's reverse (`LD-49`).
+    #[error("Cannot amend or delete a transaction created from a recurring payment or goal")]
+    CannotMutateSourcedTransaction,
+
     #[error("Cash withdrawal must move from a non-cash account to a cash account")]
     InvalidCashWithdrawalAccounts,
 

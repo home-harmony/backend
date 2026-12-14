@@ -11,6 +11,9 @@ mod loan_payment_sql;
 mod loan_payment_sweep_sql;
 pub mod loan_repository;
 pub mod payment_account_repository;
+mod recurring_payment_repository;
+mod recurring_record_sql;
+mod recurring_sweep_sql;
 mod repayment_plan_repository;
 pub mod transaction_repository;
 
@@ -21,4 +24,5 @@ pub use family_repository::DsqlFamilyRepository;
 pub use loan_kind_repository::DsqlLoanKindRepository;
 pub use loan_repository::DsqlLoanRepository;
 pub use payment_account_repository::DsqlPaymentAccountRepository;
+pub use recurring_payment_repository::{DsqlLoanLinkReader, DsqlRecurringPaymentRepository};
 pub use transaction_repository::{DsqlAccountAccessReader, DsqlTransactionRepository};

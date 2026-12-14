@@ -2120,6 +2120,7 @@ async fn get_transactions_filters_and_include_audit() {
         created_at: ts(2026, 11, 10, 11, 0, 0).unwrap(),
         idempotency_key: Uuid::new_v4(),
         deleted_at: None,
+        source: None,
     });
     let tx_corrected = Transaction::reconstitute(TransactionParams {
         id: TransactionId::now_v7(),
@@ -2138,6 +2139,7 @@ async fn get_transactions_filters_and_include_audit() {
         created_at: ts(2026, 11, 10, 12, 0, 0).unwrap(),
         idempotency_key: Uuid::new_v4(),
         deleted_at: None,
+        source: None,
     });
     let tx_income = Transaction::reconstitute(TransactionParams {
         id: TransactionId::now_v7(),
@@ -2156,6 +2158,7 @@ async fn get_transactions_filters_and_include_audit() {
         created_at: ts(2026, 11, 20, 10, 0, 0).unwrap(),
         idempotency_key: Uuid::new_v4(),
         deleted_at: None,
+        source: None,
     });
     let tx_deleted = Transaction::reconstitute(TransactionParams {
         id: TransactionId::now_v7(),
@@ -2174,6 +2177,7 @@ async fn get_transactions_filters_and_include_audit() {
         created_at: ts(2026, 11, 25, 10, 0, 0).unwrap(),
         idempotency_key: Uuid::new_v4(),
         deleted_at: Some(ts(2026, 11, 26, 10, 0, 0).unwrap()),
+        source: None,
     });
     let tx_other_family = seed_expense_tx(
         TransactionId::now_v7(),
@@ -4107,6 +4111,7 @@ fn seed_row(
         created_at: occurred_at,
         idempotency_key: Uuid::new_v4(),
         deleted_at: None,
+        source: None,
     }))
 }
 
@@ -4164,6 +4169,7 @@ fn seed_expense_tx(
         created_at: occurred_at,
         idempotency_key: Uuid::new_v4(),
         deleted_at: None,
+        source: None,
     }))
 }
 
@@ -4200,6 +4206,7 @@ fn seed_transfer_tx(
         created_at: occurred_at,
         idempotency_key: Uuid::new_v4(),
         deleted_at: None,
+        source: None,
     }))
 }
 

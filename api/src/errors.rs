@@ -12,7 +12,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use domain::{
     accounts::AccountsError, debt::DebtError, errors::DomainError, family::FamilyError,
-    fx::FxError, ledger::LedgerError,
+    fx::FxError, ledger::LedgerError, recurring::RecurringError,
 };
 
 const PROBLEM_JSON_CONTENT_TYPE: &str = "application/problem+json";
@@ -135,6 +135,7 @@ fn domain_error_status_and_code(err: &DomainError) -> (StatusCode, &'static str)
         E::Ledger(e) => ledger_status_and_code(e),
         E::Debt(e) => debt_status_and_code(e),
         E::Fx(e) => fx_status_and_code(e),
+        E::Recurring(e) => recurring_status_and_code(e),
         E::InsufficientRole { .. } => (S::FORBIDDEN, "INSUFFICIENT_ROLE"),
         E::AccountNotFound { .. } => (S::NOT_FOUND, "ACCOUNT_NOT_FOUND"),
         E::CategoryNotFound { .. } => (S::NOT_FOUND, "CATEGORY_NOT_FOUND"),
@@ -208,6 +209,9 @@ fn ledger_status_and_code(err: &LedgerError) -> (StatusCode, &'static str) {
         E::InvalidDescription { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_DESCRIPTION"),
         E::CannotAmendReversal => (S::UNPROCESSABLE_ENTITY, "CANNOT_AMEND_REVERSAL"),
         E::CannotMutateLoanPayment => (S::UNPROCESSABLE_ENTITY, "CANNOT_MUTATE_LOAN_PAYMENT"),
+        E::CannotMutateSourcedTransaction => {
+            (S::UNPROCESSABLE_ENTITY, "CANNOT_MUTATE_SOURCED_TRANSACTION")
+        }
         E::InvalidCashWithdrawalAccounts => {
             (S::UNPROCESSABLE_ENTITY, "INVALID_CASH_WITHDRAWAL_ACCOUNTS")
         }
@@ -269,6 +273,32 @@ fn fx_status_and_code(err: &FxError) -> (StatusCode, &'static str) {
     match err {
         E::ExchangeRateUnavailable { .. } => (S::UNPROCESSABLE_ENTITY, "EXCHANGE_RATE_UNAVAILABLE"),
         E::InvalidExchangeRate { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_EXCHANGE_RATE"),
+    }
+}
+
+/// `RC` vocabulary: deleted items are "not found"; insurance-link errors reuse the Debt codes.
+fn recurring_status_and_code(err: &RecurringError) -> (StatusCode, &'static str) {
+    use RecurringError as E;
+    use StatusCode as S;
+    match err {
+        E::InvalidRecurringName { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_RECURRING_NAME"),
+        E::InvalidRecurringNotes { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_RECURRING_NOTES"),
+        E::InvalidRecurringSchedule { .. } => {
+            (S::UNPROCESSABLE_ENTITY, "INVALID_RECURRING_SCHEDULE")
+        }
+        E::InsuranceLinkNotAllowed { .. } => {
+            (S::UNPROCESSABLE_ENTITY, "INSURANCE_LINK_NOT_ALLOWED")
+        }
+        E::RecurringPaymentNotFound { .. } | E::RecurringPaymentDeleted { .. } => {
+            (S::NOT_FOUND, "RECURRING_PAYMENT_NOT_FOUND")
+        }
+        E::RecurringPaymentInactive { .. } => (S::CONFLICT, "RECURRING_PAYMENT_INACTIVE"),
+        E::RecordNotReversible { .. } => (S::CONFLICT, "RECURRING_RECORD_NOT_REVERSIBLE"),
+        E::InvalidPaymentDate { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_PAYMENT_DATE"),
+        E::LinkedLoanNotFound { .. } => (S::NOT_FOUND, "LOAN_NOT_FOUND"),
+        E::LinkedLoanDeleted { .. } => (S::GONE, "LOAN_DELETED"),
+        E::LinkedLoanNotActive { .. } => (S::CONFLICT, "LOAN_NOT_ACTIVE"),
+        E::LinkedLoanCurrencyMismatch { .. } => (S::UNPROCESSABLE_ENTITY, "CURRENCY_MISMATCH"),
     }
 }
 
