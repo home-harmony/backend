@@ -6,7 +6,7 @@
 - **Test seam**: `Layer 1 (Pure Domain)`
 - **Format**: `T` (Case Table)
 - **Test target**: `domain/tests/fm_family_rbac.rs`
-- **Sprint 6**: Sprint 6 rules `FM-35..43` drafted 2026-12-14 from the Phase 0 decisions; awaiting human approval.
+- **Sprint 6**: Sprint 6 rules `FM-35..43` and the Proposed Revisions drafted 2026-12-14 from the Phase 0 decisions and **approved as written by the human on 2026-12-14**; each rule turns `Approved` in the slice that adds its tests (`spec_traceability` requires a test per `Approved` rule).
 
 ---
 
@@ -74,7 +74,11 @@
 
 ## Open Questions
 
-1. **Sprint 6 Q3 (FM-42)**: should the API answer an invite or role change carrying a role-locked name (`"manage_budget"`) with `400` (JSON body rejected, as today for unknown flags) or `422 INVARIANT_VIOLATION`? The rule assumes the current serde behaviour.
+*None open.*
+
+**Decided by the human** (2026-12-14, as recommended):
+
+- **Sprint 6 Q3 (FM-42)**: an invite or role change carrying a role-locked name (`"manage_budget"`) is answered with `400` (JSON body rejected by serde), as unknown flags are today; no `422`.
 
 **Resolved or moved** (2026-12-14, review by the lead):
 
@@ -85,8 +89,8 @@
 
 ## Proposed Revisions
 
-1. **Vocabulary `Permission` / `GuestPermission` (Sprint 6, awaiting approval)**: "The 8 Guest-delegatable ledger/view capability flags (…)" → "The 10 Guest-delegatable ledger/view capability flags (`RecordOwnTransactions`, `RecordAnyTransaction`, `ViewAllTransactions`, `ViewAllAccounts`, `ManageOwnAccounts`, `ViewLoans`, `ViewBudget`, `ViewReports`, `ViewRecurring`, `ViewGoals`)". Older rules that say "all 8 flags" keep their text; they were true for the Sprint 4 set.
-2. **Vocabulary `FamilyMemberCapability` (Sprint 6, awaiting approval)**: add the role-fixed `ManageRecurring` (`Owner`/`Member`), `ManageBudget` (`Owner` only), `ManageGoals` (`Owner`/`Member`) and `ContributeToGoal` (`Owner`/`Member`/`Child`), and the Guest-delegatable `ViewRecurring` and `ViewGoals` (`FM-35..43`).
+1. **Vocabulary `Permission` / `GuestPermission` (Sprint 6, approved by the human 2026-12-14)**: "The 8 Guest-delegatable ledger/view capability flags (…)" → "The 10 Guest-delegatable ledger/view capability flags (`RecordOwnTransactions`, `RecordAnyTransaction`, `ViewAllTransactions`, `ViewAllAccounts`, `ManageOwnAccounts`, `ViewLoans`, `ViewBudget`, `ViewReports`, `ViewRecurring`, `ViewGoals`)". Older rules that say "all 8 flags" keep their text; they were true for the Sprint 4 set.
+2. **Vocabulary `FamilyMemberCapability` (Sprint 6, approved by the human 2026-12-14)**: add the role-fixed `ManageRecurring` (`Owner`/`Member`), `ManageBudget` (`Owner` only), `ManageGoals` (`Owner`/`Member`) and `ContributeToGoal` (`Owner`/`Member`/`Child`), and the Guest-delegatable `ViewRecurring` and `ViewGoals` (`FM-35..43`).
 
 ---
 

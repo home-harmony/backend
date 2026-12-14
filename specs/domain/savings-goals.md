@@ -9,7 +9,7 @@
 - **Sources**: [`sprint_6_plan.md`](../../../documentation/roadmap/sprint-6/sprint_6_plan.md) §5 `S6-P0-3` (ledger effect), `S6-P0-11` (goals model), `S6-P0-12` (permissions), all decided 2026-12-14; [`bounded-contexts.md`](../../../documentation/domain/bounded-contexts.md) §7 (`SavingsGoal`, `GoalContribution`); [`database-schema.md`](../../../documentation/architecture/database-schema.md) (`planning_savings_goals`, `goal_contributions`; migrations `20260616000016`, `20260616000017`); [ADR-0009](../../../documentation/decisions/0009-event-driven-loan-payment-ledger.md) (event-driven ledger rows, reused for contributions); [ADR-0025](../../../documentation/decisions/0025-api-contract-and-typescript-dto-conventions.md) (snake_case, money `{ amount, currency }`, `_date` = `YYYY-MM-DD`); [ADR-0005](../../../documentation/decisions/0005-decimal-precision-money.md) (`Decimal`, half-even)
 - **Slices**: Sprint 6 Goals backend (planned) `SG-01..36`
 
-> Drafted 2026-12-14 from the Sprint 6 Phase 0 decisions; awaiting human approval.
+> Drafted 2026-12-14 from the Sprint 6 Phase 0 decisions; **approved as written by the human on 2026-12-14**. Each rule stays `Draft` until the slice that adds its tests turns it `Approved`.
 >
 > Every rule is `Draft`. The Phase 0 decision each rule follows is named in its row (`S6-P0-n`); the `Origin` column uses `doc:documentation/roadmap/sprint-6/sprint_6_plan.md` because `spec_traceability` accepts only `human`, `observed`, `adr:` and `doc:` origins (Findings #1). Error codes not listed in the Sprint 6 contract are marked *proposed* and collected in Open Questions Q1.
 
@@ -39,7 +39,7 @@
 | `today` | UTC calendar date of the injected `now` | All date rules take `now` explicitly (`*_at(.., now)` methods) |
 | Ledger rights check | `domain::ledger::authorize_account_recording(actor, &AccountAccess)` (`LD-12` / `LD-21`) | Needed on the source account of a contribution, as for loan payments |
 | Capabilities | `domain::shared_kernel::FamilyMemberCapability` | `ViewGoals` (Owner, Member, Child; Guest by grant `view_goals`), `ManageGoals` (Owner, Member), `ContributeToGoal` (Owner, Member, Child — Child only from accounts they own or with no source account) (`S6-P0-12`) |
-| Events | `domain::planning::PlanningEvent` (wrapped by `DomainEvent`) | `GoalContributionRecorded { family_id, goal_id, contribution_id, source_account_id: Option, destination_account_id: Option, amount, contributed_date, recorded_by, occurred_at }`, `GoalContributionLedgerized { family_id, goal_id, contribution_id, transaction_id, occurred_at }`, `GoalContributionReversed { family_id, goal_id, contribution_id, source_account_id: Option, destination_account_id: Option, reversed_by, occurred_at }` (account ids copied from the recorded contribution, so the ledger can tell whether a row is expected, `LD-46`), `GoalContributionReversalLedgerized`. Sprint 6 has no events for goal create, update, cancel or delete, nor for reaching `achieved` |
+| Events | `domain::planning::PlanningEvent` (wrapped by `DomainEvent`) | `GoalContributionRecorded { family_id, goal_id, goal_name, contribution_id, source_account_id: Option, destination_account_id: Option, amount, contributed_date, recorded_by, occurred_at }`, `GoalContributionLedgerized { family_id, goal_id, contribution_id, transaction_id, occurred_at }`, `GoalContributionReversed { family_id, goal_id, contribution_id, source_account_id: Option, destination_account_id: Option, reversed_by, occurred_at }` (account ids copied from the recorded contribution, so the ledger can tell whether a row is expected, `LD-46`), `GoalContributionReversalLedgerized`. Sprint 6 has no events for goal create, update, cancel or delete, nor for reaching `achieved` |
 | Errors | `domain::planning::PlanningError` (wrapped by `DomainError`; no Debt error variant is used) | Contract codes: `GOAL_NOT_FOUND` 404, `GOAL_NOT_ACTIVE` 409 (`GoalNotActive { goal_id, status }`, and `InvalidGoalStatusTransition { from, to }` for a status the client may not set, `SG-09`), `GOAL_CONTRIBUTION_NOT_REVERSIBLE` 409; reused codes: `CURRENCY_MISMATCH` 422, `NON_POSITIVE_AMOUNT` 422, `INVALID_CURRENCY_CODE` 422, `INVALID_HEX_COLOR` 422, `ACCOUNT_NOT_FOUND` 404, `ACCOUNT_DELETED` 410, `SAME_ACCOUNT_TRANSFER` 422, `INVALID_PAYMENT_DATE` 422 (`InvalidContributionDate { contributed_date, earliest, latest }`), `IDEMPOTENCY_CONFLICT` 409, `INSUFFICIENT_ROLE` 403. *Proposed* (Q1): `INVALID_GOAL_NAME`, `INVALID_GOAL_ICON`, `INVALID_TARGET_DATE`, `INVALID_CONTRIBUTION_NOTE` (all 422), `GOAL_CONTRIBUTION_NOT_FOUND` 404 |
 
 **Common fixture** (used unless a rule says otherwise): family `F`, home currency `MDL`; members `O` (Owner), `M` (Member), `C` (Child), `M2` (Member); accounts `A_EUR` (owned by `M`, `EUR`), `G_EUR` (owned by `O`, `EUR`, the goal account), `C_EUR` (owned by `C`, `EUR`), `A_MDL` (owned by `M`, `MDL`); `now = 2026-12-14T10:00:00Z`. Goal `G1` "Summer trip": `target_amount = 1200.00 EUR`, `target_date = 2027-06-01`, `linked_account_id = G_EUR`, `status = in_progress`, `created_at = 2026-12-01T09:00:00Z`, no contributions.
@@ -91,17 +91,21 @@
 
 ## Open Questions
 
-1. **Q1 (`SG-02`, `SG-04`, `SG-06`, `SG-15`, `SG-20`)**: The Sprint 6 contract fixes no codes for goal name, icon, target date, note, or an unknown contribution id. Proposed: `422 INVALID_GOAL_NAME`, `422 INVALID_GOAL_ICON`, `422 INVALID_TARGET_DATE`, `422 INVALID_CONTRIBUTION_NOTE`, `404 GOAL_CONTRIBUTION_NOT_FOUND`, with matching `PlanningError` variants. Accept, or reuse existing codes (e.g. `INVALID_CATEGORY_ICON`, `INVALID_DESCRIPTION`)? (The contribution date uses the existing `INVALID_PAYMENT_DATE`, `SG-13`.)
-2. **Q2 (`SG-07`)**: On `PUT`, may a goal's `target_date` be changed to a past date, or kept past when unchanged? Drafted: a changed date must be `≥ today`; an unchanged past date is kept.
-3. **Q3 (`SG-25`)**: `progress_percent` precision and cap. Drafted: half-even 2 dp, not capped (`112.50`). Alternative: cap at `100.00`.
-4. **Q4 (`SG-08`)**: The contract sets `achieved` "after a contribution" and resets it on reversal; it does not mention a `PUT` that changes `target_amount`. Drafted: `PUT` re-evaluates `in_progress` ⇔ `achieved` so the invariant always holds.
-6. **Q6 (`SG-19`, `SG-21`)**: May contributions of a `cancelled` goal be reversed? Drafted: yes (to undo a mistake), status stays `cancelled`.
-7. **Q7 (`SG-26`)**: `pace` for a `cancelled` goal — the contract's enum has no value for it. Drafted: `null`, and `required_monthly_contribution` `null`.
-8. **Q8 (`SG-33`)**: Which contributions may a Child reverse? Drafted: the same account rule as recording (own source account or none), regardless of who recorded it.
-9. **Q9 (`SG-27`)**: Pace start date. Drafted: the goal creation date (UTC). Alternative: the first contribution's date, or the date `target_date` was last changed.
-10. **Q10 (`SG-10`)**: Deleting a goal keeps its contributions and their ledger transfers (no reversal). Should `DELETE` be refused while non-reversed ledgerized contributions exist, or reverse them?
-11. **Q11 (`SG-05`, `SG-17`)**: Changing `linked_account_id` on `PUT` after ledgerized contributions exist: allowed (only new contributions use the new account), refused, or only from `None`? Drafted: allowed.
-12. **Q12 (`SG-22`)**: Replay is answered before the goal-status check (a replay after cancel returns `200`). Confirm the order (loan payments do the same).
+*None open.*
+
+**Decided by the human** (2026-12-14, all kept as drafted):
+
+- **Q1 (error codes)**: `422 INVALID_GOAL_NAME`, `422 INVALID_GOAL_ICON`, `422 INVALID_TARGET_DATE`, `422 INVALID_CONTRIBUTION_NOTE`, `404 GOAL_CONTRIBUTION_NOT_FOUND`, with matching `PlanningError` variants (`SG-02`, `SG-04`, `SG-06`, `SG-15`, `SG-20`).
+- **Q2 (past target date)**: a changed `target_date` must be `≥ today`; an unchanged past date is kept (`SG-07`).
+- **Q3 (progress)**: half-even 2 dp, not capped (`SG-25`).
+- **Q4 (target change)**: `PUT` re-evaluates `in_progress` ⇔ `achieved` (`SG-08`).
+- **Q6 (cancelled goal)**: its contributions may be reversed; status stays `cancelled` (`SG-19`, `SG-21`).
+- **Q7 (pace when cancelled)**: `pace` and `required_monthly_contribution` are `null` (`SG-26`).
+- **Q8 (Child reversal)**: same account rule as recording, whoever recorded it (`SG-33`).
+- **Q9 (pace start)**: the goal's creation date (UTC) (`SG-27`).
+- **Q10 (delete)**: contributions and their ledger transfers are kept, as a deleted loan keeps its payments (`SG-10`).
+- **Q11 (goal account change)**: allowed; only new contributions use the new account, each contribution keeps its own `destination_account_id` (`SG-05`, `SG-17`).
+- **Q12 (replay order)**: replay is answered before the status check, as loan payments (`SG-22`).
 
 **Resolved** (2026-12-14, review by the lead):
 
