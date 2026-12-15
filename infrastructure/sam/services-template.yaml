@@ -21,6 +21,13 @@ Parameters:
     ConstraintDescription: Non-admin IAM-mapped DSQL role name (lowercase letters, digits, underscore; must not be 'admin')
     Description: IAM-mapped non-admin Aurora DSQL role used by the runtime Lambda (reserve 'admin' for migrate_runner)
 
+  DsqlFxUser:
+    Type: String
+    Default: familyledger_fx_writer
+    AllowedPattern: "^(?!admin$)[a-z][a-z0-9_]{0,62}$"
+    ConstraintDescription: Non-admin IAM-mapped DSQL role for exchange_rate_fetcher
+    Description: Dedicated least-privilege Aurora DSQL role for exchange_rate_fetcher (exchange_rates SELECT/INSERT only)
+
   CoreStackName:
     Type: String
     Default: familyledger-core-dev
@@ -628,14 +635,14 @@ Resources:
               ArnEquals:
                 aws:SourceArn: !GetAtt SnapshotLedgerEventsRule.Arn
 
-  # The worker reuses the shared service role (already IAM-mapped to DSQL_USER in Aurora DSQL),
-  # so it only needs SQS consume rights added here.
+  # The worker uses WorkerRole (IAM-mapped to DSQL_USER in Aurora DSQL),
+  # isolating SQS consume rights away from the HTTP service role.
   SnapshotWorkerQueueConsumePolicy:
     Type: AWS::IAM::Policy
     Properties:
       PolicyName: !Sub "familyledger-snapshot-worker-sqs-${Environment}"
       Roles:
-        - !Sub "familyledger-service-role-${Environment}"
+        - !Sub "familyledger-worker-role-${Environment}"
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -658,7 +665,7 @@ Resources:
       Handler: bootstrap
       Timeout: 120
       Role:
-        Fn::ImportValue: !Sub "${DataStackName}-ServiceRoleArn"
+        Fn::ImportValue: !Sub "${DataStackName}-WorkerRoleArn"
       Environment:
         Variables:
           DSQL_ENDPOINT: !Sub "${DsqlClusterIdentifier}.dsql.${AWS::Region}.on.aws"
@@ -778,7 +785,7 @@ Resources:
     Properties:
       PolicyName: !Sub "familyledger-ledger-events-sqs-${Environment}"
       Roles:
-        - !Sub "familyledger-service-role-${Environment}"
+        - !Sub "familyledger-worker-role-${Environment}"
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -801,7 +808,7 @@ Resources:
       Handler: bootstrap
       Timeout: 30
       Role:
-        Fn::ImportValue: !Sub "${DataStackName}-ServiceRoleArn"
+        Fn::ImportValue: !Sub "${DataStackName}-WorkerRoleArn"
       Environment:
         Variables:
           DSQL_ENDPOINT: !Sub "${DsqlClusterIdentifier}.dsql.${AWS::Region}.on.aws"
@@ -890,7 +897,7 @@ Resources:
     Properties:
       PolicyName: !Sub "familyledger-debt-events-sqs-${Environment}"
       Roles:
-        - !Sub "familyledger-service-role-${Environment}"
+        - !Sub "familyledger-worker-role-${Environment}"
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -913,7 +920,7 @@ Resources:
       Handler: bootstrap
       Timeout: 60
       Role:
-        Fn::ImportValue: !Sub "${DataStackName}-ServiceRoleArn"
+        Fn::ImportValue: !Sub "${DataStackName}-WorkerRoleArn"
       Environment:
         Variables:
           DSQL_ENDPOINT: !Sub "${DsqlClusterIdentifier}.dsql.${AWS::Region}.on.aws"
@@ -1053,7 +1060,7 @@ Resources:
     Properties:
       PolicyName: !Sub "familyledger-recurring-events-sqs-${Environment}"
       Roles:
-        - !Sub "familyledger-service-role-${Environment}"
+        - !Sub "familyledger-worker-role-${Environment}"
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -1076,7 +1083,7 @@ Resources:
       Handler: bootstrap
       Timeout: 60
       Role:
-        Fn::ImportValue: !Sub "${DataStackName}-ServiceRoleArn"
+        Fn::ImportValue: !Sub "${DataStackName}-WorkerRoleArn"
       Environment:
         Variables:
           DSQL_ENDPOINT: !Sub "${DsqlClusterIdentifier}.dsql.${AWS::Region}.on.aws"
@@ -1187,14 +1194,16 @@ Resources:
             Condition:
               StringEquals:
                 aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/familyledger-exchange-rate-fetch-${Environment}"
 
-  # Shared service role (IAM-mapped to DSQL_USER): add the right to dead-letter failed invocations.
+  # Dedicated FX fetcher role (IAM-mapped to DsqlFxUser): only needs DLQ SendMessage added here.
   ExchangeRateFetcherDlqSendPolicy:
     Type: AWS::IAM::Policy
     Properties:
       PolicyName: !Sub "familyledger-exchange-rate-fetcher-dlq-${Environment}"
       Roles:
-        - !Sub "familyledger-service-role-${Environment}"
+        - !Sub "familyledger-fx-fetcher-role-${Environment}"
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -1213,11 +1222,11 @@ Resources:
       Handler: bootstrap
       Timeout: 60
       Role:
-        Fn::ImportValue: !Sub "${DataStackName}-ServiceRoleArn"
+        Fn::ImportValue: !Sub "${DataStackName}-FxFetcherRoleArn"
       Environment:
         Variables:
           DSQL_ENDPOINT: !Sub "${DsqlClusterIdentifier}.dsql.${AWS::Region}.on.aws"
-          DSQL_USER: !Ref DsqlUser
+          DSQL_USER: !Ref DsqlFxUser
           ENVIRONMENT: !Ref Environment
           # Optional overrides (defaults: https://www.bnm.md, https://api.frankfurter.app)
           EXCHANGE_RATE_BNM_BASE_URL: ""
@@ -1297,6 +1306,79 @@ Resources:
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
+
+  # ─── Lambda Log Groups (explicit retention; cleaned up cleanly on teardown) ──
+  FamilyServiceLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/familyledger-family-service-${Environment}"
+      RetentionInDays: !If [IsDev, 14, 90]
+
+  AccountsServiceLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/familyledger-accounts-service-${Environment}"
+      RetentionInDays: !If [IsDev, 14, 90]
+
+  LedgerServiceLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/familyledger-ledger-service-${Environment}"
+      RetentionInDays: !If [IsDev, 14, 90]
+
+  DebtPlannerServiceLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/familyledger-debt-planner-service-${Environment}"
+      RetentionInDays: !If [IsDev, 14, 90]
+
+  RecurringServiceLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/familyledger-recurring-service-${Environment}"
+      RetentionInDays: !If [IsDev, 14, 90]
+
+  BudgetServiceLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/familyledger-budget-service-${Environment}"
+      RetentionInDays: !If [IsDev, 14, 90]
+
+  PlanningServiceLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/familyledger-planning-service-${Environment}"
+      RetentionInDays: !If [IsDev, 14, 90]
+
+  SnapshotWorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/familyledger-snapshot-worker-${Environment}"
+      RetentionInDays: !If [IsDev, 14, 90]
+
+  LedgerEventsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/familyledger-ledger-events-${Environment}"
+      RetentionInDays: !If [IsDev, 14, 90]
+
+  DebtEventsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/familyledger-debt-events-${Environment}"
+      RetentionInDays: !If [IsDev, 14, 90]
+
+  RecurringEventsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/familyledger-recurring-events-${Environment}"
+      RetentionInDays: !If [IsDev, 14, 90]
+
+  ExchangeRateFetcherLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/familyledger-exchange-rate-fetcher-${Environment}"
+      RetentionInDays: !If [IsDev, 14, 90]
 
 Outputs:
   ApiGatewayUrl:

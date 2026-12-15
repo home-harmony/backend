@@ -14,6 +14,9 @@ Parameters:
     Type: String
     Description: Aurora DSQL Cluster Identifier (e.g. exampleclusterid1234567890)
 
+Conditions:
+  IsDev: !Equals [!Ref Environment, dev]
+
 Resources:
   # ─── Custom EventBridge Event Bus ───────────────────────────────────────────
   FamilyLedgerEventBus:
@@ -21,7 +24,7 @@ Resources:
     Properties:
       Name: !Sub "familyledger-events-${Environment}"
 
-  # ─── IAM Role for Rust Microservices (DSQL + EventBridge) ───────────────────
+  # ─── IAM Role for HTTP Microservices (DSQL + EventBridge Publish) ───────────
   FamilyLedgerServiceRole:
     Type: AWS::IAM::Role
     Properties:
@@ -57,6 +60,68 @@ Resources:
                 Resource:
                   - !GetAtt FamilyLedgerEventBus.Arn
 
+  # ─── IAM Role for Async/SQS Workers (DSQL + EventBridge Publish + SQS) ─────
+  FamilyLedgerWorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "familyledger-worker-role-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: AuroraDSQLAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: "AllowDSQLDbConnect"
+                Effect: Allow
+                Action:
+                  - dsql:DbConnect
+                Resource:
+                  - !Sub "arn:aws:dsql:${AWS::Region}:${AWS::AccountId}:cluster/${DsqlClusterIdentifier}"
+        - PolicyName: EventBridgePublishAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: "AllowEventBusPutEvents"
+                Effect: Allow
+                Action:
+                  - events:PutEvents
+                Resource:
+                  - !GetAtt FamilyLedgerEventBus.Arn
+
+  # ─── IAM Role for Exchange-Rate Fetcher (DSQL DbConnect Only) ────────────────
+  FamilyLedgerFxFetcherRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "familyledger-fx-fetcher-role-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: AuroraDSQLAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: "AllowDSQLDbConnect"
+                Effect: Allow
+                Action:
+                  - dsql:DbConnect
+                Resource:
+                  - !Sub "arn:aws:dsql:${AWS::Region}:${AWS::AccountId}:cluster/${DsqlClusterIdentifier}"
+
   # ─── IAM Role for Migration Runner Lambda ────────────────────────────────────
   FamilyLedgerMigrationRunnerRole:
     Type: AWS::IAM::Role
@@ -85,6 +150,12 @@ Resources:
                   - !Sub "arn:aws:dsql:${AWS::Region}:${AWS::AccountId}:cluster/${DsqlClusterIdentifier}"
 
   # ─── Migration Runner Lambda ─────────────────────────────────────────────────
+  FamilyLedgerMigrateRunnerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/familyledger-migrate-${Environment}"
+      RetentionInDays: !If [IsDev, 14, 90]
+
   FamilyLedgerMigrateRunnerFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -117,6 +188,14 @@ Outputs:
     Value: !GetAtt FamilyLedgerServiceRole.Arn
     Export:
       Name: !Sub "${AWS::StackName}-ServiceRoleArn"
+  WorkerRoleArn:
+    Value: !GetAtt FamilyLedgerWorkerRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-WorkerRoleArn"
+  FxFetcherRoleArn:
+    Value: !GetAtt FamilyLedgerFxFetcherRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-FxFetcherRoleArn"
   MigrationRunnerRoleArn:
     Value: !GetAtt FamilyLedgerMigrationRunnerRole.Arn
     Export:

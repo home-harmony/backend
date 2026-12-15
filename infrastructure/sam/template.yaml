@@ -13,35 +13,48 @@ Parameters:
   CognitoCallbackUrl:
     Type: String
     Default: http://localhost:4200/auth/callback
-    AllowedPattern: "^(https://.+|http://localhost:4200/.*)$"
-    Description: URL that Cognito redirects to after login (HTTPS required outside local dev).
+    AllowedPattern: "^(https://[a-zA-Z0-9.-]+(/[a-zA-Z0-9._/-]*)?|http://localhost:4200/auth/(callback|logout))$"
+    Description: URL that Cognito redirects to after login (HTTPS required outside dev).
 
   CognitoLogoutUrl:
     Type: String
     Default: http://localhost:4200/auth/logout
-    AllowedPattern: "^(https://.+|http://localhost:4200/.*)$"
-    Description: URL that Cognito redirects to after logout (HTTPS required outside local dev).
+    AllowedPattern: "^(https://[a-zA-Z0-9.-]+(/[a-zA-Z0-9._/-]*)?|http://localhost:4200/auth/(callback|logout))$"
+    Description: URL that Cognito redirects to after logout (HTTPS required outside dev).
 
   GoogleClientId:
     Type: String
     Default: ""
-    Description: Optional Google OAuth 2.0 Web Client ID for Cognito federation (leave empty to disable Google IdP).
-
-  GoogleClientSecret:
-    Type: String
-    NoEcho: true
-    Default: ""
-    Description: Optional Google OAuth 2.0 Web Client Secret (never commit to git or samconfig).
+    Description: Optional Google OAuth 2.0 Web Client ID for Cognito federation (reads client_secret from Secrets Manager familyledger/{env}/google-oauth).
 
   CognitoAdvancedSecurityMode:
     Type: String
-    Default: AUDIT
-    AllowedValues: [OFF, AUDIT, ENFORCED]
-    Description: Cognito threat protection mode (AUDIT in dev; ENFORCED recommended for prod).
+    Default: ""
+    AllowedValues: ["", OFF, AUDIT, ENFORCED]
+    Description: Optional override for Cognito threat protection mode (defaults to AUDIT in dev, ENFORCED in staging/prod).
+
+Rules:
+  DisallowLocalhostCallbacksOutsideDev:
+    RuleCondition: !Not [!Equals [!Ref Environment, dev]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref CognitoCallbackUrl, "http://localhost:4200/auth/callback"]]
+        AssertDescription: CognitoCallbackUrl must use HTTPS outside dev.
+      - Assert: !Not [!Equals [!Ref CognitoCallbackUrl, "http://localhost:4200/auth/logout"]]
+        AssertDescription: CognitoCallbackUrl must use HTTPS outside dev.
+      - Assert: !Not [!Equals [!Ref CognitoLogoutUrl, "http://localhost:4200/auth/callback"]]
+        AssertDescription: CognitoLogoutUrl must use HTTPS outside dev.
+      - Assert: !Not [!Equals [!Ref CognitoLogoutUrl, "http://localhost:4200/auth/logout"]]
+        AssertDescription: CognitoLogoutUrl must use HTTPS outside dev.
 
 Conditions:
   IsDev: !Equals [!Ref Environment, dev]
+  IsStaging: !Equals [!Ref Environment, staging]
+  IsProd: !Equals [!Ref Environment, prod]
   HasGoogleIdp: !Not [!Equals [!Ref GoogleClientId, ""]]
+  HasGoogleIdpDev: !And [!Condition HasGoogleIdp, !Condition IsDev]
+  HasGoogleIdpStaging: !And [!Condition HasGoogleIdp, !Condition IsStaging]
+  HasGoogleIdpProd: !And [!Condition HasGoogleIdp, !Condition IsProd]
+  HasExplicitAdvancedSecurityMode: !Not [!Equals [!Ref CognitoAdvancedSecurityMode, ""]]
 
 Resources:
   # ─── Cognito PreSignUp Safe Account-Linking Lambda ──────────────────────────
@@ -75,6 +88,12 @@ Resources:
                   StringEquals:
                     "aws:ResourceTag/Project": "FamilyLedger"
                     "aws:ResourceTag/Environment": !Ref Environment
+
+  CognitoPreSignUpLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/familyledger-cognito-pre-signup-${Environment}"
+      RetentionInDays: !If [IsDev, 14, 90]
 
   CognitoPreSignUpFunction:
     Type: AWS::Serverless::Function
@@ -126,24 +145,59 @@ Resources:
         EmailSubject: "Your FamilyLedger verification code"
         EmailMessage: "Your verification code is {####}"
       UserPoolAddOns:
-        AdvancedSecurityMode: !Ref CognitoAdvancedSecurityMode
+        AdvancedSecurityMode: !If
+          - HasExplicitAdvancedSecurityMode
+          - !Ref CognitoAdvancedSecurityMode
+          - !If [IsDev, AUDIT, ENFORCED]
       LambdaConfig:
         PreSignUp: !GetAtt CognitoPreSignUpFunction.Arn
       UserPoolTags:
         Environment: !Ref Environment
         Project: FamilyLedger
 
-  # ─── Google OIDC Identity Provider (Optional) ───────────────────────────────
-  FamilyLedgerGoogleIdp:
+  # ─── Google OIDC Identity Provider (Optional, Secrets Manager) ──────────────
+  FamilyLedgerGoogleIdpDev:
     Type: AWS::Cognito::UserPoolIdentityProvider
-    Condition: HasGoogleIdp
+    Condition: HasGoogleIdpDev
     Properties:
       UserPoolId: !Ref FamilyLedgerUserPool
       ProviderName: Google
       ProviderType: Google
       ProviderDetails:
         client_id: !Ref GoogleClientId
-        client_secret: !Ref GoogleClientSecret
+        client_secret: '{{resolve:secretsmanager:familyledger/dev/google-oauth:SecretString:client_secret}}'
+        authorize_scopes: "openid email profile"
+      AttributeMapping:
+        email: email
+        email_verified: email_verified
+        name: name
+
+  FamilyLedgerGoogleIdpStaging:
+    Type: AWS::Cognito::UserPoolIdentityProvider
+    Condition: HasGoogleIdpStaging
+    Properties:
+      UserPoolId: !Ref FamilyLedgerUserPool
+      ProviderName: Google
+      ProviderType: Google
+      ProviderDetails:
+        client_id: !Ref GoogleClientId
+        client_secret: '{{resolve:secretsmanager:familyledger/staging/google-oauth:SecretString:client_secret}}'
+        authorize_scopes: "openid email profile"
+      AttributeMapping:
+        email: email
+        email_verified: email_verified
+        name: name
+
+  FamilyLedgerGoogleIdpProd:
+    Type: AWS::Cognito::UserPoolIdentityProvider
+    Condition: HasGoogleIdpProd
+    Properties:
+      UserPoolId: !Ref FamilyLedgerUserPool
+      ProviderName: Google
+      ProviderType: Google
+      ProviderDetails:
+        client_id: !Ref GoogleClientId
+        client_secret: '{{resolve:secretsmanager:familyledger/prod/google-oauth:SecretString:client_secret}}'
         authorize_scopes: "openid email profile"
       AttributeMapping:
         email: email
@@ -158,11 +212,20 @@ Resources:
       UserPoolId: !Ref FamilyLedgerUserPool
       GenerateSecret: false
       SupportedIdentityProviders: !If
-        - HasGoogleIdp
-        - [COGNITO, !Ref FamilyLedgerGoogleIdp]
-        - [COGNITO]
+        - HasGoogleIdpDev
+        - [COGNITO, !Ref FamilyLedgerGoogleIdpDev]
+        - !If
+          - HasGoogleIdpStaging
+          - [COGNITO, !Ref FamilyLedgerGoogleIdpStaging]
+          - !If
+            - HasGoogleIdpProd
+            - [COGNITO, !Ref FamilyLedgerGoogleIdpProd]
+            - [COGNITO]
       PreventUserExistenceErrors: ENABLED
       EnableTokenRevocation: true
+      RefreshTokenRotation:
+        Feature: ENABLED
+        RetryGracePeriodSeconds: 10
       AllowedOAuthFlows: [code]
       AllowedOAuthFlowsUserPoolClient: true
       AllowedOAuthScopes: [openid, email, profile]
@@ -231,7 +294,7 @@ Resources:
             # CSP allows "*" only as the leftmost host label; a mid-host wildcard such as
             # "*.execute-api.*.amazonaws.com" is ignored by browsers, so the region is named.
             # API Gateway (services stack) and Cognito (this stack) live in the same region.
-            ContentSecurityPolicy: !Sub "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://*.execute-api.${AWS::Region}.amazonaws.com https://cognito-idp.${AWS::Region}.amazonaws.com https://*.auth.${AWS::Region}.amazoncognito.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+            ContentSecurityPolicy: !Sub "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://*.execute-api.${AWS::Region}.amazonaws.com https://cognito-idp.${AWS::Region}.amazonaws.com https://familyledger-${Environment}-${AWS::AccountId}.auth.${AWS::Region}.amazoncognito.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
             Override: true
           ContentTypeOptions:
             Override: true
@@ -258,6 +321,16 @@ Resources:
             Condition:
               StringEquals:
                 AWS:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${FamilyLedgerCdn}"
+          - Sid: "DenyInsecureTransport"
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt FamilyLedgerSpaBucket.Arn
+              - !Sub "${FamilyLedgerSpaBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
 
   # ─── CloudFront Distribution ────────────────────────────────────────────────
   FamilyLedgerCdn:

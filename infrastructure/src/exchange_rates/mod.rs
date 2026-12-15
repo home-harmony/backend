@@ -25,6 +25,10 @@ pub const DEFAULT_FRANKFURTER_BASE_URL: &str = "https://api.frankfurter.app";
 
 /// Per-request timeout; the fetcher Lambda must finish well inside its own timeout.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum allowed response payload size (`1 MiB`) when fetching daily FX rates.
+pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Maximum HTTP redirect hops permitted per fetch.
+const MAX_REDIRECTS: usize = 3;
 
 /// Why a provider produced no rates. Nothing from a failed fetch is stored (all-or-nothing).
 #[derive(Debug, thiserror::Error)]
@@ -55,10 +59,11 @@ pub trait ExchangeRateProvider: Send + Sync {
     ) -> impl Future<Output = Result<Vec<ExchangeRate>, ProviderError>> + Send;
 }
 
-/// Shared HTTP client for providers (rustls, request timeout, no default headers).
+/// Shared HTTP client for providers (rustls, timeout, bounded redirects, no HTTPS downgrade).
 pub fn http_client() -> Result<reqwest::Client, ProviderError> {
     reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::custom(redirect_policy))
         .user_agent("familyledger-exchange-rate-fetcher")
         .build()
         .map_err(|err| ProviderError::Http {
@@ -67,13 +72,24 @@ pub fn http_client() -> Result<reqwest::Client, ProviderError> {
         })
 }
 
-/// GETs `url` and returns the body text, mapping transport and status failures.
+fn redirect_policy(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action {
+    if attempt.previous().len() >= MAX_REDIRECTS {
+        return attempt.error("too many redirects");
+    }
+    let from_https = attempt.previous().iter().any(|u| u.scheme() == "https");
+    if from_https && attempt.url().scheme() != "https" {
+        return attempt.error("HTTPS downgrade redirect blocked");
+    }
+    attempt.follow()
+}
+
+/// GETs `url` and returns the body text capped at [`MAX_RESPONSE_BYTES`].
 async fn get_text(
     client: &reqwest::Client,
     provider: &'static str,
     url: &str,
 ) -> Result<String, ProviderError> {
-    let response = client
+    let mut response = client
         .get(url)
         .send()
         .await
@@ -88,8 +104,94 @@ async fn get_text(
             status: status.as_u16(),
         });
     }
-    response.text().await.map_err(|err| ProviderError::Http {
+    read_capped_utf8(&mut response, provider).await
+}
+
+async fn read_capped_utf8(
+    response: &mut reqwest::Response,
+    provider: &'static str,
+) -> Result<String, ProviderError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|err| ProviderError::Http {
         provider,
         message: err.to_string(),
+    })? {
+        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(ProviderError::Http {
+                provider,
+                message: format!("response body exceeded {MAX_RESPONSE_BYTES} bytes"),
+            });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|err| ProviderError::Parse {
+        provider,
+        message: format!("invalid UTF-8 response: {err}"),
     })
+}
+
+// ─── Tests ────────────────────────────────────────────────────────────────────
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    async fn spawn_one_shot_server(response: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket.write_all(&response).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn get_text_rejects_oversized_response_body() {
+        let client = http_client().unwrap();
+        let big = vec![b'A'; MAX_RESPONSE_BYTES + 64];
+        let mut raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            big.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(&big);
+        let url = spawn_one_shot_server(raw).await;
+
+        let err = get_text(&client, "test", &url).await.unwrap_err();
+        assert!(
+            matches!(err, ProviderError::Http { ref message, .. } if message.contains("exceeded")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_client_rejects_more_than_max_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..=MAX_REDIRECTS {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{addr}/loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+        let client = http_client().unwrap();
+        let err = get_text(&client, "test", &format!("http://{addr}/start"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ProviderError::Http { .. }),
+            "unexpected error: {err:?}"
+        );
+    }
 }

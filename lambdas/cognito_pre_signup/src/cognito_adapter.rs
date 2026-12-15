@@ -7,7 +7,8 @@ use aws_sdk_cognitoidentityprovider::{
 use domain::family::Email;
 
 use crate::policy::{
-    CognitoIdentityAdmin, ExistingCognitoUser, PreSignUpError, google_provider_name,
+    CognitoIdentityAdmin, CognitoUserStatus, ExistingCognitoUser, PreSignUpError,
+    google_provider_name,
 };
 
 /// AWS SDK implementation of [`CognitoIdentityAdmin`].
@@ -30,7 +31,8 @@ impl CognitoIdentityAdmin for AwsCognitoIdentityAdmin {
         user_pool_id: &str,
         email: &Email,
     ) -> Result<Vec<ExistingCognitoUser>, PreSignUpError> {
-        let filter = format!("email = \"{}\"", email.as_str());
+        let escaped = email.as_str().replace('\\', "\\\\").replace('"', "\\\"");
+        let filter = format!("email = \"{escaped}\"");
         let resp = self
             .client
             .list_users()
@@ -40,6 +42,12 @@ impl CognitoIdentityAdmin for AwsCognitoIdentityAdmin {
             .send()
             .await
             .map_err(|e| PreSignUpError::Upstream(e.to_string()))?;
+
+        if resp.pagination_token().is_some() {
+            return Err(PreSignUpError::Upstream(
+                "Cognito list_users returned paginated results; refusing partial lookup".to_owned(),
+            ));
+        }
 
         Ok(resp.users().iter().filter_map(map_user_type).collect())
     }
@@ -89,9 +97,7 @@ impl CognitoIdentityAdmin for AwsCognitoIdentityAdmin {
 
 fn map_user_type(user: &UserType) -> Option<ExistingCognitoUser> {
     let username = user.username()?.to_owned();
-    let status = user.user_status();
-    let is_confirmed = matches!(status, Some(UserStatusType::Confirmed));
-    let is_external_provider = matches!(status, Some(UserStatusType::ExternalProvider));
+    let status = map_user_status(user.user_status());
     let email_verified = user
         .attributes()
         .iter()
@@ -102,11 +108,23 @@ fn map_user_type(user: &UserType) -> Option<ExistingCognitoUser> {
 
     Some(ExistingCognitoUser {
         username,
-        is_confirmed,
-        is_external_provider,
+        status,
         email_verified,
         linked_google_subjects,
     })
+}
+
+fn map_user_status(status: Option<&UserStatusType>) -> CognitoUserStatus {
+    match status {
+        Some(UserStatusType::Unconfirmed) => CognitoUserStatus::Unconfirmed,
+        Some(UserStatusType::Confirmed) => CognitoUserStatus::Confirmed,
+        Some(UserStatusType::ExternalProvider) => CognitoUserStatus::ExternalProvider,
+        Some(UserStatusType::ForceChangePassword) => CognitoUserStatus::ForceChangePassword,
+        Some(UserStatusType::ResetRequired) => CognitoUserStatus::ResetRequired,
+        Some(UserStatusType::Compromised) => CognitoUserStatus::Compromised,
+        Some(UserStatusType::Archived) => CognitoUserStatus::Archived,
+        _ => CognitoUserStatus::Other,
+    }
 }
 
 fn extract_google_subjects(user: &UserType) -> Vec<String> {

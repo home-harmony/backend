@@ -33,12 +33,39 @@ pub struct PreSignUpDecision {
     pub auto_verify_phone: bool,
 }
 
+/// Cognito user lifecycle status projected for `PreSignUp` safety decisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CognitoUserStatus {
+    Unconfirmed,
+    Confirmed,
+    ExternalProvider,
+    ForceChangePassword,
+    ResetRequired,
+    Compromised,
+    Archived,
+    Other,
+}
+
+impl CognitoUserStatus {
+    /// Returns true when the account must go through recovery/reset rather than auto-deletion or linking.
+    #[must_use]
+    pub const fn requires_recovery(self) -> bool {
+        matches!(
+            self,
+            Self::ForceChangePassword
+                | Self::ResetRequired
+                | Self::Compromised
+                | Self::Archived
+                | Self::Other
+        )
+    }
+}
+
 /// Minimal Cognito user projection used by [`evaluate_pre_signup`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExistingCognitoUser {
     pub username: String,
-    pub is_confirmed: bool,
-    pub is_external_provider: bool,
+    pub status: CognitoUserStatus,
     pub email_verified: bool,
     pub linked_google_subjects: Vec<String>,
 }
@@ -57,6 +84,9 @@ pub enum PreSignUpError {
 
     #[error("An account with this email already exists; sign in with your linked provider")]
     AccountAlreadyExistsWithProvider,
+
+    #[error("Account requires recovery before external provider linking")]
+    AccountRequiresRecovery,
 
     #[error("Cognito identity administration error: {0}")]
     Upstream(String),
@@ -113,7 +143,7 @@ async fn handle_native_signup<A: CognitoIdentityAdmin>(
 
     let conflict = existing
         .iter()
-        .any(|u| u.is_external_provider || u.is_confirmed);
+        .any(|u| u.status != CognitoUserStatus::Unconfirmed);
     if conflict {
         return Err(PreSignUpError::AccountAlreadyExistsWithProvider);
     }
@@ -135,9 +165,16 @@ async fn handle_external_provider<A: CognitoIdentityAdmin>(
         .list_users_by_email(&input.user_pool_id, &email)
         .await?;
 
+    if existing.iter().any(|u| u.status.requires_recovery()) {
+        return Err(PreSignUpError::AccountRequiresRecovery);
+    }
+
     purge_unconfirmed_stubs(admin, &input.user_pool_id, &existing).await?;
 
-    let Some(confirmed_user) = existing.iter().find(|u| u.is_confirmed && u.email_verified) else {
+    let Some(confirmed_user) = existing
+        .iter()
+        .find(|u| u.status == CognitoUserStatus::Confirmed && u.email_verified)
+    else {
         return Ok(PreSignUpDecision {
             auto_confirm_user: true,
             auto_verify_email: true,
@@ -178,7 +215,7 @@ async fn purge_unconfirmed_stubs<A: CognitoIdentityAdmin>(
     existing: &[ExistingCognitoUser],
 ) -> Result<(), PreSignUpError> {
     for user in existing {
-        if !user.is_confirmed && !user.is_external_provider {
+        if user.status == CognitoUserStatus::Unconfirmed && !user.email_verified {
             admin
                 .delete_unconfirmed_user(user_pool_id, &user.username)
                 .await?;
@@ -297,8 +334,7 @@ mod tests {
         let admin = FakeCognitoAdmin {
             users: vec![ExistingCognitoUser {
                 username: "alice_stub".to_string(),
-                is_confirmed: false,
-                is_external_provider: false,
+                status: CognitoUserStatus::Unconfirmed,
                 email_verified: false,
                 linked_google_subjects: Vec::new(),
             }],
@@ -325,8 +361,7 @@ mod tests {
         let admin = FakeCognitoAdmin {
             users: vec![ExistingCognitoUser {
                 username: "native-u1".to_string(),
-                is_confirmed: true,
-                is_external_provider: false,
+                status: CognitoUserStatus::Confirmed,
                 email_verified: true,
                 linked_google_subjects: Vec::new(),
             }],
@@ -348,8 +383,7 @@ mod tests {
         let admin = FakeCognitoAdmin {
             users: vec![ExistingCognitoUser {
                 username: "native-u1".to_string(),
-                is_confirmed: true,
-                is_external_provider: false,
+                status: CognitoUserStatus::Confirmed,
                 email_verified: true,
                 linked_google_subjects: vec!["123456".to_string()],
             }],
@@ -368,8 +402,7 @@ mod tests {
         let admin = FakeCognitoAdmin {
             users: vec![ExistingCognitoUser {
                 username: "Google_123456".to_string(),
-                is_confirmed: true,
-                is_external_provider: true,
+                status: CognitoUserStatus::ExternalProvider,
                 email_verified: true,
                 linked_google_subjects: vec!["123456".to_string()],
             }],
@@ -401,6 +434,61 @@ mod tests {
         };
         let decision = evaluate_pre_signup(&admin, &input).await.unwrap();
         assert_eq!(decision, PreSignUpDecision::default());
+        assert!(admin.deleted.lock().unwrap().is_empty());
+        assert!(admin.linked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn recovery_statuses_fail_closed_without_deleting_native_user() {
+        for status in [
+            CognitoUserStatus::ResetRequired,
+            CognitoUserStatus::Compromised,
+            CognitoUserStatus::ForceChangePassword,
+            CognitoUserStatus::Archived,
+            CognitoUserStatus::Other,
+        ] {
+            let admin = FakeCognitoAdmin {
+                users: vec![ExistingCognitoUser {
+                    username: "legit-user".to_string(),
+                    status,
+                    email_verified: true,
+                    linked_google_subjects: Vec::new(),
+                }],
+                ..Default::default()
+            };
+
+            let err = evaluate_pre_signup(&admin, &google_input(Some("true")))
+                .await
+                .unwrap_err();
+            assert_eq!(err, PreSignUpError::AccountRequiresRecovery);
+            assert!(admin.deleted.lock().unwrap().is_empty());
+            assert!(admin.linked.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_user_with_verified_email_is_not_deleted() {
+        let admin = FakeCognitoAdmin {
+            users: vec![ExistingCognitoUser {
+                username: "verified-unconfirmed".to_string(),
+                status: CognitoUserStatus::Unconfirmed,
+                email_verified: true,
+                linked_google_subjects: Vec::new(),
+            }],
+            ..Default::default()
+        };
+
+        let decision = evaluate_pre_signup(&admin, &google_input(Some("true")))
+            .await
+            .unwrap();
+        assert_eq!(
+            decision,
+            PreSignUpDecision {
+                auto_confirm_user: true,
+                auto_verify_email: true,
+                auto_verify_phone: false,
+            }
+        );
         assert!(admin.deleted.lock().unwrap().is_empty());
         assert!(admin.linked.lock().unwrap().is_empty());
     }

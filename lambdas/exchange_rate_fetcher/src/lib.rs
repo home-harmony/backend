@@ -93,6 +93,23 @@ where
     repo.store_all(&rates).await.map_err(|err| err.to_string())
 }
 
+/// Validates an optional provider base URL override to ensure HTTPS with a valid host.
+pub fn validate_https_base_url(var_name: &str, raw: &str) -> Result<String, DomainError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err(DomainError::Internal {
+            message: format!("{var_name} override must use https://"),
+        });
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return Err(DomainError::Internal {
+            message: format!("{var_name} override must contain a valid HTTPS host"),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Emits one CloudWatch Embedded Metric Format line: `FailedRateFetches = 1` for `provider`.
 #[allow(clippy::print_stdout)]
 pub fn emit_failed_fetch(provider: RateProvider) {
@@ -111,4 +128,29 @@ pub fn emit_failed_fetch(provider: RateProvider) {
         FAILED_FETCH_METRIC: 1,
     });
     println!("{line}");
+}
+
+// ─── Tests ────────────────────────────────────────────────────────────────────
+#[cfg(test)]
+mod tests {
+    use super::validate_https_base_url;
+
+    #[test]
+    fn validate_https_base_url_accepts_https_and_rejects_unsafe_schemes() {
+        assert_eq!(
+            validate_https_base_url("EXCHANGE_RATE_BNM_BASE_URL", " https://www.bnm.md/ ").unwrap(),
+            "https://www.bnm.md"
+        );
+        assert!(
+            validate_https_base_url("EXCHANGE_RATE_BNM_BASE_URL", "http://www.bnm.md").is_err()
+        );
+        assert!(
+            validate_https_base_url("EXCHANGE_RATE_BNM_BASE_URL", "file:///etc/passwd").is_err()
+        );
+        assert!(validate_https_base_url("EXCHANGE_RATE_BNM_BASE_URL", "https://").is_err());
+        assert!(
+            validate_https_base_url("EXCHANGE_RATE_BNM_BASE_URL", "https://bad host.example")
+                .is_err()
+        );
+    }
 }
