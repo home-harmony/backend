@@ -77,6 +77,17 @@ impl YearMonth {
         Self::from_ym(year, month).ok()
     }
 
+    /// Returns the preceding calendar month, or `None` before `1970-01`.
+    #[must_use]
+    pub fn previous(self) -> Option<Self> {
+        let (year, month) = if self.month == 1 {
+            (self.year - 1, 12)
+        } else {
+            (self.year, self.month - 1)
+        };
+        Self::from_ym(year, month).ok()
+    }
+
     fn next_ym(&self) -> (i32, u32) {
         if self.month == 12 {
             (self.year + 1, 1)

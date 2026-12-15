@@ -16,6 +16,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::accounts::events::AccountsEvent;
+use crate::budget::events::BudgetEvent;
 use crate::debt::events::DebtEvent;
 use crate::family::events::FamilyEvent;
 use crate::ledger::events::LedgerEvent;
@@ -36,7 +37,9 @@ pub enum DomainEvent {
     Debt(DebtEvent),
     /// Recurring Payments (Sprint 6 B1).
     Recurring(RecurringEvent),
-    // Sprint 6 adds `Budget(BudgetEvent)` and `Planning(PlanningEvent)` in B3 and B5.
+    /// Monthly Budget (Sprint 6 B3).
+    Budget(BudgetEvent),
+    // Sprint 6 adds `Planning(PlanningEvent)` in B5.
 }
 
 impl DomainEvent {
@@ -49,6 +52,7 @@ impl DomainEvent {
             Self::Ledger(event) => event.family_id(),
             Self::Debt(event) => event.family_id(),
             Self::Recurring(event) => event.family_id(),
+            Self::Budget(event) => event.family_id(),
         }
     }
 
@@ -60,6 +64,7 @@ impl DomainEvent {
             Self::Ledger(event) => event.occurred_at(),
             Self::Debt(event) => event.occurred_at(),
             Self::Recurring(event) => event.occurred_at(),
+            Self::Budget(event) => event.occurred_at(),
         }
     }
 
@@ -71,6 +76,7 @@ impl DomainEvent {
             Self::Ledger(event) => event.detail_type(),
             Self::Debt(event) => event.detail_type(),
             Self::Recurring(event) => event.detail_type(),
+            Self::Budget(event) => event.detail_type(),
         }
     }
 }

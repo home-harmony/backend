@@ -11,8 +11,8 @@ use axum::{
 use serde::{Serialize, de::DeserializeOwned};
 
 use domain::{
-    accounts::AccountsError, debt::DebtError, errors::DomainError, family::FamilyError,
-    fx::FxError, ledger::LedgerError, recurring::RecurringError,
+    accounts::AccountsError, budget::BudgetError, debt::DebtError, errors::DomainError,
+    family::FamilyError, fx::FxError, ledger::LedgerError, recurring::RecurringError,
 };
 
 const PROBLEM_JSON_CONTENT_TYPE: &str = "application/problem+json";
@@ -100,7 +100,9 @@ pub fn domain_error_response(err: DomainError) -> Response {
     }
     let (status, code) = domain_error_status_and_code(&err);
     let base = ApiError::problem(status, code, err.to_string());
-    if let DomainError::Fx(FxError::ExchangeRateUnavailable { missing_pairs }) = err {
+    if let DomainError::Fx(FxError::ExchangeRateUnavailable { missing_pairs })
+    | DomainError::Budget(BudgetError::ExchangeRateUnavailable { missing_pairs }) = err
+    {
         return problem_response(
             status,
             ExchangeRateProblem {
@@ -136,6 +138,7 @@ fn domain_error_status_and_code(err: &DomainError) -> (StatusCode, &'static str)
         E::Debt(e) => debt_status_and_code(e),
         E::Fx(e) => fx_status_and_code(e),
         E::Recurring(e) => recurring_status_and_code(e),
+        E::Budget(e) => budget_status_and_code(e),
         E::InsufficientRole { .. } => (S::FORBIDDEN, "INSUFFICIENT_ROLE"),
         E::AccountNotFound { .. } => (S::NOT_FOUND, "ACCOUNT_NOT_FOUND"),
         E::CategoryNotFound { .. } => (S::NOT_FOUND, "CATEGORY_NOT_FOUND"),
@@ -299,6 +302,20 @@ fn recurring_status_and_code(err: &RecurringError) -> (StatusCode, &'static str)
         E::LinkedLoanDeleted { .. } => (S::GONE, "LOAN_DELETED"),
         E::LinkedLoanNotActive { .. } => (S::CONFLICT, "LOAN_NOT_ACTIVE"),
         E::LinkedLoanCurrencyMismatch { .. } => (S::UNPROCESSABLE_ENTITY, "CURRENCY_MISMATCH"),
+    }
+}
+
+fn budget_status_and_code(err: &BudgetError) -> (StatusCode, &'static str) {
+    use BudgetError as E;
+    use StatusCode as S;
+    match err {
+        E::BudgetNotFound { .. } => (S::NOT_FOUND, "BUDGET_NOT_FOUND"),
+        E::BudgetAlreadyActive { .. } => (S::CONFLICT, "BUDGET_ALREADY_ACTIVE"),
+        E::DuplicateEnvelopeCategory { .. } => {
+            (S::UNPROCESSABLE_ENTITY, "DUPLICATE_ENVELOPE_CATEGORY")
+        }
+        E::InvalidEnvelope { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_ENVELOPE"),
+        E::ExchangeRateUnavailable { .. } => (S::UNPROCESSABLE_ENTITY, "EXCHANGE_RATE_UNAVAILABLE"),
     }
 }
 

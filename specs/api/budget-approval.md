@@ -64,7 +64,7 @@ Every rule uses this state unless it says otherwise.
 ## Rules
 
 ### BG-01 — Creating a draft seeds one committed envelope per category of active scheduled recurring payments, converted to home currency
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Shared fixture; no `2027-01` budget for `F`; caller `O` (Owner); clock `2027-01-03T09:00:00Z` (seeding day `2027-01-03`, lookup rate `MDL/EUR 19.40`).
 - **When**: `POST /budget/2027/01`.
@@ -72,28 +72,28 @@ Every rule uses this state unless it says otherwise.
 - **Notes**: Linked insurance is seeded in its own category (`R4`). Each foreign amount is converted as `round_half_even(share × rate, 2)` (e.g. an annual `100.00 EUR` would give share `8.33 EUR` and `8.33 × 19.40 = 161.602 → 161.60 MDL`). Same domain service the Sprint 7 scheduler will call (`S6-P0-7`).
 
 ### BG-02 — Creating a draft copies discretionary envelopes and expected income from the previous month's budget
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: As `BG-01` (previous month `2026-12` crosses the year boundary).
 - **When**: `POST /budget/2027/01`.
 - **Then**: The new draft also holds discretionary envelopes `Groceries 3000.00 MDL` (`alert_threshold_percent 80`, `order_index 3`) and `Dining 1000.00 MDL` (`alert_threshold_percent 90`, `order_index 4`), numbered after the three committed envelopes, and `total_income_expected == 25000.00 MDL`. The previous month's committed `Rent 5800.00` is **not** copied (committed limits come only from `BG-01` seeding: `Rent 6000.00`). The `2026-12` budget is unchanged.
 
 ### BG-03 — A month with nothing to seed and no previous budget still gets a zero-envelope draft
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Family `F` with no active scheduled recurring payments (only `R5`, `R6`, `R7`), no `2027-05` and no `2027-04` budget; caller `O`.
 - **When**: `POST /budget/2027/05`.
 - **Then**: `201 Created`; `status == "draft"`, `envelopes == []`, `total_income_expected == { "amount": "0.00", "currency": "MDL" }`.
 
 ### BG-04 — Creating a draft is idempotent per month
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B` exists for `2027-01` and the Owner has replaced its envelopes with `[Groceries 2500.00]` (`BG-16`); afterwards `R6` is re-activated. Separately, `2026-12` is `active`. Caller `O`.
 - **When**: `POST /budget/2027/01`, then `POST /budget/2026/12`.
 - **Then**: Both respond `200 OK` with the existing budget: the `2027-01` response has `B`'s id, `status == "draft"` and envelopes exactly `[Groceries 2500.00]` (no re-seeding, no `Entertainment` envelope); the `2026-12` response is the active budget unchanged. No new budget row is stored and no `BudgetDraftCreated` event is emitted by either call.
 
 ### BG-05 — An invalid year or month returns 422 `INVALID_YEAR_MONTH`
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Shared fixture; no `2027-01` or `2027-12` budget; caller `O`; clock `2027-01-03T09:00:00Z`.
 - **When**: `POST /budget/2027/13`, `POST /budget/2027/0`, `POST /budget/2027/jan`, `POST /budget/1969/12`, `POST /budget/10000/01`, `GET /budget/2027/13`, `PUT /budget/2027/13/envelopes` with a valid body, `POST /budget/2027/13/approve`; control calls `POST /budget/2027/1`, then `POST /budget/2027/01`, then `POST /budget/2027/12`.
@@ -101,7 +101,7 @@ Every rule uses this state unless it says otherwise.
 - **Notes**: A non-Owner caller gets `403` before the month is validated (`BG-30`, `BG-31`).
 
 ### BG-06 — Creating a draft emits exactly one `BudgetDraftCreated`
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `adr:0013`
 - **Given**: As `BG-01`.
 - **When**: `POST /budget/2027/01`.
@@ -116,7 +116,7 @@ Every rule uses this state unless it says otherwise.
 - **Notes**: There is no pending-approval field: clients derive the "Pending Owner Approval" banner from `status == "draft"`.
 
 ### BG-08 — `GET` for a month without a budget returns 404 `BUDGET_NOT_FOUND`
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Shared fixture; no `2027-03` budget; caller `O`.
 - **When**: `GET /budget/2027/03`.
@@ -176,21 +176,21 @@ Every rule uses this state unless it says otherwise.
 - **Then**: `200 OK` with `true_disposable_surplus == { "amount": "-3624.00", "currency": "MDL" }` (`15000.00 − 6550.00 − 4000.00 − 8074.00`); no error.
 
 ### BG-16 — `PUT …/envelopes` replaces the whole envelope set and the expected income of a draft
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B`; caller `O`; clock `2027-01-08T10:00:00Z`.
 - **When**: `PUT /budget/2027/01/envelopes` with `{ "total_income_expected": { "amount": "26000.00", "currency": "MDL" }, "envelopes": [ { "kind": "committed", "category_id": Rent, "limit_amount": { "amount": "6000.00", "currency": "MDL" }, "order_index": 0 }, { "kind": "discretionary", "category_id": Groceries, "limit_amount": { "amount": "2500.00", "currency": "MDL" }, "order_index": 1, "alert_threshold_percent": 75 }, { "kind": "discretionary", "category_id": Transport, "limit_amount": { "amount": "0.00", "currency": "MDL" }, "order_index": 2 } ] }`.
 - **Then**: `200 OK` with the full budget body (same shape as `GET`, `BG-07`) showing exactly three envelopes in that order: `Rent 6000.00` (committed, alert 80), `Groceries 2500.00` (alert 75), `Transport 0.00` (alert 80 by default); `Utilities`, `Insurance` and `Dining` are gone; `total_income_expected == 26000.00 MDL`; `total_discretionary_limit == 2500.00 MDL`; `status` stays `"draft"`. A following `GET` returns the same body. An empty `envelopes` array is accepted and leaves zero envelopes.
 
 ### BG-17 — A repeated category in the envelope set returns 422 `DUPLICATE_ENVELOPE_CATEGORY`
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B`; caller `O`.
 - **When**: `PUT /budget/2027/01/envelopes` whose `envelopes` contain `Groceries 2000.00` (discretionary) and `Groceries 500.00` (committed).
 - **Then**: `422` (`code == "DUPLICATE_ENVELOPE_CATEGORY"`); `B`'s five envelopes and income are unchanged.
 
 ### BG-18 — An envelope category outside the family returns 404 `CATEGORY_NOT_FOUND`
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B`; caller `O`.
 - **When**: `PUT /budget/2027/01/envelopes` with one envelope whose `category_id` is (a) `X-Food` (family `X`), (b) a random v4 UUID that matches no category.
@@ -198,14 +198,14 @@ Every rule uses this state unless it says otherwise.
 - **Notes**: System categories (`family_id NULL`) are not "outside the family" (`BG-37`).
 
 ### BG-19 — An envelope category that is not of kind `expense` returns 422 `CATEGORY_KIND_MISMATCH`
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B`; caller `O`.
 - **When**: `PUT /budget/2027/01/envelopes` with one envelope in category `Salary` (kind `income`).
 - **Then**: `422` (`code == "CATEGORY_KIND_MISMATCH"`, the existing ledger code); `B` is unchanged.
 
 ### BG-20 — Envelope limits and expected income must be zero or more
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B`; caller `O`.
 - **When**: `PUT /budget/2027/01/envelopes` with (a) a single `Groceries` envelope whose `limit_amount` is `-0.01 MDL`; (b) a single `Groceries` envelope whose `limit_amount` is `0.00 MDL`; (c) `B`'s five envelopes and `total_income_expected -0.01 MDL`; (d) `B`'s five envelopes and `total_income_expected 0.00 MDL`.
@@ -213,21 +213,21 @@ Every rule uses this state unless it says otherwise.
 - **Notes**: Decimal places of limits and income follow the same rules as every other money input; there is no budget-specific rule.
 
 ### BG-21 — Limits and expected income must be in the family's home currency
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B`; caller `O`.
 - **When**: `PUT /budget/2027/01/envelopes` with (a) a `Groceries` envelope `limit_amount 150.00 EUR` and income `25000.00 MDL`; (b) all limits in `MDL` and `total_income_expected 1300.00 EUR`.
 - **Then**: Both respond `422` (`code == "CURRENCY_MISMATCH"`); `B` is unchanged.
 
 ### BG-22 — `alert_threshold_percent` accepts 1..=100 and defaults to 80
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B`; caller `O`.
 - **When**: `PUT /budget/2027/01/envelopes` with a single `Groceries` envelope whose `alert_threshold_percent` is (a) `0`, (b) `101`, (c) `1`, (d) `100`, (e) omitted.
 - **Then**: (a) and (b) `422` (`code == "INVALID_ENVELOPE"`), `B` unchanged. (c), (d), (e) `200 OK` with stored `alert_threshold_percent` `1`, `100`, `80`.
 
 ### BG-23 — Envelopes are returned in the `order_index` the Owner set
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B`; caller `O`; `PUT /budget/2027/01/envelopes` sent envelopes in array order `Dining (order_index 2)`, `Rent (order_index 0)`, `Groceries (order_index 1)`.
 - **When**: `GET /budget/2027/01`.
@@ -235,28 +235,28 @@ Every rule uses this state unless it says otherwise.
 - **Notes**: Negative and duplicate `order_index`: `BG-38`.
 
 ### BG-24 — Editing envelopes of an active budget returns 409 `BUDGET_ALREADY_ACTIVE`
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `adr:0013`
 - **Given**: The `2026-12` budget is `active`; caller `O`.
 - **When**: `PUT /budget/2026/12/envelopes` with a valid body (`Groceries 3500.00 MDL`, income `25000.00 MDL`).
 - **Then**: `409` (`code == "BUDGET_ALREADY_ACTIVE"`); the `2026-12` envelopes and income are unchanged.
 
 ### BG-25 — Editing or approving a month without a budget returns 404 `BUDGET_NOT_FOUND`
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: No `2027-03` budget; caller `O`.
 - **When**: `PUT /budget/2027/03/envelopes` with a valid body; `POST /budget/2027/03/approve`.
 - **Then**: Both respond `404` (`code == "BUDGET_NOT_FOUND"`); no budget is created and no event is emitted.
 
 ### BG-26 — The Owner approves a draft, which becomes active with `approved_by` and `approved_at`
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `adr:0013`
 - **Given**: Draft `B`; caller `O`; clock `2027-01-04T08:30:00Z`.
 - **When**: `POST /budget/2027/01/approve`.
 - **Then**: `200 OK` with the full budget body (same shape as `GET`, `BG-07`): `status "active"`, `approved_by == M_O`, `approved_at == "2027-01-04T08:30:00Z"`; envelopes and income are unchanged; a following `GET` returns the same values.
 
 ### BG-27 — Approving an active budget returns 409 `BUDGET_ALREADY_ACTIVE`
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `adr:0013`
 - **Given**: `B` approved by `O` at `2027-01-04T08:30:00Z` (`BG-26`); caller `O`; clock `2027-01-05T09:00:00Z`.
 - **When**: `POST /budget/2027/01/approve`.
@@ -264,28 +264,28 @@ Every rule uses this state unless it says otherwise.
 - **Notes**: No reopen in Sprint 6 (`S6-P0-8`).
 
 ### BG-28 — Approving emits exactly one `BudgetApproved`
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `adr:0013`
 - **Given**: As `BG-26`.
 - **When**: `POST /budget/2027/01/approve`.
 - **Then**: Exactly one event is published: `BudgetApproved { family_id: F, budget_id: B.id, year_month: "2027-01", approved_by: M_O, occurred_at: 2027-01-04T08:30:00Z }`.
 
 ### BG-29 — Owner, Member and a Guest with `ViewBudget` can read the budget
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B`; callers `O`, `M`, `G1` (`[ViewBudget]`) in turn.
 - **When**: `GET /budget/2027/01`.
 - **Then**: Every caller gets `200 OK` with the same body as `BG-07`.
 
 ### BG-30 — Child and a Guest without `ViewBudget` cannot read the budget
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B`; callers `C` (Child), `G0` (`[]`), and a Guest with `[ViewLoans, ViewAllTransactions]` in turn.
 - **When**: `GET /budget/2027/01` and `GET /budget/2027/13`.
 - **Then**: Every call responds `403` (`application/problem+json`, `code == "INSUFFICIENT_ROLE"`); the invalid month does not turn it into `422` (the capability check runs first).
 
 ### BG-31 — Only the Owner can create a draft, edit envelopes or approve
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `adr:0013`
 - **Given**: Shared fixture with draft `B` for `2027-01` and no `2027-02` budget; callers `M` (Member), `C` (Child), and a Guest with all 10 `GuestPermission` flags (including `ViewBudget`) in turn.
 - **When**: `POST /budget/2027/02`, `PUT /budget/2027/01/envelopes` with a valid body, `POST /budget/2027/01/approve`, `POST /budget/2027/13`.
@@ -293,7 +293,7 @@ Every rule uses this state unless it says otherwise.
 - **Notes**: `ManageBudget` capability (`S6-P0-12`); the matching `FM` rows live in `family-rbac.md`.
 
 ### BG-32 — A soft-deleted envelope category returns 410 `CATEGORY_DELETED`
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B`; category `Transport` of family `F` soft-deleted; caller `O`.
 - **When**: `PUT /budget/2027/01/envelopes` with `B`'s five envelopes plus `Transport 200.00 MDL` (discretionary).
@@ -301,21 +301,21 @@ Every rule uses this state unless it says otherwise.
 - **Notes**: Decided by the lead 2026-12-14 (former Open Question 6).
 
 ### BG-33 — Seeding drops a previous-month discretionary envelope whose category is committed this month and renumbers the rest
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: As `BG-01`, except the `2026-12` budget's discretionary envelopes are `Dining 1000.00` (alert 90, order 0), `Utilities 400.00` (alert 80, order 1), `Groceries 3000.00` (alert 80, order 5).
 - **When**: `POST /budget/2027/01`.
 - **Then**: `201 Created` with exactly five envelopes: committed `Insurance 194.00` (order 0), `Rent 6000.00` (order 1), `Utilities 550.00` (order 2); discretionary `Dining 1000.00`/90 (order 3), `Groceries 3000.00`/80 (order 4). There is no discretionary `Utilities` envelope (the committed one wins); `Dining` and `Groceries` keep their relative order and are numbered after the committed envelopes.
 
 ### BG-34 — A previous-month draft is copied like an active one
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B` for `2027-01`, never approved; no `2027-02` budget; caller `O`; clock `2027-02-01T09:00:00Z` (seeding day `2027-02-01`, lookup rate `MDL/EUR 19.50 @2027-01-10`).
 - **When**: `POST /budget/2027/02`.
 - **Then**: `201 Created`; committed `Insurance 195.00` (order 0; `10.00 EUR × 19.50`), `Rent 6000.00` (order 1), `Utilities 550.00` (order 2); discretionary `Groceries 3000.00`/80 (order 3) and `Dining 1000.00`/90 (order 4) copied from `B`; `total_income_expected 25000.00 MDL`. `B` stays `draft` and unchanged.
 
 ### BG-35 — Seeding without a rate for a foreign-currency recurring payment returns 422 `EXCHANGE_RATE_UNAVAILABLE`
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Shared fixture; no `2027-01` budget; caller `O`. Case (a): clock `2027-01-01T08:00:00Z` (no `MDL/EUR` rate dated on or before `2027-01-01`, so `R4` cannot be converted). Case (b): clock `2027-01-03T09:00:00Z`, plus `R8` Language course, monthly, `30.00 USD`, category `Transport`, active, unlinked (no `USD` rate).
 - **When**: `POST /budget/2027/01` in each case.
@@ -331,14 +331,14 @@ Every rule uses this state unless it says otherwise.
 - **Notes**: With no TDS available the loan planner's default extra budget does not apply: the `LN` rules already answer `422 EXTRA_BUDGET_REQUIRED` when `extra_budget` is omitted and no TDS is available.
 
 ### BG-37 — A system category of kind `expense` is accepted in an envelope
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B`; system category `Healthcare` (`family_id NULL`, kind `expense`, not deleted); caller `O`.
 - **When**: `PUT /budget/2027/01/envelopes` with `B`'s five envelopes and income plus `{ "kind": "discretionary", "category_id": Healthcare, "limit_amount": { "amount": "300.00", "currency": "MDL" }, "order_index": 5 }`.
 - **Then**: `200 OK` with six envelopes, the last being `Healthcare 300.00 MDL` (alert 80); `total_discretionary_limit == 4300.00 MDL`. Its `spent` counts only family `F`'s ledger rows in `Healthcare`.
 
 ### BG-38 — `order_index` must be zero or more; duplicates are allowed and ordered by category name
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B`; caller `O`.
 - **When**: `PUT /budget/2027/01/envelopes` with (a) a single `Groceries` envelope with `order_index -1`; (b) envelopes in array order `Groceries 3000.00` (discretionary, order 1), `Utilities 550.00` (committed, order 0), `Dining 1000.00` (discretionary, order 1), `Rent 6000.00` (committed, order 0), then `GET /budget/2027/01`.
@@ -356,6 +356,10 @@ Every rule uses this state unless it says otherwise.
 ## Open Questions
 
 *None open.*
+
+---
+
+## Decisions (Sprint 6)
 
 **Decided by the human** (2026-12-14, all as recommended):
 

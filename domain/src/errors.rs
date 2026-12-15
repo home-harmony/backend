@@ -10,6 +10,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::accounts::errors::AccountsError;
+use crate::budget::errors::BudgetError;
 use crate::debt::errors::DebtError;
 use crate::family::errors::FamilyError;
 use crate::fx::errors::FxError;
@@ -44,6 +45,9 @@ pub enum DomainError {
 
     #[error(transparent)]
     Recurring(RecurringError),
+
+    #[error(transparent)]
+    Budget(BudgetError),
 
     // ── Money / Currency ──────────────────────────────────────────────────────────
     #[error("Cannot mix currencies: expected {expected}, got {actual}")]

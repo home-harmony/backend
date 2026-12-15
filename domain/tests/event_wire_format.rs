@@ -10,14 +10,15 @@ use uuid::Uuid;
 
 use domain::{
     accounts::{AccountKind, AccountsEvent},
+    budget::BudgetEvent,
     debt::{DebtEvent, LoanKindName, LoanName},
     events::DomainEvent,
     family::{FamilyEvent, FamilyName, InviteTokenHash},
     ledger::{LedgerEvent, TransactionKind},
     recurring::{RecurringEvent, RecurringName},
     shared_kernel::{
-        AccountId, CategoryId, CurrencyCode, FamilyId, InviteId, InviteTokenId, LoanId, LoanKindId,
-        LoanPaymentId, MemberId, NonNegativeMoney, PositiveMoney, RecurringPaymentId,
+        AccountId, BudgetId, CategoryId, CurrencyCode, FamilyId, InviteId, InviteTokenId, LoanId,
+        LoanKindId, LoanPaymentId, MemberId, NonNegativeMoney, PositiveMoney, RecurringPaymentId,
         RecurringPaymentRecordId, Role, SignedMoney, SnapshotId, TransactionId, UserId, YearMonth,
     },
 };
@@ -73,7 +74,35 @@ fn samples() -> Vec<(&'static str, DomainEvent)> {
     all.extend(ledger_events());
     all.extend(debt_events());
     all.extend(recurring_events());
+    all.extend(budget_events());
     all
+}
+
+fn budget_events() -> Vec<(&'static str, DomainEvent)> {
+    let budget_id = BudgetId::from_uuid_unchecked(v4(0x14));
+    let year_month = YearMonth::from_ym(2027, 1).unwrap_or_else(|_| panic!("ym"));
+    vec![
+        (
+            "BudgetDraftCreated",
+            DomainEvent::Budget(BudgetEvent::BudgetDraftCreated {
+                family_id: family(),
+                budget_id,
+                year_month,
+                created_by: member(),
+                occurred_at: at(),
+            }),
+        ),
+        (
+            "BudgetApproved",
+            DomainEvent::Budget(BudgetEvent::BudgetApproved {
+                family_id: family(),
+                budget_id,
+                year_month,
+                approved_by: member(),
+                occurred_at: at(),
+            }),
+        ),
+    ]
 }
 
 fn recurring_events() -> Vec<(&'static str, DomainEvent)> {
@@ -540,12 +569,28 @@ fn golden_recurring(name: &str) -> Option<Value> {
     })
 }
 
+fn golden_budget(name: &str) -> Option<Value> {
+    const B: &str = "00000000-0000-4000-8000-000000000014";
+    Some(match name {
+        "BudgetDraftCreated" => json!({
+            "event_type": "budget_draft_created", "family_id": F, "budget_id": B,
+            "year_month": "2027-01", "created_by": M, "occurred_at": AT,
+        }),
+        "BudgetApproved" => json!({
+            "event_type": "budget_approved", "family_id": F, "budget_id": B,
+            "year_month": "2027-01", "approved_by": M, "occurred_at": AT,
+        }),
+        _ => return None,
+    })
+}
+
 fn golden(name: &str) -> Value {
     golden_family(name)
         .or_else(|| golden_accounts(name))
         .or_else(|| golden_ledger(name))
         .or_else(|| golden_debt(name))
         .or_else(|| golden_recurring(name))
+        .or_else(|| golden_budget(name))
         .unwrap_or_else(|| panic!("no golden JSON for {name}"))
 }
 
@@ -590,7 +635,7 @@ fn detail_type_matches_the_published_event_name() {
     let samples = samples();
     assert_eq!(
         samples.len(),
-        21,
+        23,
         "a new DomainEvent variant needs a golden entry"
     );
     for (name, event) in samples {

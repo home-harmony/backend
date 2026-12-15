@@ -980,12 +980,22 @@ dependencies = [
 name = "budget_service"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "api",
+ "axum",
+ "chrono",
+ "domain",
  "infrastructure",
  "lambda_http",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "serde",
+ "serde_json",
  "tokio",
  "tower",
+ "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
