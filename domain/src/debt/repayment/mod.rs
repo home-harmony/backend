@@ -76,8 +76,12 @@ pub struct PlanLoanInput {
     pub balance: NonNegativeMoney,
     /// Annual interest rate stored as a decimal fraction (`0 ..= 9.999999`, e.g. `0.18` = 18 %).
     pub annual_rate_fraction: Decimal,
-    /// Monthly minimum payment (`DebtServiceCost`), in `plan_currency`.
+    /// Monthly minimum payment applied to the balance (`monthly_payment`), in `plan_currency`.
     pub minimum: NonNegativeMoney,
+    /// Monthly cash obligation (`DebtServiceCost = monthly_payment + linked insurance`), in
+    /// `plan_currency`, reported on [`LoanPayoffSummary`] and never applied to the balance
+    /// (`LN-59`, `LN-61`). Defaults to `minimum` when `None`.
+    pub debt_service_cost: Option<NonNegativeMoney>,
     pub status: PlanLoanStatus,
 }
 
@@ -120,7 +124,7 @@ pub struct MonthlyProjection {
     pub total_remaining_balance: NonNegativeMoney,
 }
 
-/// Per-loan lifetime totals produced by a simulation run (`LN-38`, `LN-39`, `LN-42`).
+/// Per-loan lifetime totals produced by a simulation run (`LN-38`, `LN-39`, `LN-42`, `LN-59`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoanPayoffSummary {
     pub loan_id: LoanId,
@@ -130,6 +134,9 @@ pub struct LoanPayoffSummary {
     pub total_paid: NonNegativeMoney,
     pub remaining_balance: NonNegativeMoney,
     pub has_negative_amortization: bool,
+    /// Monthly cash obligation (`DebtServiceCost`) in `plan_currency`, reported for visibility
+    /// and never applied to the loan balance (`LN-59`, `LN-61`).
+    pub debt_service_cost: NonNegativeMoney,
 }
 
 /// Portfolio summary for either the chosen strategy or the minimum-only baseline (`LN-37`).
@@ -178,6 +185,7 @@ struct SimLoanState {
     balance: Decimal,
     rate: Decimal,
     minimum: Decimal,
+    debt_service_cost: Decimal,
     total_interest: Decimal,
     total_paid: Decimal,
     payoff_month: Option<YearMonth>,
@@ -350,12 +358,20 @@ fn build_active_state(
             amount: loan.balance.amount(),
         });
     }
+    let debt_service_cost = match &loan.debt_service_cost {
+        Some(dsc) => {
+            ensure_currency(plan_currency, dsc.currency())?;
+            dsc.amount()
+        }
+        None => loan.minimum.amount(),
+    };
     let rate = validate_rate_fraction(loan.annual_rate_fraction)?;
     Ok(SimLoanState {
         loan_id: loan.loan_id,
         balance: loan.balance.amount(),
         rate,
         minimum: loan.minimum.amount(),
+        debt_service_cost,
         total_interest: Decimal::ZERO,
         total_paid: Decimal::ZERO,
         payoff_month: None,
@@ -607,6 +623,7 @@ fn build_loan_summaries(
                 total_paid: NonNegativeMoney::new(s.total_paid, currency.clone())?,
                 remaining_balance: NonNegativeMoney::new(s.balance, currency.clone())?,
                 has_negative_amortization: s.has_negative_amortization,
+                debt_service_cost: NonNegativeMoney::new(s.debt_service_cost, currency.clone())?,
             })
         })
         .collect()

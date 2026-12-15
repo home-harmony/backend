@@ -569,6 +569,16 @@ impl domain::debt::LinkedObligationsReader for FixedObligationsReader {
         let money = domain::shared_kernel::NonNegativeMoney::new(self.1, self.0.clone())?;
         Ok(self.2.iter().map(|id| (*id, money.clone())).collect())
     }
+
+    async fn linked_insurance_counts(
+        &self,
+        _family_id: FamilyId,
+    ) -> Result<
+        std::collections::HashMap<domain::shared_kernel::LoanId, u32>,
+        domain::errors::DomainError,
+    > {
+        Ok(self.2.iter().map(|id| (*id, 1)).collect())
+    }
 }
 
 #[tokio::test]

@@ -41,8 +41,8 @@ pub use repayment_plan::{
 };
 pub use value_objects::{AnnualInterestRate, LenderName, LoanKindName, LoanName, LoanStatus};
 
-/// Converts a domain [`Loan`] and its computed `minimum` (`DebtServiceCost`) into a
-/// [`PlanLoanInput`] for [`RepaymentPlanCalculator::simulate`].
+/// Converts a domain [`Loan`] and its computed `minimum` (`monthly_payment`, in plan currency)
+/// into a [`PlanLoanInput`] for [`RepaymentPlanCalculator::simulate`].
 #[must_use]
 pub fn plan_loan_input_from_loan(
     loan: &Loan,
@@ -62,6 +62,7 @@ pub fn plan_loan_input_from_loan(
         balance: loan.current_balance().clone(),
         annual_rate_fraction: loan.annual_interest_rate().as_fraction(),
         minimum,
+        debt_service_cost: None,
         status,
     }
 }

@@ -175,6 +175,8 @@ pub struct LoanResponse {
     pub expected_payoff_date: Option<NaiveDate>,
     pub status: LoanStatus,
     pub balance_source: String,
+    /// Number of active, non-deleted linked insurance items (`LN-66`).
+    pub linked_insurance_count: u32,
     pub created_at: DateTime<Utc>,
     pub deleted_at: Option<DateTime<Utc>>,
 }
@@ -291,6 +293,8 @@ pub struct LoanPayoffSummaryResponse {
     pub total_paid: NonNegativeMoney,
     pub remaining_balance: NonNegativeMoney,
     pub has_negative_amortization: bool,
+    /// Monthly cash obligation (`DebtServiceCost`) in `plan_currency` (`LN-59`, `LN-61`).
+    pub debt_service_cost: NonNegativeMoney,
 }
 
 /// Per-loan breakdown for a single month inside [`MonthlyProjectionResponse`].
@@ -347,9 +351,10 @@ pub struct RepaymentPlanResponse {
 }
 
 impl LoanResponse {
-    /// Builds a [`LoanResponse`] from a [`Loan`] and its joined [`LoanKindName`].
+    /// Builds a [`LoanResponse`] from a [`Loan`], its joined [`LoanKindName`], and its active
+    /// `linked_insurance_count` (`LN-66`).
     #[must_use]
-    pub fn new(loan: &Loan, loan_kind_name: LoanKindName) -> Self {
+    pub fn new(loan: &Loan, loan_kind_name: LoanKindName, linked_insurance_count: u32) -> Self {
         Self {
             id: loan.id(),
             family_id: loan.family_id(),
@@ -368,24 +373,32 @@ impl LoanResponse {
             expected_payoff_date: loan.expected_payoff_date(),
             status: loan.status(),
             balance_source: loan.balance_source().as_str().to_owned(),
+            linked_insurance_count,
             created_at: loan.created_at(),
             deleted_at: loan.deleted_at(),
         }
     }
 
-    /// Builds a [`LoanResponse`] from a repository [`LoanWithKind`] projection.
+    /// Builds a [`LoanResponse`] from a repository [`LoanWithKind`] projection and count.
     #[must_use]
-    pub fn from_with_kind(pair: &LoanWithKind) -> Self {
-        Self::new(&pair.loan, pair.loan_kind_name.clone())
+    pub fn from_with_kind(pair: &LoanWithKind, linked_insurance_count: u32) -> Self {
+        Self::new(
+            &pair.loan,
+            pair.loan_kind_name.clone(),
+            linked_insurance_count,
+        )
     }
 }
 
 impl LoanDetailResponse {
     /// Builds a [`LoanDetailResponse`] with `suggested_next_payment` computed from `pair.loan`.
-    pub fn from_with_kind(pair: &LoanWithKind) -> Result<Self, DomainError> {
+    pub fn from_with_kind(
+        pair: &LoanWithKind,
+        linked_insurance_count: u32,
+    ) -> Result<Self, DomainError> {
         let suggested_next_payment = build_suggested_next_payment(&pair.loan)?;
         Ok(Self {
-            loan: LoanResponse::from_with_kind(pair),
+            loan: LoanResponse::from_with_kind(pair, linked_insurance_count),
             suggested_next_payment,
         })
     }
@@ -450,6 +463,7 @@ impl From<LoanPayoffSummary> for LoanPayoffSummaryResponse {
             total_paid: s.total_paid,
             remaining_balance: s.remaining_balance,
             has_negative_amortization: s.has_negative_amortization,
+            debt_service_cost: s.debt_service_cost,
         }
     }
 }

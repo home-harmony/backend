@@ -877,6 +877,7 @@ fn sample_plan(
             balance: NonNegativeMoney::new(dec(120_000, 2), eur.clone())?,
             annual_rate_fraction: dec(18, 2),
             minimum: NonNegativeMoney::new(dec(10_000, 2), eur)?,
+            debt_service_cost: None,
             status: PlanLoanStatus::Active,
         }],
     })?;

@@ -207,6 +207,7 @@ fn loan(
         balance: NonNegativeMoney::new(balance, eur()?)?,
         annual_rate_fraction,
         minimum: NonNegativeMoney::new(minimum, eur()?)?,
+        debt_service_cost: None,
         status: PlanLoanStatus::Active,
     })
 }

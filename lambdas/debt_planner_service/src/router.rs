@@ -161,7 +161,7 @@ where
     L: LoanRepository + LinkedAccountBalanceReader + Send + Sync + 'static,
     M: MembershipReader + Send + Sync + 'static,
     E: Send + Sync + 'static,
-    O: Send + Sync + 'static,
+    O: LinkedObligationsReader + Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let item = "/loans/{id}";

@@ -330,18 +330,24 @@ pub async fn apply_linked_balances<R: LinkedAccountBalanceReader>(
 }
 
 /// Consumer-owned read port giving each loan's monthly linked-insurance share (`ADR-0010`,
-/// `S6-P0-5`, `LN-58`, `LN-60`).
+/// `S6-P0-5`, `LN-58`, `LN-60`) and active linked-insurance count (`LN-66`).
 ///
 /// Used to compute `DebtServiceCost(loan) = monthly_payment + linked obligations`. One call per
 /// family and request (never per loan, plan R2). A loan with no linked insurance is absent from
-/// the map; callers read an absent loan as `0` in its currency. Until the real reader lands in
-/// Sprint 6 B2, [`ZeroLinkedObligationsReader`] returns an empty map.
+/// both maps; callers read an absent loan as `0`.
 pub trait LinkedObligationsReader: Send + Sync {
     /// Returns, per loan of `family_id`, the summed monthly shares of its active linked insurance.
     fn obligations_by_loan(
         &self,
         family_id: FamilyId,
     ) -> impl Future<Output = Result<HashMap<LoanId, NonNegativeMoney>, DomainError>> + Send;
+
+    /// Returns, per loan of `family_id`, the count of active, non-deleted linked insurance items
+    /// (`LN-66`). Loans with none are absent; one query per family.
+    fn linked_insurance_counts(
+        &self,
+        family_id: FamilyId,
+    ) -> impl Future<Output = Result<HashMap<LoanId, u32>, DomainError>> + Send;
 }
 
 /// A currency pair as `QUOTE/BASE` text (e.g. `"USD/MDL"`), the format of `missing_pairs`.
@@ -381,7 +387,7 @@ pub trait SurplusReader: Send + Sync {
     ) -> impl Future<Output = Result<Option<SurplusView>, DomainError>> + Send;
 }
 
-/// Stub [`LinkedObligationsReader`] with no linked insurance (empty map) until Sprint 6 B2.
+/// Test/fallback [`LinkedObligationsReader`] reporting no linked insurance (empty maps).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ZeroLinkedObligationsReader;
 
@@ -414,6 +420,13 @@ impl LinkedObligationsReader for ZeroLinkedObligationsReader {
         &self,
         _family_id: FamilyId,
     ) -> Result<HashMap<LoanId, NonNegativeMoney>, DomainError> {
+        Ok(HashMap::new())
+    }
+
+    async fn linked_insurance_counts(
+        &self,
+        _family_id: FamilyId,
+    ) -> Result<HashMap<LoanId, u32>, DomainError> {
         Ok(HashMap::new())
     }
 }

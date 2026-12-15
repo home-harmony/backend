@@ -334,15 +334,17 @@ fn build_single_plan_loan(
 
     let debt_service =
         linked_obligations(obligations, loan).add_positive(loan.monthly_payment())?;
-    let (balance, minimum) = if loan.currency() == home_currency {
+    let (balance, minimum, debt_service_cost) = if loan.currency() == home_currency {
         (
             loan.current_balance().clone(),
+            loan.monthly_payment().clone().into_non_negative(),
             debt_service.into_non_negative(),
         )
     } else {
         let rate = rates.get(loan.currency()).copied().unwrap_or(Decimal::ONE);
         (
             convert_to_home(loan.current_balance().amount(), rate, home_currency)?,
+            convert_to_home(loan.monthly_payment().amount(), rate, home_currency)?,
             convert_to_home(debt_service.amount(), rate, home_currency)?,
         )
     };
@@ -351,6 +353,7 @@ fn build_single_plan_loan(
         balance,
         annual_rate_fraction: loan.annual_interest_rate().as_fraction(),
         minimum,
+        debt_service_cost: Some(debt_service_cost),
         status: plan_loan_input_from_loan(loan, NonNegativeMoney::zero(home_currency.clone()))
             .status,
     })

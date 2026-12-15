@@ -7,13 +7,12 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberI
 
 use api::auth::strip_apigw_stage_prefix;
 use debt_planner_service::{AppState, build_router};
-use domain::debt::ZeroLinkedObligationsReader;
 use infrastructure::{
     db::pool::create_service_pool,
     events::EventBridgePublisher,
     repositories::{
-        DsqlExchangeRateRepository, DsqlFamilyRepository, DsqlLoanKindRepository,
-        DsqlLoanRepository,
+        DsqlExchangeRateRepository, DsqlFamilyRepository, DsqlLinkedObligationsReader,
+        DsqlLoanKindRepository, DsqlLoanRepository,
     },
 };
 
@@ -30,8 +29,8 @@ async fn main() -> Result<(), lambda_http::Error> {
     let loan_kind_repo = Arc::new(DsqlLoanKindRepository::new(pool.clone()));
     let loan_repo = Arc::new(DsqlLoanRepository::new(pool.clone()));
     let membership_reader = Arc::new(DsqlFamilyRepository::new(pool.clone()));
-    let rate_reader = Arc::new(DsqlExchangeRateRepository::new(pool));
-    let obligations_reader = Arc::new(ZeroLinkedObligationsReader);
+    let rate_reader = Arc::new(DsqlExchangeRateRepository::new(pool.clone()));
+    let obligations_reader = Arc::new(DsqlLinkedObligationsReader::new(pool));
     let publisher = Arc::new(EventBridgePublisher::from_env(EVENT_SOURCE).await?);
     let app = ServiceBuilder::new()
         .map_request(strip_apigw_stage_prefix)

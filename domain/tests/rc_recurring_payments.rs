@@ -1,7 +1,8 @@
 //! Blind spec-backed conformance tests for `backend/specs/domain/recurring-payments.md`,
-//! Layer 1 (pure domain), Sprint 6 B1: registry and schedule (`RC-01..13`), payment records
-//! (`RC-22..26`), record reversal (`RC-28..30`) and authorization (`RC-32`). The (2a) / (2b)
-//! rules run in `infrastructure/tests` and `lambdas/recurring_service/tests`.
+//! Layer 1 (pure domain), Sprint 6 B1–B2: registry and schedule (`RC-01..13`), insurance link
+//! (`RC-17..20`), payment records (`RC-22..26`), record reversal (`RC-28..30`) and authorization
+//! (`RC-32`). The (2a) / (2b) rules run in `infrastructure/tests` and
+//! `lambdas/recurring_service/tests`.
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use rust_decimal::Decimal;
@@ -14,14 +15,15 @@ use domain::{
     events::DomainEvent,
     ledger::{AccountAccess, Category, CategoryKind, CategoryName, CategoryParams},
     recurring::{
-        PaymentFrequency, RawDueDay, RawFrequencyConfig, RecordPaymentInput, RecurringError,
-        RecurringEvent, RecurringKind, RecurringPayment, RecurringPaymentInput,
-        RecurringPaymentRecord, RecurringRefs, Schedule, UpdateRecurringPaymentInput,
-        advance_due_date, first_due_date_on_or_after, monthly_share_of,
+        LinkedLoanStatus, LinkedLoanView, PaymentFrequency, RawDueDay, RawFrequencyConfig,
+        RecordPaymentInput, RecurringError, RecurringEvent, RecurringKind, RecurringPayment,
+        RecurringPaymentInput, RecurringPaymentRecord, RecurringRefs, Schedule,
+        UpdateRecurringPaymentInput, advance_due_date, first_due_date_on_or_after,
+        monthly_share_of,
     },
     shared_kernel::{
-        AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, GuestPermission, MemberId,
-        NonNegativeMoney, PositiveMoney, RecurringPaymentRecordId, Role, SignedMoney,
+        AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, GuestPermission, LoanId,
+        MemberId, NonNegativeMoney, PositiveMoney, RecurringPaymentRecordId, Role, SignedMoney,
     },
 };
 
@@ -774,6 +776,343 @@ fn rc_13_soft_delete_keeps_the_item_and_blocks_every_later_lifecycle_call() {
     let input = w.update_input(&item);
     assert_eq!(item.update_at(w.m1, input, w.refs(), now()), deleted());
     assert_eq!(item.soft_delete_at(w.m1, now()), deleted());
+}
+
+// ─── RC-17..20: insurance link (slice B2) ────────────────────────────────────
+
+fn linked_loan_view(
+    family_id: FamilyId,
+    currency: &str,
+    status: LinkedLoanStatus,
+    is_deleted: bool,
+) -> LinkedLoanView {
+    LinkedLoanView {
+        loan_id: LoanId::new_v4(),
+        family_id,
+        currency: cur(currency),
+        status,
+        is_deleted,
+    }
+}
+
+fn insurance_input(
+    account_id: AccountId,
+    category_id: CategoryId,
+    loan_id: LoanId,
+) -> RecurringPaymentInput {
+    RecurringPaymentInput {
+        name: "Home insurance".to_owned(),
+        kind: RecurringKind::Insurance,
+        amount: money("1200.00", "EUR"),
+        is_variable_amount: false,
+        schedule: Schedule::try_new(
+            PaymentFrequency::Annual,
+            Some(RawFrequencyConfig {
+                due_day: Some(RawDueDay::Number(1)),
+                anchor_month: Some(3),
+            }),
+        )
+        .fixture(),
+        payment_account_id: account_id,
+        category_id,
+        linked_loan_id: Some(loan_id),
+        notes: None,
+    }
+}
+
+#[test]
+fn rc_17_only_insurance_may_carry_a_linked_loan_checked_before_loan_checks() {
+    let w = world();
+    let ae = account(w.m1.member_id(), "EUR");
+    let l1 = linked_loan_view(w.family, "EUR", LinkedLoanStatus::Active, false);
+    let refs = RecurringRefs {
+        account: Some(&ae),
+        category: Some(&w.category),
+        linked_loan: Some(&l1),
+    };
+
+    // (a) Insurance succeeds.
+    let (item, events) = RecurringPayment::register_at(
+        w.family,
+        w.m1,
+        insurance_input(ae.account_id, w.category.id(), l1.loan_id),
+        refs,
+        now(),
+    )
+    .unwrap();
+    assert_eq!(item.linked_loan_id(), Some(l1.loan_id));
+    assert!(events.is_empty());
+
+    // (b), (c) Every other kind fails with InsuranceLinkNotAllowed — even when the loan view is
+    // absent (checked before RC-18).
+    let no_loan_refs = RecurringRefs {
+        account: Some(&ae),
+        category: Some(&w.category),
+        linked_loan: None,
+    };
+    for kind in [
+        RecurringKind::Utility,
+        RecurringKind::Subscription,
+        RecurringKind::Rent,
+        RecurringKind::Other,
+    ] {
+        let mut input = insurance_input(ae.account_id, w.category.id(), l1.loan_id);
+        input.kind = kind;
+        assert_eq!(
+            RecurringPayment::register_at(w.family, w.m1, input, no_loan_refs, now()),
+            Err(DomainError::Recurring(
+                RecurringError::InsuranceLinkNotAllowed { kind }
+            ))
+        );
+    }
+}
+
+#[test]
+fn rc_18_linked_loan_must_be_own_family_live_and_not_paid_off() {
+    let w = world();
+    let ae = account(w.m1.member_id(), "EUR");
+    let f2 = FamilyId::new_v4();
+
+    // (a) Other family's loan -> LinkedLoanNotFound.
+    let l2 = linked_loan_view(f2, "EUR", LinkedLoanStatus::Active, false);
+    assert_eq!(
+        RecurringPayment::register_at(
+            w.family,
+            w.m1,
+            insurance_input(ae.account_id, w.category.id(), l2.loan_id),
+            RecurringRefs {
+                account: Some(&ae),
+                category: Some(&w.category),
+                linked_loan: Some(&l2),
+            },
+            now(),
+        ),
+        Err(DomainError::Recurring(RecurringError::LinkedLoanNotFound {
+            loan_id: l2.loan_id,
+        }))
+    );
+
+    // (b) Soft-deleted loan -> LinkedLoanDeleted.
+    let l3 = linked_loan_view(w.family, "EUR", LinkedLoanStatus::Active, true);
+    assert_eq!(
+        RecurringPayment::register_at(
+            w.family,
+            w.m1,
+            insurance_input(ae.account_id, w.category.id(), l3.loan_id),
+            RecurringRefs {
+                account: Some(&ae),
+                category: Some(&w.category),
+                linked_loan: Some(&l3),
+            },
+            now(),
+        ),
+        Err(DomainError::Recurring(RecurringError::LinkedLoanDeleted {
+            loan_id: l3.loan_id,
+        }))
+    );
+
+    // (c) Paid-off loan -> LinkedLoanNotActive.
+    let l4 = linked_loan_view(w.family, "EUR", LinkedLoanStatus::PaidOff, false);
+    assert_eq!(
+        RecurringPayment::register_at(
+            w.family,
+            w.m1,
+            insurance_input(ae.account_id, w.category.id(), l4.loan_id),
+            RecurringRefs {
+                account: Some(&ae),
+                category: Some(&w.category),
+                linked_loan: Some(&l4),
+            },
+            now(),
+        ),
+        Err(DomainError::Recurring(
+            RecurringError::LinkedLoanNotActive {
+                loan_id: l4.loan_id,
+                status: LinkedLoanStatus::PaidOff,
+            }
+        ))
+    );
+
+    // (d) Paused loan -> Ok.
+    let l5 = linked_loan_view(w.family, "EUR", LinkedLoanStatus::Paused, false);
+    let (paused_item, _) = RecurringPayment::register_at(
+        w.family,
+        w.m1,
+        insurance_input(ae.account_id, w.category.id(), l5.loan_id),
+        RecurringRefs {
+            account: Some(&ae),
+            category: Some(&w.category),
+            linked_loan: Some(&l5),
+        },
+        now(),
+    )
+    .unwrap();
+    assert_eq!(paused_item.linked_loan_id(), Some(l5.loan_id));
+
+    // (e) No loan returned by reader -> LinkedLoanNotFound.
+    let missing_id = LoanId::new_v4();
+    assert_eq!(
+        RecurringPayment::register_at(
+            w.family,
+            w.m1,
+            insurance_input(ae.account_id, w.category.id(), missing_id),
+            RecurringRefs {
+                account: Some(&ae),
+                category: Some(&w.category),
+                linked_loan: None,
+            },
+            now(),
+        ),
+        Err(DomainError::Recurring(RecurringError::LinkedLoanNotFound {
+            loan_id: missing_id,
+        }))
+    );
+}
+
+#[test]
+fn rc_19_linked_insurance_currency_must_match_loan_currency() {
+    let w = world();
+    let ae = account(w.m1.member_id(), "EUR");
+    let l1 = linked_loan_view(w.family, "EUR", LinkedLoanStatus::Active, false);
+
+    // (a) Same currency (EUR) -> Ok.
+    assert!(
+        RecurringPayment::register_at(
+            w.family,
+            w.m1,
+            insurance_input(ae.account_id, w.category.id(), l1.loan_id),
+            RecurringRefs {
+                account: Some(&ae),
+                category: Some(&w.category),
+                linked_loan: Some(&l1),
+            },
+            now(),
+        )
+        .is_ok()
+    );
+
+    // (b) MDL insurance with MDL account linked to EUR loan -> LinkedLoanCurrencyMismatch.
+    let mut mdl_input = insurance_input(w.account.account_id, w.category.id(), l1.loan_id);
+    mdl_input.amount = money("22000.00", "MDL");
+    assert_eq!(
+        RecurringPayment::register_at(
+            w.family,
+            w.m1,
+            mdl_input,
+            RecurringRefs {
+                account: Some(&w.account),
+                category: Some(&w.category),
+                linked_loan: Some(&l1),
+            },
+            now(),
+        ),
+        Err(DomainError::Recurring(
+            RecurringError::LinkedLoanCurrencyMismatch {
+                loan_id: l1.loan_id,
+                expected: cur("EUR"),
+                actual: cur("MDL"),
+            }
+        ))
+    );
+}
+
+#[test]
+fn rc_20_update_validates_loan_link_only_when_it_changes_and_checks_kind() {
+    let w = world();
+    let ae = account(w.m1.member_id(), "EUR");
+    let l1 = linked_loan_view(w.family, "EUR", LinkedLoanStatus::Active, false);
+    let (mut item, _) = RecurringPayment::register_at(
+        w.family,
+        w.m1,
+        insurance_input(ae.account_id, w.category.id(), l1.loan_id),
+        RecurringRefs {
+            account: Some(&ae),
+            category: Some(&w.category),
+            linked_loan: Some(&l1),
+        },
+        now(),
+    )
+    .fixture();
+
+    // L1 is later paid off.
+    let l1_paid_off = LinkedLoanView {
+        status: LinkedLoanStatus::PaidOff,
+        ..l1.clone()
+    };
+    let paid_off_refs = RecurringRefs {
+        account: Some(&ae),
+        category: Some(&w.category),
+        linked_loan: Some(&l1_paid_off),
+    };
+
+    // (a) Unchanged link on paid-off loan -> Ok; insurance stays active and linked.
+    let mut up_a = w.update_input(&item);
+    up_a.fields.amount = money("1300.00", "EUR");
+    assert_eq!(item.update_at(w.m1, up_a, paid_off_refs, now()), Ok(vec![]));
+    assert!(item.is_active());
+    assert_eq!(item.linked_loan_id(), Some(l1.loan_id));
+    assert_eq!(item.amount(), &positive("1300.00", "EUR"));
+
+    // (b) Kind changed to Other while keeping linked_loan_id -> InsuranceLinkNotAllowed.
+    let mut up_b = w.update_input(&item);
+    up_b.fields.kind = RecurringKind::Other;
+    assert_eq!(
+        item.update_at(w.m1, up_b, paid_off_refs, now()),
+        Err(DomainError::Recurring(
+            RecurringError::InsuranceLinkNotAllowed {
+                kind: RecurringKind::Other,
+            }
+        ))
+    );
+
+    // (c) Kind changed to Other and unlinked -> Ok.
+    let mut clone_c = item.clone();
+    let mut up_c = w.update_input(&clone_c);
+    up_c.fields.kind = RecurringKind::Other;
+    up_c.fields.linked_loan_id = None;
+    assert_eq!(
+        clone_c.update_at(w.m1, up_c, paid_off_refs, now()),
+        Ok(vec![])
+    );
+    assert_eq!(clone_c.linked_loan_id(), None);
+
+    // (d) Unlink keeping kind Insurance -> Ok.
+    let mut up_d = w.update_input(&item);
+    up_d.fields.linked_loan_id = None;
+    assert_eq!(item.update_at(w.m1, up_d, paid_off_refs, now()), Ok(vec![]));
+    assert_eq!(item.linked_loan_id(), None);
+
+    // (f) Re-linking to paid-off L1 after unlinking -> LinkedLoanNotActive.
+    let mut up_f = w.update_input(&item);
+    up_f.fields.linked_loan_id = Some(l1.loan_id);
+    assert_eq!(
+        item.update_at(w.m1, up_f, paid_off_refs, now()),
+        Err(DomainError::Recurring(
+            RecurringError::LinkedLoanNotActive {
+                loan_id: l1.loan_id,
+                status: LinkedLoanStatus::PaidOff,
+            }
+        ))
+    );
+
+    // (e) Linking to active EUR loan L6 -> Ok.
+    let l6 = linked_loan_view(w.family, "EUR", LinkedLoanStatus::Active, false);
+    let mut up_e = w.update_input(&item);
+    up_e.fields.linked_loan_id = Some(l6.loan_id);
+    assert_eq!(
+        item.update_at(
+            w.m1,
+            up_e,
+            RecurringRefs {
+                account: Some(&ae),
+                category: Some(&w.category),
+                linked_loan: Some(&l6),
+            },
+            now(),
+        ),
+        Ok(vec![])
+    );
+    assert_eq!(item.linked_loan_id(), Some(l6.loan_id));
 }
 
 // ─── RC-22..26: payment records ──────────────────────────────────────────────

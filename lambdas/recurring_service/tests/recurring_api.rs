@@ -976,3 +976,132 @@ async fn rc_15_list_orders_filters_and_never_leaks_other_families() -> Result<()
     .await?;
     Ok(())
 }
+
+// ─── Insurance link over HTTP (RC-17..20, slice B2) ───────────────────────────
+
+fn insurance_post_body(
+    account_id: domain::shared_kernel::AccountId,
+    category_id: domain::shared_kernel::CategoryId,
+    loan_id: LoanId,
+) -> Value {
+    json!({
+        "name": "Home insurance",
+        "kind": "insurance",
+        "amount": { "amount": "1200.00", "currency": "EUR" },
+        "is_variable_amount": false,
+        "frequency": "annual",
+        "frequency_config": { "due_day": 1, "anchor_month": 3 },
+        "payment_account_id": account_id,
+        "category_id": category_id,
+        "linked_loan_id": loan_id
+    })
+}
+
+#[tokio::test]
+async fn rc_17_rc_18_rc_19_insurance_link_wire_codes_over_http() -> Result<()> {
+    use domain::recurring::{LinkedLoanStatus, LinkedLoanView};
+    use domain::shared_kernel::CurrencyCode;
+
+    let ctx = Ctx::new()?;
+    let fx = &ctx.fx;
+    let ae = account(fx.member.member_id, "EUR", false)?;
+    ctx.world.add_account(fx.family_id, ae.clone()).await;
+
+    let eur = CurrencyCode::try_new("EUR")?;
+    let l1_active = LoanId::new_v4();
+    let l2_other = LoanId::new_v4();
+    let l3_deleted = LoanId::new_v4();
+    let l4_paid_off = LoanId::new_v4();
+    let l5_paused = LoanId::new_v4();
+    let missing_loan = LoanId::new_v4();
+
+    for view in [
+        LinkedLoanView {
+            loan_id: l1_active,
+            family_id: fx.family_id,
+            currency: eur.clone(),
+            status: LinkedLoanStatus::Active,
+            is_deleted: false,
+        },
+        LinkedLoanView {
+            loan_id: l2_other,
+            family_id: fx.other_family_id,
+            currency: eur.clone(),
+            status: LinkedLoanStatus::Active,
+            is_deleted: false,
+        },
+        LinkedLoanView {
+            loan_id: l3_deleted,
+            family_id: fx.family_id,
+            currency: eur.clone(),
+            status: LinkedLoanStatus::Active,
+            is_deleted: true,
+        },
+        LinkedLoanView {
+            loan_id: l4_paid_off,
+            family_id: fx.family_id,
+            currency: eur.clone(),
+            status: LinkedLoanStatus::PaidOff,
+            is_deleted: false,
+        },
+        LinkedLoanView {
+            loan_id: l5_paused,
+            family_id: fx.family_id,
+            currency: eur,
+            status: LinkedLoanStatus::Paused,
+            is_deleted: false,
+        },
+    ] {
+        ctx.world.add_loan(view).await;
+    }
+
+    // RC-17 (a): Insurance + active EUR loan -> 201.
+    let cat_id = fx.category.id();
+    let ok_body = insurance_post_body(ae.account_id, cat_id, l1_active);
+    let (status, created) = ctx.create(&ok_body).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["linked_loan_id"], json!(l1_active));
+
+    // RC-17 (b): non-insurance with linked_loan_id -> 422 INSURANCE_LINK_NOT_ALLOWED (before loan check).
+    ctx.assert_create_problem(
+        &with(
+            insurance_post_body(ae.account_id, cat_id, missing_loan),
+            "kind",
+            json!("utility"),
+        ),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "INSURANCE_LINK_NOT_ALLOWED",
+    )
+    .await?;
+
+    // RC-18: other family -> 404, deleted -> 410, paid_off -> 409, missing -> 404, paused -> 201.
+    for (loan_id, expected_status, expected_code) in [
+        (l2_other, StatusCode::NOT_FOUND, "LOAN_NOT_FOUND"),
+        (l3_deleted, StatusCode::GONE, "LOAN_DELETED"),
+        (l4_paid_off, StatusCode::CONFLICT, "LOAN_NOT_ACTIVE"),
+        (missing_loan, StatusCode::NOT_FOUND, "LOAN_NOT_FOUND"),
+    ] {
+        ctx.assert_create_problem(
+            &insurance_post_body(ae.account_id, cat_id, loan_id),
+            expected_status,
+            expected_code,
+        )
+        .await?;
+    }
+    let (status, paused_resp) = ctx
+        .create(&insurance_post_body(ae.account_id, cat_id, l5_paused))
+        .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(paused_resp["linked_loan_id"], json!(l5_paused));
+
+    // RC-19: MDL insurance linked to EUR loan -> 422 CURRENCY_MISMATCH.
+    let mut mdl_body = insurance_post_body(fx.account.account_id, cat_id, l1_active);
+    mdl_body["amount"] = json!({ "amount": "22000.00", "currency": "MDL" });
+    ctx.assert_create_problem(
+        &mdl_body,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "CURRENCY_MISMATCH",
+    )
+    .await?;
+    Ok(())
+}

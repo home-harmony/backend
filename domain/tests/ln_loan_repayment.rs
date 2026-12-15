@@ -1790,6 +1790,7 @@ fn active_plan_loan(
         balance: non_neg_eur(balance),
         annual_rate_fraction: rate,
         minimum: non_neg_eur(minimum),
+        debt_service_cost: None,
         status: PlanLoanStatus::Active,
     }
 }
@@ -2196,6 +2197,7 @@ fn arb_plan_loans() -> impl PropStrategy<Value = (Vec<PlanLoanInput>, Decimal)> 
                 balance: non_neg_eur(Decimal::new(bal_cents, 2)),
                 annual_rate_fraction: Decimal::new(rate_micros, 6),
                 minimum: non_neg_eur(Decimal::new(min_cents, 2)),
+                debt_service_cost: None,
                 status: PlanLoanStatus::Active,
             })
             .collect();

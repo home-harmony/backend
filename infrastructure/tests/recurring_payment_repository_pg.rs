@@ -17,6 +17,10 @@ use domain::{
     accounts::{
         AccountKind, AccountName, PaymentAccount, PaymentAccountRepository, RegisterAccountParams,
     },
+    debt::{
+        AnnualInterestRate, LinkedObligationsReader, Loan, LoanName, LoanRepository,
+        RegisterLoanParams,
+    },
     errors::DomainError,
     family::{Family, FamilyName, FamilyRepository, MemberDisplayName},
     ledger::CategoryKind,
@@ -27,17 +31,20 @@ use domain::{
         RecurringPaymentParams, RecurringPaymentRecord, RecurringPaymentRepository, Schedule,
     },
     shared_kernel::{
-        AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, PositiveMoney, Role,
-        SignedMoney, UserId,
+        AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, LoanId, NonNegativeMoney,
+        PositiveMoney, Role, SignedMoney, UserId,
     },
 };
 use infrastructure::{
     db::{
         migrations::run_postgres_migrations,
-        seed::{SYSTEM_CATEGORIES, seed_system_categories},
+        seed::{
+            SYSTEM_CATEGORIES, SYSTEM_LOAN_KINDS, seed_system_categories, seed_system_loan_kinds,
+        },
     },
     repositories::{
-        DsqlFamilyRepository, DsqlPaymentAccountRepository, DsqlRecurringPaymentRepository,
+        DsqlFamilyRepository, DsqlLinkedObligationsReader, DsqlLoanKindRepository,
+        DsqlLoanRepository, DsqlPaymentAccountRepository, DsqlRecurringPaymentRepository,
     },
 };
 
@@ -532,6 +539,7 @@ async fn start_migrated_postgres() -> Result<(ContainerAsync<Postgres>, PgPool)>
         .await?;
     run_postgres_migrations(&pool).await?;
     seed_system_categories(&pool).await?;
+    seed_system_loan_kinds(&pool).await?;
     Ok((container, pool))
 }
 
@@ -581,4 +589,353 @@ async fn seed_fixture(pool: &PgPool, name: &str) -> Result<Fixture> {
         category_id: CategoryId::from_uuid_unchecked(category.id),
         now,
     })
+}
+
+async fn seed_loan(pool: &PgPool, f: &Fixture, name: &str, currency: &str) -> Result<LoanId> {
+    use domain::debt::LoanKindRepository;
+
+    let kind_id = domain::shared_kernel::LoanKindId::from_uuid_unchecked(SYSTEM_LOAN_KINDS[0].id);
+    let kind = DsqlLoanKindRepository::new(pool.clone())
+        .find_visible_by_id(f.family_id, kind_id)
+        .await?
+        .context("seeded system loan kind")?;
+    let code = CurrencyCode::try_new(currency)?;
+    let (loan, _) = Loan::register_at(
+        RegisterLoanParams {
+            family_id: f.family_id,
+            actor: f.owner,
+            name: LoanName::try_new(name)?,
+            lender: None,
+            principal: PositiveMoney::new(Decimal::new(1_000_000, 2), code.clone())?,
+            current_balance: Some(PositiveMoney::new(
+                Decimal::new(1_000_000, 2),
+                code.clone(),
+            )?),
+            annual_interest_rate: AnnualInterestRate::from_percent_str("12")?,
+            monthly_payment: PositiveMoney::new(Decimal::new(25_000, 2), code)?,
+            next_payment_date: d(2027, 1, 15),
+            payment_due_day: Some(15),
+            opened_date: d(2025, 1, 1),
+            expected_payoff_date: None,
+        },
+        &kind,
+        f.now,
+    )?;
+    let id = loan.id();
+    DsqlLoanRepository::new(pool.clone())
+        .insert_new(&loan)
+        .await?;
+    Ok(id)
+}
+
+fn schedule_for(freq: PaymentFrequency) -> Result<Schedule, DomainError> {
+    match freq {
+        PaymentFrequency::Monthly => monthly_on_15th(),
+        PaymentFrequency::Quarterly | PaymentFrequency::Annual => Schedule::try_new(
+            freq,
+            Some(RawFrequencyConfig {
+                due_day: Some(RawDueDay::Number(1)),
+                anchor_month: Some(3),
+            }),
+        ),
+        PaymentFrequency::Irregular => Schedule::try_new(PaymentFrequency::Irregular, None),
+    }
+}
+
+struct ItemSpec<'a> {
+    name: &'a str,
+    kind: RecurringKind,
+    freq: PaymentFrequency,
+    amount_cents: i64,
+    currency: &'a str,
+    linked_loan_id: Option<LoanId>,
+    is_active: bool,
+    deleted: bool,
+}
+
+async fn insert_item(
+    repo: &DsqlRecurringPaymentRepository,
+    f: &Fixture,
+    spec: ItemSpec<'_>,
+) -> Result<()> {
+    let mut params = f.item(spec.name, d(2027, 1, 15));
+    params.kind = spec.kind;
+    params.schedule = schedule_for(spec.freq)?;
+    params.amount = PositiveMoney::new(
+        Decimal::new(spec.amount_cents, 2),
+        CurrencyCode::try_new(spec.currency)?,
+    )?;
+    params.linked_loan_id = spec.linked_loan_id;
+    params.is_active = spec.is_active;
+    params.deleted_at = spec.deleted.then_some(f.now);
+    if spec.freq == PaymentFrequency::Irregular {
+        params.next_due_date = None;
+    }
+    repo.insert_new(&RecurringPayment::reconstitute(params))
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn rc_21_obligations_by_loan_rounds_per_item_and_isolates_families() -> Result<()> {
+    let (_container, pool) = start_migrated_postgres().await?;
+    let repo = DsqlRecurringPaymentRepository::new(pool.clone());
+    let reader = DsqlLinkedObligationsReader::new(pool.clone());
+    let f1 = seed_fixture(&pool, "RC21 One").await?;
+    let f2 = seed_fixture(&pool, "RC21 Two").await?;
+
+    let l1 = seed_loan(&pool, &f1, "L1", "EUR").await?;
+    let l2 = seed_loan(&pool, &f1, "L2", "MDL").await?;
+    let l3 = seed_loan(&pool, &f1, "L3", "EUR").await?;
+    let l4 = seed_loan(&pool, &f1, "L4", "EUR").await?;
+    let l9 = seed_loan(&pool, &f2, "L9", "EUR").await?;
+
+    let f1_specs = [
+        // I1, I2: Annual 1000.00 EUR -> 83.33 each; I3: Monthly 25.50 EUR -> 192.16 (not 192.17).
+        ItemSpec {
+            name: "I1",
+            kind: RecurringKind::Insurance,
+            freq: PaymentFrequency::Annual,
+            amount_cents: 100_000,
+            currency: "EUR",
+            linked_loan_id: Some(l1),
+            is_active: true,
+            deleted: false,
+        },
+        ItemSpec {
+            name: "I2",
+            kind: RecurringKind::Insurance,
+            freq: PaymentFrequency::Annual,
+            amount_cents: 100_000,
+            currency: "EUR",
+            linked_loan_id: Some(l1),
+            is_active: true,
+            deleted: false,
+        },
+        ItemSpec {
+            name: "I3",
+            kind: RecurringKind::Insurance,
+            freq: PaymentFrequency::Monthly,
+            amount_cents: 2_550,
+            currency: "EUR",
+            linked_loan_id: Some(l1),
+            is_active: true,
+            deleted: false,
+        },
+        // I4: inactive, I5: soft-deleted -> excluded.
+        ItemSpec {
+            name: "I4",
+            kind: RecurringKind::Insurance,
+            freq: PaymentFrequency::Quarterly,
+            amount_cents: 10_000,
+            currency: "EUR",
+            linked_loan_id: Some(l1),
+            is_active: false,
+            deleted: false,
+        },
+        ItemSpec {
+            name: "I5",
+            kind: RecurringKind::Insurance,
+            freq: PaymentFrequency::Monthly,
+            amount_cents: 4_000,
+            currency: "EUR",
+            linked_loan_id: Some(l1),
+            is_active: true,
+            deleted: true,
+        },
+        // I6: Quarterly 250.00 MDL -> 83.33 MDL.
+        ItemSpec {
+            name: "I6",
+            kind: RecurringKind::Insurance,
+            freq: PaymentFrequency::Quarterly,
+            amount_cents: 25_000,
+            currency: "MDL",
+            linked_loan_id: Some(l2),
+            is_active: true,
+            deleted: false,
+        },
+        // I7: Irregular 500.00 EUR -> share 0, L3 absent.
+        ItemSpec {
+            name: "I7",
+            kind: RecurringKind::Insurance,
+            freq: PaymentFrequency::Irregular,
+            amount_cents: 50_000,
+            currency: "EUR",
+            linked_loan_id: Some(l3),
+            is_active: true,
+            deleted: false,
+        },
+        // I8: unlinked subscription -> excluded.
+        ItemSpec {
+            name: "I8",
+            kind: RecurringKind::Subscription,
+            freq: PaymentFrequency::Monthly,
+            amount_cents: 999,
+            currency: "EUR",
+            linked_loan_id: None,
+            is_active: true,
+            deleted: false,
+        },
+    ];
+    for spec in f1_specs {
+        insert_item(&repo, &f1, spec).await?;
+    }
+    // I9: family F2 -> isolated.
+    insert_item(
+        &repo,
+        &f2,
+        ItemSpec {
+            name: "I9",
+            kind: RecurringKind::Insurance,
+            freq: PaymentFrequency::Monthly,
+            amount_cents: 7_000,
+            currency: "EUR",
+            linked_loan_id: Some(l9),
+            is_active: true,
+            deleted: false,
+        },
+    )
+    .await?;
+
+    let map = reader.obligations_by_loan(f1.family_id).await?;
+    assert_eq!(map.len(), 2);
+    assert_eq!(
+        map.get(&l1),
+        Some(&NonNegativeMoney::new(
+            Decimal::new(19_216, 2),
+            CurrencyCode::try_new("EUR")?
+        )?)
+    );
+    assert_eq!(
+        map.get(&l2),
+        Some(&NonNegativeMoney::new(
+            Decimal::new(8_333, 2),
+            CurrencyCode::try_new("MDL")?
+        )?)
+    );
+    assert!(!map.contains_key(&l3), "irregular-only loan is absent");
+    assert!(
+        !map.contains_key(&l4),
+        "loan without linked insurance is absent"
+    );
+    assert!(!map.contains_key(&l9), "other family's loan is isolated");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p infrastructure -- --ignored)"]
+async fn ln_58_linked_obligations_and_counts_match_insurance_set_s() -> Result<()> {
+    let (_container, pool) = start_migrated_postgres().await?;
+    let repo = DsqlRecurringPaymentRepository::new(pool.clone());
+    let reader = DsqlLinkedObligationsReader::new(pool.clone());
+    let f = seed_fixture(&pool, "LN58 One").await?;
+    let f2 = seed_fixture(&pool, "LN58 Two").await?;
+
+    let l1 = seed_loan(&pool, &f, "L1", "EUR").await?;
+    let l2 = seed_loan(&pool, &f, "L2", "EUR").await?;
+    let l3 = seed_loan(&pool, &f, "L3", "EUR").await?;
+    let l_other = seed_loan(&pool, &f2, "LO", "EUR").await?;
+
+    // Insurance set S:
+    let specs = [
+        ItemSpec {
+            name: "I1",
+            kind: RecurringKind::Insurance,
+            freq: PaymentFrequency::Monthly,
+            amount_cents: 2_500,
+            currency: "EUR",
+            linked_loan_id: Some(l1),
+            is_active: true,
+            deleted: false,
+        },
+        ItemSpec {
+            name: "I2",
+            kind: RecurringKind::Insurance,
+            freq: PaymentFrequency::Annual,
+            amount_cents: 100_000,
+            currency: "EUR",
+            linked_loan_id: Some(l1),
+            is_active: true,
+            deleted: false,
+        },
+        ItemSpec {
+            name: "I3",
+            kind: RecurringKind::Insurance,
+            freq: PaymentFrequency::Quarterly,
+            amount_cents: 30_000,
+            currency: "EUR",
+            linked_loan_id: Some(l1),
+            is_active: false,
+            deleted: false,
+        },
+        ItemSpec {
+            name: "I4",
+            kind: RecurringKind::Insurance,
+            freq: PaymentFrequency::Monthly,
+            amount_cents: 4_000,
+            currency: "EUR",
+            linked_loan_id: Some(l1),
+            is_active: true,
+            deleted: true,
+        },
+        ItemSpec {
+            name: "I5",
+            kind: RecurringKind::Insurance,
+            freq: PaymentFrequency::Irregular,
+            amount_cents: 50_000,
+            currency: "EUR",
+            linked_loan_id: Some(l2),
+            is_active: true,
+            deleted: false,
+        },
+        ItemSpec {
+            name: "I6",
+            kind: RecurringKind::Insurance,
+            freq: PaymentFrequency::Quarterly,
+            amount_cents: 30_000,
+            currency: "EUR",
+            linked_loan_id: Some(l2),
+            is_active: true,
+            deleted: false,
+        },
+    ];
+    for spec in specs {
+        insert_item(&repo, &f, spec).await?;
+    }
+    insert_item(
+        &repo,
+        &f2,
+        ItemSpec {
+            name: "IO",
+            kind: RecurringKind::Insurance,
+            freq: PaymentFrequency::Monthly,
+            amount_cents: 5_000,
+            currency: "EUR",
+            linked_loan_id: Some(l_other),
+            is_active: true,
+            deleted: false,
+        },
+    )
+    .await?;
+
+    let obligations = reader.obligations_by_loan(f.family_id).await?;
+    assert_eq!(obligations.len(), 2);
+    assert_eq!(
+        obligations.get(&l1),
+        Some(&NonNegativeMoney::new(Decimal::new(10_833, 2), eur_code())?)
+    );
+    assert_eq!(
+        obligations.get(&l2),
+        Some(&NonNegativeMoney::new(Decimal::new(10_000, 2), eur_code())?)
+    );
+    assert!(!obligations.contains_key(&l3));
+    assert!(!obligations.contains_key(&l_other));
+
+    let counts = reader.linked_insurance_counts(f.family_id).await?;
+    assert_eq!(counts.get(&l1).copied(), Some(2));
+    assert_eq!(counts.get(&l2).copied(), Some(2));
+    assert!(!counts.contains_key(&l3));
+    assert!(!counts.contains_key(&l_other));
+    Ok(())
 }

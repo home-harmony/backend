@@ -16,9 +16,9 @@ use api::{
 use domain::{
     debt::{
         AnnualInterestRate, DebtError, LINKABLE_LOAN_KIND_CODE, LenderName,
-        LinkedAccountBalanceReader, Loan, LoanKind, LoanKindRepository, LoanName, LoanRepository,
-        LoanWithKind, RegisterLoanParams, UpdateLoanParams, apply_linked_balances,
-        derive_linked_balance,
+        LinkedAccountBalanceReader, LinkedObligationsReader, Loan, LoanKind, LoanKindRepository,
+        LoanName, LoanRepository, LoanWithKind, RegisterLoanParams, UpdateLoanParams,
+        apply_linked_balances, derive_linked_balance,
     },
     errors::DomainError,
     shared_kernel::{AccountId, EventPublisher, LoanId, LoanKindId},
@@ -44,7 +44,7 @@ where
     L: LoanRepository + LinkedAccountBalanceReader + Send + Sync + 'static,
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
-    O: Send + Sync + 'static,
+    O: LinkedObligationsReader + Send + Sync + 'static,
     P: Send + Sync + 'static,
 {
     let params = match query {
@@ -58,7 +58,14 @@ where
             .into_response();
         }
     };
-    match list_loans_workflow(&*state.loan_repo, &claims, params).await {
+    match list_loans_workflow(
+        &*state.loan_repo,
+        &*state.obligations_reader,
+        &claims,
+        params,
+    )
+    .await
+    {
         Ok(resp) => ok(resp).into_response(),
         Err(err) => domain_error_response(err),
     }
@@ -101,14 +108,21 @@ where
     L: LoanRepository + LinkedAccountBalanceReader + Send + Sync + 'static,
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
-    O: Send + Sync + 'static,
+    O: LinkedObligationsReader + Send + Sync + 'static,
     P: Send + Sync + 'static,
 {
     let loan_id = match parse_path_loan_id(&raw_id) {
         Ok(id) => id,
         Err(resp) => return *resp,
     };
-    match get_loan_workflow(&*state.loan_repo, &claims, loan_id).await {
+    match get_loan_workflow(
+        &*state.loan_repo,
+        &*state.obligations_reader,
+        &claims,
+        loan_id,
+    )
+    .await
+    {
         Ok(resp) => ok(resp).into_response(),
         Err(err) => domain_error_response(err),
     }
@@ -126,7 +140,7 @@ where
     L: LoanRepository + LinkedAccountBalanceReader + Send + Sync + 'static,
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
-    O: Send + Sync + 'static,
+    O: LinkedObligationsReader + Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let loan_id = match parse_path_loan_id(&raw_id) {
@@ -185,7 +199,7 @@ where
     L: LoanRepository + LinkedAccountBalanceReader + Send + Sync + 'static,
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
-    O: Send + Sync + 'static,
+    O: LinkedObligationsReader + Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let loan_id = match parse_path_loan_id(&raw_id) {
@@ -210,7 +224,7 @@ where
     L: LoanRepository + LinkedAccountBalanceReader + Send + Sync + 'static,
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
-    O: Send + Sync + 'static,
+    O: LinkedObligationsReader + Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let loan_id = match parse_path_loan_id(&raw_id) {
@@ -227,29 +241,49 @@ fn invalid_json(detail: &str) -> Response {
     ApiError::problem(StatusCode::BAD_REQUEST, "INVALID_JSON", detail).into_response()
 }
 
-async fn list_loans_workflow<L: LoanRepository + LinkedAccountBalanceReader>(
+async fn list_loans_workflow<L, O>(
     repo: &L,
+    obligations_reader: &O,
     claims: &AuthClaims,
     query: ListLoansQuery,
-) -> Result<ListLoansResponse, DomainError> {
+) -> Result<ListLoansResponse, DomainError>
+where
+    L: LoanRepository + LinkedAccountBalanceReader,
+    O: LinkedObligationsReader,
+{
     let mut rows = repo
         .list_for_family(claims.family_id, query.include_deleted)
         .await?;
     let mut loans: Vec<&mut Loan> = rows.iter_mut().map(|pair| &mut pair.loan).collect();
     apply_linked_balances(repo, claims.family_id, &mut loans).await?;
-    let items = rows.iter().map(LoanResponse::from_with_kind).collect();
+    let counts = obligations_reader
+        .linked_insurance_counts(claims.family_id)
+        .await?;
+    let items = rows
+        .iter()
+        .map(|pair| {
+            let count = counts.get(&pair.loan.id()).copied().unwrap_or(0);
+            LoanResponse::from_with_kind(pair, count)
+        })
+        .collect();
     Ok(ListLoansResponse { items })
 }
 
-async fn get_loan_workflow<L: LoanRepository + LinkedAccountBalanceReader>(
+async fn get_loan_workflow<L, O>(
     repo: &L,
+    obligations_reader: &O,
     claims: &AuthClaims,
     loan_id: LoanId,
-) -> Result<LoanDetailResponse, DomainError> {
+) -> Result<LoanDetailResponse, DomainError>
+where
+    L: LoanRepository + LinkedAccountBalanceReader,
+    O: LinkedObligationsReader,
+{
     let mut pair = find_loan(repo, claims, loan_id).await?;
     pair.loan.ensure_active()?;
     apply_linked_balances(repo, claims.family_id, &mut [&mut pair.loan]).await?;
-    LoanDetailResponse::from_with_kind(&pair)
+    let count = linked_insurance_count_for(obligations_reader, claims.family_id, loan_id).await?;
+    LoanDetailResponse::from_with_kind(&pair, count)
 }
 
 async fn create_loan_workflow<K, L, M, E, O, P>(
@@ -285,7 +319,7 @@ where
     };
     publish_best_effort(&*state.publisher, &events).await;
     apply_linked_balances(&*state.loan_repo, claims.family_id, &mut [&mut loan]).await?;
-    Ok(LoanResponse::new(&loan, kind.name().clone()))
+    Ok(LoanResponse::new(&loan, kind.name().clone(), 0))
 }
 
 async fn update_loan_workflow<K, L, M, E, O, P>(
@@ -297,6 +331,7 @@ async fn update_loan_workflow<K, L, M, E, O, P>(
 where
     K: LoanKindRepository,
     L: LoanRepository + LinkedAccountBalanceReader,
+    O: LinkedObligationsReader,
     P: EventPublisher,
 {
     let loan_kind_id = req.loan_kind_id;
@@ -314,7 +349,9 @@ where
     publish_best_effort(&*state.publisher, &updated.events).await;
     let mut loan = updated.value;
     apply_linked_balances(&*state.loan_repo, claims.family_id, &mut [&mut loan]).await?;
-    Ok(LoanResponse::new(&loan, kind.name().clone()))
+    let count =
+        linked_insurance_count_for(&*state.obligations_reader, claims.family_id, loan_id).await?;
+    Ok(LoanResponse::new(&loan, kind.name().clone(), count))
 }
 
 async fn delete_loan_workflow<K, L, M, E, O, P>(
@@ -347,6 +384,7 @@ async fn link_loan_workflow<K, L, M, E, O, P>(
 where
     K: LoanKindRepository,
     L: LoanRepository + LinkedAccountBalanceReader,
+    O: LinkedObligationsReader,
     P: EventPublisher,
 {
     let kind = find_linkable_kind(&*state.loan_kind_repo, claims).await?;
@@ -367,7 +405,9 @@ where
     publish_best_effort(&*state.publisher, &updated.events).await;
     let mut loan = updated.value;
     apply_linked_balances(&*state.loan_repo, claims.family_id, &mut [&mut loan]).await?;
-    Ok(LoanResponse::new(&loan, kind.name().clone()))
+    let count =
+        linked_insurance_count_for(&*state.obligations_reader, claims.family_id, loan_id).await?;
+    Ok(LoanResponse::new(&loan, kind.name().clone(), count))
 }
 
 async fn unlink_loan_workflow<K, L, M, E, O, P>(
@@ -377,6 +417,7 @@ async fn unlink_loan_workflow<K, L, M, E, O, P>(
 ) -> Result<LoanResponse, DomainError>
 where
     L: LoanRepository + LinkedAccountBalanceReader,
+    O: LinkedObligationsReader,
     P: EventPublisher,
 {
     let pair = find_loan(&*state.loan_repo, claims, loan_id).await?;
@@ -411,7 +452,22 @@ where
         })
         .await?;
     publish_best_effort(&*state.publisher, &updated.events).await;
-    Ok(LoanResponse::new(&updated.value, pair.loan_kind_name))
+    let count =
+        linked_insurance_count_for(&*state.obligations_reader, claims.family_id, loan_id).await?;
+    Ok(LoanResponse::new(
+        &updated.value,
+        pair.loan_kind_name,
+        count,
+    ))
+}
+
+async fn linked_insurance_count_for<O: LinkedObligationsReader>(
+    reader: &O,
+    family_id: domain::shared_kernel::FamilyId,
+    loan_id: LoanId,
+) -> Result<u32, DomainError> {
+    let counts = reader.linked_insurance_counts(family_id).await?;
+    Ok(counts.get(&loan_id).copied().unwrap_or(0))
 }
 
 async fn find_loan<L: LoanRepository>(
