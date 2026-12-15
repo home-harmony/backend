@@ -3,25 +3,55 @@ name = "planning_service"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "FamilyLedger — Savings Goals HTTP Lambda service (Sprint 6; B0 skeleton: routes answer 501)."
+description = "FamilyLedger — Savings Goals HTTP Lambda service and planning_events consumer (Sprint 6)."
+
+[lib]
+path = "src/lib.rs"
 
 [[bin]]
 name = "planning_service"
 path = "src/main.rs"
 
+[[bin]]
+name = "planning_events"
+path = "src/bin/planning_events.rs"
+
 [dependencies]
 api = { path = "../../api" }
+domain = { path = "../../domain" }
 infrastructure = { path = "../../infrastructure" }
 
 # ── HTTP / Lambda ──────────────────────────────────────────────────────────────
+aws_lambda_events = { workspace = true, features = ["sqs"] }
+axum = { workspace = true }
 lambda_http = { workspace = true }
+lambda_runtime = { workspace = true }
 tower = { workspace = true }
 
 # ── Async runtime ──────────────────────────────────────────────────────────────
 tokio = { workspace = true }
 
+# ── Serialization ──────────────────────────────────────────────────────────────
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# ── Domain types ───────────────────────────────────────────────────────────────
+chrono = { workspace = true }
+rust_decimal = { workspace = true }
+uuid = { workspace = true }
+
 # ── Observability ──────────────────────────────────────────────────────────────
+tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+infrastructure = { path = "../../infrastructure", features = ["test-utils"] }
+ledger_service = { path = "../ledger_service" }
+rust_decimal_macros = { workspace = true }
+sqlx = { workspace = true }
+testcontainers-modules = { workspace = true }
+tower = { workspace = true, features = ["util"] }
 
 [lints]
 workspace = true

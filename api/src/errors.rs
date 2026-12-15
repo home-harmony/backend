@@ -12,7 +12,8 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use domain::{
     accounts::AccountsError, budget::BudgetError, debt::DebtError, errors::DomainError,
-    family::FamilyError, fx::FxError, ledger::LedgerError, recurring::RecurringError,
+    family::FamilyError, fx::FxError, ledger::LedgerError, planning::PlanningError,
+    recurring::RecurringError,
 };
 
 const PROBLEM_JSON_CONTENT_TYPE: &str = "application/problem+json";
@@ -140,6 +141,7 @@ fn domain_error_status_and_code(err: &DomainError) -> (StatusCode, &'static str)
         E::Fx(e) => fx_status_and_code(e),
         E::Recurring(e) => recurring_status_and_code(e),
         E::Budget(e) => budget_status_and_code(e),
+        E::Planning(e) => planning_status_and_code(e),
         E::InsufficientRole { .. } => (S::FORBIDDEN, "INSUFFICIENT_ROLE"),
         E::AccountNotFound { .. } => (S::NOT_FOUND, "ACCOUNT_NOT_FOUND"),
         E::CategoryNotFound { .. } => (S::NOT_FOUND, "CATEGORY_NOT_FOUND"),
@@ -321,6 +323,26 @@ fn budget_status_and_code(err: &BudgetError) -> (StatusCode, &'static str) {
     }
 }
 
+fn planning_status_and_code(err: &PlanningError) -> (StatusCode, &'static str) {
+    use PlanningError as E;
+    use StatusCode as S;
+    match err {
+        E::InvalidGoalName { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_GOAL_NAME"),
+        E::InvalidGoalIcon { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_GOAL_ICON"),
+        E::InvalidTargetDate { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_TARGET_DATE"),
+        E::InvalidContributionNote { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_CONTRIBUTION_NOTE"),
+        E::InvalidContributionDate { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_PAYMENT_DATE"),
+        E::GoalNotFound { .. } => (S::NOT_FOUND, "GOAL_NOT_FOUND"),
+        E::GoalContributionNotFound { .. } => (S::NOT_FOUND, "GOAL_CONTRIBUTION_NOT_FOUND"),
+        E::GoalNotActive { .. } | E::InvalidGoalStatusTransition { .. } => {
+            (S::CONFLICT, "GOAL_NOT_ACTIVE")
+        }
+        E::GoalContributionNotReversible { .. } => {
+            (S::CONFLICT, "GOAL_CONTRIBUTION_NOT_REVERSIBLE")
+        }
+    }
+}
+
 // ─── Tests ────────────────────────────────────────────────────────────────────
 #[cfg(test)]
 mod tests {
@@ -331,9 +353,10 @@ mod tests {
     };
     use domain::accounts::AccountKind;
     use domain::debt::LoanStatus;
+    use domain::planning::GoalStatus;
     use domain::shared_kernel::{
-        AccountId, CategoryId, CurrencyCode, FamilyId, LoanId, LoanKindId, LoanPaymentId, MemberId,
-        Role, TransactionId, UserId, YearMonth,
+        AccountId, CategoryId, CurrencyCode, FamilyId, GoalContributionId, GoalId, LoanId,
+        LoanKindId, LoanPaymentId, MemberId, Role, TransactionId, UserId, YearMonth,
     };
     use rust_decimal::Decimal;
     use serde::Deserialize;
@@ -436,6 +459,7 @@ mod tests {
         cases.extend(sprint_3_tx_idempotency_error_cases());
         cases.extend(sprint_4_debt_non_validation_cases());
         cases.extend(sprint_5_linking_cases());
+        cases.extend(sprint_6_planning_non_validation_cases());
         cases
     }
 
@@ -575,6 +599,7 @@ mod tests {
         cases.extend(sprint_3_account_category_validation_cases());
         cases.extend(sprint_3_ledger_validation_cases());
         cases.extend(sprint_4_debt_validation_cases());
+        cases.extend(sprint_6_planning_validation_cases());
         cases
     }
 
@@ -924,6 +949,69 @@ mod tests {
             "EXTRA_BUDGET_REQUIRED",
         ));
         cases
+    }
+
+    fn sprint_6_planning_non_validation_cases() -> Vec<(DomainError, StatusCode, &'static str)> {
+        use PlanningError as E;
+        use StatusCode as S;
+        let (goal_id, contribution_id) = (GoalId::new_v4(), GoalContributionId::now_v7());
+        wrap(vec![
+            (E::GoalNotFound { goal_id }, S::NOT_FOUND, "GOAL_NOT_FOUND"),
+            (
+                E::GoalContributionNotFound { contribution_id },
+                S::NOT_FOUND,
+                "GOAL_CONTRIBUTION_NOT_FOUND",
+            ),
+            (
+                E::GoalNotActive {
+                    goal_id,
+                    status: GoalStatus::Cancelled,
+                },
+                S::CONFLICT,
+                "GOAL_NOT_ACTIVE",
+            ),
+            (
+                E::InvalidGoalStatusTransition {
+                    from: GoalStatus::InProgress,
+                    to: GoalStatus::Achieved,
+                },
+                S::CONFLICT,
+                "GOAL_NOT_ACTIVE",
+            ),
+            (
+                E::GoalContributionNotReversible { contribution_id },
+                S::CONFLICT,
+                "GOAL_CONTRIBUTION_NOT_REVERSIBLE",
+            ),
+        ])
+    }
+
+    fn sprint_6_planning_validation_cases() -> Vec<(DomainError, &'static str)> {
+        use PlanningError as E;
+        let r = |msg: &str| msg.to_owned();
+        wrap_validation(vec![
+            (E::InvalidGoalName { reason: r("bad") }, "INVALID_GOAL_NAME"),
+            (E::InvalidGoalIcon { reason: r("bad") }, "INVALID_GOAL_ICON"),
+            (
+                E::InvalidTargetDate {
+                    target_date: d(2026, 12, 13),
+                    earliest: d(2026, 12, 14),
+                },
+                "INVALID_TARGET_DATE",
+            ),
+            (
+                E::InvalidContributionNote { reason: r("bad") },
+                "INVALID_CONTRIBUTION_NOTE",
+            ),
+            (
+                E::InvalidContributionDate {
+                    contributed_date: d(2026, 11, 30),
+                    earliest: d(2026, 12, 1),
+                    latest: d(2026, 12, 15),
+                },
+                "INVALID_PAYMENT_DATE",
+            ),
+        ])
     }
 
     fn d(year: i32, month: u32, day: u32) -> chrono::NaiveDate {

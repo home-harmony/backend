@@ -15,11 +15,13 @@ use domain::{
     events::DomainEvent,
     family::{FamilyEvent, FamilyName, InviteTokenHash},
     ledger::{LedgerEvent, TransactionKind},
+    planning::{GoalName, PlanningEvent},
     recurring::{RecurringEvent, RecurringName},
     shared_kernel::{
-        AccountId, BudgetId, CategoryId, CurrencyCode, FamilyId, InviteId, InviteTokenId, LoanId,
-        LoanKindId, LoanPaymentId, MemberId, NonNegativeMoney, PositiveMoney, RecurringPaymentId,
-        RecurringPaymentRecordId, Role, SignedMoney, SnapshotId, TransactionId, UserId, YearMonth,
+        AccountId, BudgetId, CategoryId, CurrencyCode, FamilyId, GoalContributionId, GoalId,
+        InviteId, InviteTokenId, LoanId, LoanKindId, LoanPaymentId, MemberId, NonNegativeMoney,
+        PositiveMoney, RecurringPaymentId, RecurringPaymentRecordId, Role, SignedMoney, SnapshotId,
+        TransactionId, UserId, YearMonth,
     },
 };
 
@@ -75,7 +77,70 @@ fn samples() -> Vec<(&'static str, DomainEvent)> {
     all.extend(debt_events());
     all.extend(recurring_events());
     all.extend(budget_events());
+    all.extend(planning_events());
     all
+}
+
+fn planning_events() -> Vec<(&'static str, DomainEvent)> {
+    let goal_id = GoalId::from_uuid_unchecked(v4(0x15));
+    let contribution_id = GoalContributionId::from_uuid_unchecked(v7(0x16));
+    let source_account_id = Some(AccountId::from_uuid_unchecked(v4(6)));
+    let destination_account_id = Some(AccountId::from_uuid_unchecked(v4(0x17)));
+    vec![
+        (
+            "GoalContributionRecorded",
+            DomainEvent::Planning(PlanningEvent::GoalContributionRecorded {
+                family_id: family(),
+                goal_id,
+                goal_name: GoalName::try_new("Summer trip").unwrap_or_else(|_| panic!("goal_name")),
+                contribution_id,
+                source_account_id,
+                destination_account_id,
+                amount: money(100),
+                contributed_date: NaiveDate::from_ymd_opt(2026, 12, 14).unwrap_or_default(),
+                recorded_by: member(),
+                occurred_at: at(),
+            }),
+        ),
+        (
+            "GoalContributionLedgerized",
+            DomainEvent::Ledger(LedgerEvent::GoalContributionLedgerized {
+                family_id: family(),
+                goal_id,
+                contribution_id,
+                transaction_id: TransactionId::from_uuid_unchecked(v7(8)),
+                occurred_at: at(),
+            }),
+        ),
+        (
+            "GoalContributionReversed",
+            DomainEvent::Planning(PlanningEvent::GoalContributionReversed {
+                family_id: family(),
+                goal_id,
+                contribution_id,
+                source_account_id,
+                destination_account_id,
+                reversed_by: member(),
+                occurred_at: at(),
+            }),
+        ),
+        (
+            "GoalContributionReversalLedgerized",
+            DomainEvent::Ledger(LedgerEvent::GoalContributionReversalLedgerized {
+                family_id: family(),
+                goal_id,
+                contribution_id,
+                reversal_transaction_id: TransactionId::from_uuid_unchecked(v7(15)),
+                amendment_of_id: TransactionId::from_uuid_unchecked(v7(8)),
+                source_account_id: destination_account_id,
+                destination_account_id: source_account_id,
+                amount: money(100),
+                original_occurred_at: at(),
+                reversed_by: member(),
+                occurred_at: at(),
+            }),
+        ),
+    ]
 }
 
 fn budget_events() -> Vec<(&'static str, DomainEvent)> {
@@ -591,7 +656,40 @@ fn golden(name: &str) -> Value {
         .or_else(|| golden_debt(name))
         .or_else(|| golden_recurring(name))
         .or_else(|| golden_budget(name))
+        .or_else(|| golden_planning(name))
         .unwrap_or_else(|| panic!("no golden JSON for {name}"))
+}
+
+fn golden_planning(name: &str) -> Option<Value> {
+    let g = "00000000-0000-4000-8000-000000000015";
+    let c = "00000000-0000-7000-8000-000000000016";
+    let dst = "00000000-0000-4000-8000-000000000017";
+    let rev = "00000000-0000-7000-8000-00000000000f";
+    let amt100 = json!({ "amount": "100.00", "currency": "USD" });
+    Some(match name {
+        "GoalContributionRecorded" => json!({
+            "event_type": "goal_contribution_recorded", "family_id": F, "goal_id": g,
+            "goal_name": "Summer trip", "contribution_id": c, "source_account_id": A,
+            "destination_account_id": dst, "amount": amt100, "contributed_date": "2026-12-14",
+            "recorded_by": M, "occurred_at": AT,
+        }),
+        "GoalContributionLedgerized" => json!({
+            "event_type": "goal_contribution_ledgerized", "family_id": F, "goal_id": g,
+            "contribution_id": c, "transaction_id": T8, "occurred_at": AT,
+        }),
+        "GoalContributionReversed" => json!({
+            "event_type": "goal_contribution_reversed", "family_id": F, "goal_id": g,
+            "contribution_id": c, "source_account_id": A, "destination_account_id": dst,
+            "reversed_by": M, "occurred_at": AT,
+        }),
+        "GoalContributionReversalLedgerized" => json!({
+            "event_type": "goal_contribution_reversal_ledgerized", "family_id": F, "goal_id": g,
+            "contribution_id": c, "reversal_transaction_id": rev, "amendment_of_id": T8,
+            "source_account_id": dst, "destination_account_id": A, "amount": amt100,
+            "original_occurred_at": AT, "reversed_by": M, "occurred_at": AT,
+        }),
+        _ => return None,
+    })
 }
 
 #[test]
@@ -635,7 +733,7 @@ fn detail_type_matches_the_published_event_name() {
     let samples = samples();
     assert_eq!(
         samples.len(),
-        23,
+        27,
         "a new DomainEvent variant needs a golden entry"
     );
     for (name, event) in samples {

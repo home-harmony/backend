@@ -10,17 +10,19 @@ use domain::{
     errors::DomainError,
     events::DomainEvent,
     ledger::{
-        LedgerEvent, RecordLoanPaymentTxParams, RecordOutcome, RecordRecurringExpenseTxParams,
-        ReverseLoanPaymentOutcome, Transaction, TransactionDescription,
-        TransactionIdempotencyPayload, TransactionKind, TransactionRepository,
-        derive_loan_payment_idempotency_key, derive_recurring_record_idempotency_key,
-        derive_recurring_record_reversal_idempotency_key, loan_payment_occurred_at,
-        loan_payment_row_amounts,
+        LedgerEvent, RecordGoalContributionTxParams, RecordLoanPaymentTxParams, RecordOutcome,
+        RecordRecurringExpenseTxParams, ReverseLoanPaymentOutcome, Transaction,
+        TransactionDescription, TransactionIdempotencyPayload, TransactionKind,
+        TransactionRepository, derive_goal_contribution_idempotency_key,
+        derive_goal_contribution_reversal_idempotency_key, derive_loan_payment_idempotency_key,
+        derive_recurring_record_idempotency_key, derive_recurring_record_reversal_idempotency_key,
+        loan_payment_occurred_at, loan_payment_row_amounts,
     },
+    planning::PlanningEvent,
     recurring::RecurringEvent,
     shared_kernel::{
-        AccountId, CategoryId, EventPublisher, FamilyId, LoanPaymentId, MemberId, PositiveMoney,
-        RecurringPaymentId, RecurringPaymentRecordId, TransactionId,
+        AccountId, CategoryId, EventPublisher, FamilyId, GoalContributionId, GoalId, LoanPaymentId,
+        MemberId, PositiveMoney, RecurringPaymentId, RecurringPaymentRecordId, TransactionId,
     },
 };
 use infrastructure::events::consumer::{self, EventHandler};
@@ -67,6 +69,28 @@ struct ReversedRecurringEvent {
     family_id: FamilyId,
     recurring_payment_id: RecurringPaymentId,
     record_id: RecurringPaymentRecordId,
+    reversed_by: MemberId,
+}
+
+/// The fields of `GoalContributionRecorded` the `transfer` row is built from (`LD-40`).
+struct RecordedGoalContributionEvent<'a> {
+    family_id: FamilyId,
+    goal_id: GoalId,
+    contribution_id: GoalContributionId,
+    recorded_by: MemberId,
+    source_account_id: AccountId,
+    destination_account_id: AccountId,
+    contributed_date: NaiveDate,
+    amount: &'a PositiveMoney,
+    description: Option<TransactionDescription>,
+}
+
+/// The fields of `GoalContributionReversed` the `Reversal` row is built from (`LD-44`).
+#[derive(Clone, Copy)]
+struct ReversedGoalContributionEvent {
+    family_id: FamilyId,
+    goal_id: GoalId,
+    contribution_id: GoalContributionId,
     reversed_by: MemberId,
 }
 
@@ -156,6 +180,51 @@ where
                 })
                 .await
             }
+            DomainEvent::Planning(PlanningEvent::GoalContributionRecorded {
+                family_id,
+                goal_id,
+                goal_name,
+                contribution_id,
+                source_account_id: Some(source_account_id),
+                destination_account_id: Some(destination_account_id),
+                amount,
+                contributed_date,
+                recorded_by,
+                ..
+            }) => {
+                let description = Some(TransactionDescription::try_new(goal_name.as_str())?);
+                let input = RecordedGoalContributionEvent {
+                    family_id: *family_id,
+                    goal_id: *goal_id,
+                    contribution_id: *contribution_id,
+                    recorded_by: *recorded_by,
+                    source_account_id: *source_account_id,
+                    destination_account_id: *destination_account_id,
+                    contributed_date: *contributed_date,
+                    amount,
+                    description,
+                };
+                self.handle_goal_contribution_recorded(&input).await
+            }
+            DomainEvent::Planning(PlanningEvent::GoalContributionRecorded { .. }) => Ok(()),
+            DomainEvent::Planning(PlanningEvent::GoalContributionReversed {
+                family_id,
+                goal_id,
+                contribution_id,
+                source_account_id: Some(_),
+                destination_account_id: Some(_),
+                reversed_by,
+                ..
+            }) => {
+                self.handle_goal_contribution_reversed(ReversedGoalContributionEvent {
+                    family_id: *family_id,
+                    goal_id: *goal_id,
+                    contribution_id: *contribution_id,
+                    reversed_by: *reversed_by,
+                })
+                .await
+            }
+            DomainEvent::Planning(PlanningEvent::GoalContributionReversed { .. }) => Ok(()),
             _ => Ok(()),
         }
     }
@@ -296,6 +365,151 @@ where
                 Err(DomainError::Internal {
                     message: format!(
                         "Recurring payment record {record_id} has no ledger row yet; reversal retried"
+                    ),
+                })
+            }
+        }
+    }
+
+    /// `LD-43`: one `transfer` row per contribution; every delivery publishes `TransactionRecorded`
+    /// + `GoalContributionLedgerized`, rebuilt from the stored row on replays.
+    async fn handle_goal_contribution_recorded(
+        &self,
+        input: &RecordedGoalContributionEvent<'_>,
+    ) -> Result<(), DomainError> {
+        let expected = build_goal_contribution_expected_payload(input);
+        let (outcome, created_events) = self
+            .transactions
+            .record(
+                input.family_id,
+                derive_goal_contribution_idempotency_key(input.family_id, input.contribution_id),
+                &expected,
+                Some(input.source_account_id),
+                Some(input.destination_account_id),
+                None,
+                |ctx| {
+                    let source_account =
+                        ctx.source_account
+                            .as_ref()
+                            .ok_or(DomainError::AccountNotFound {
+                                account_id: input.source_account_id,
+                            })?;
+                    let destination_account =
+                        ctx.destination_account
+                            .as_ref()
+                            .ok_or(DomainError::AccountNotFound {
+                                account_id: input.destination_account_id,
+                            })?;
+                    Transaction::record_goal_contribution_at(
+                        RecordGoalContributionTxParams {
+                            family_id: input.family_id,
+                            goal_id: input.goal_id,
+                            contribution_id: input.contribution_id,
+                            recorded_by: input.recorded_by,
+                            source_account,
+                            destination_account,
+                            contributed_date: input.contributed_date,
+                            amount: input.amount.clone(),
+                            description: input.description.clone(),
+                        },
+                        self.now,
+                    )
+                },
+            )
+            .await?;
+        let (family_id, contribution_id) = (input.family_id, input.contribution_id);
+        match outcome {
+            RecordOutcome::Created(tx) => {
+                info!(%family_id, %contribution_id, transaction_id = %tx.id(), "ledgerized goal contribution");
+                self.publisher.publish(&created_events).await
+            }
+            RecordOutcome::Replayed(existing) => {
+                info!(
+                    %family_id,
+                    %contribution_id,
+                    transaction_id = %existing.id(),
+                    "re-publishing TransactionRecorded + GoalContributionLedgerized on duplicate delivery"
+                );
+                let ledgerized = DomainEvent::Ledger(LedgerEvent::GoalContributionLedgerized {
+                    family_id,
+                    goal_id: input.goal_id,
+                    contribution_id,
+                    transaction_id: existing.id(),
+                    occurred_at: self.now.trunc_subsecs(6),
+                });
+                self.publisher
+                    .publish(&[existing.to_recorded_event(), ledgerized])
+                    .await
+            }
+        }
+    }
+
+    /// `LD-46`, `LD-47`: one `Reversal` row per contribution, republished with the same id on
+    /// replays; a reversal whose `transfer` row is not written yet is not acknowledged.
+    async fn handle_goal_contribution_reversed(
+        &self,
+        input: ReversedGoalContributionEvent,
+    ) -> Result<(), DomainError> {
+        let ReversedGoalContributionEvent {
+            family_id,
+            goal_id,
+            contribution_id,
+            reversed_by,
+        } = input;
+        let (outcome, created_events) = self
+            .transactions
+            .reverse_by_idempotency_key(
+                family_id,
+                derive_goal_contribution_idempotency_key(family_id, contribution_id),
+                derive_goal_contribution_reversal_idempotency_key(family_id, contribution_id),
+                |orig, amended| {
+                    Transaction::reverse_goal_contribution_at(
+                        orig,
+                        amended,
+                        goal_id,
+                        contribution_id,
+                        reversed_by,
+                        self.now,
+                    )
+                },
+            )
+            .await?;
+        match outcome {
+            ReverseLoanPaymentOutcome::Created(tx) => {
+                info!(%family_id, %contribution_id, reversal_transaction_id = %tx.id(), "ledgerized goal contribution reversal");
+                self.publisher.publish(&created_events).await
+            }
+            ReverseLoanPaymentOutcome::Replayed(existing) => {
+                info!(
+                    %family_id,
+                    %contribution_id,
+                    reversal_transaction_id = %existing.id(),
+                    "re-publishing GoalContributionReversalLedgerized on duplicate delivery"
+                );
+                let event = DomainEvent::Ledger(LedgerEvent::GoalContributionReversalLedgerized {
+                    family_id: existing.family_id(),
+                    goal_id,
+                    contribution_id,
+                    reversal_transaction_id: existing.id(),
+                    amendment_of_id: reversal_amendment_of_id(&existing)?,
+                    source_account_id: existing.source_account_id(),
+                    destination_account_id: existing.destination_account_id(),
+                    amount: existing.amount().clone(),
+                    original_occurred_at: existing.occurred_at(),
+                    reversed_by: existing.recorded_by(),
+                    occurred_at: self.now.trunc_subsecs(6),
+                });
+                self.publisher.publish(&[event]).await
+            }
+            ReverseLoanPaymentOutcome::OriginalNotLedgerized => {
+                warn!(
+                    %family_id,
+                    %contribution_id,
+                    "goal contribution not yet ledgerized; leaving reversal unacknowledged"
+                );
+                Err(DomainError::Internal {
+                    message: format!(
+                        "Goal contribution {contribution_id} has no ledger row yet; reversal retried"
                     ),
                 })
             }
@@ -540,5 +754,23 @@ fn build_recurring_expected_payload(
         tags: Vec::new(),
         description: input.description.clone(),
         occurred_at: loan_payment_occurred_at(input.paid_date),
+    }
+}
+
+/// The payload a redelivered `GoalContributionRecorded`'s existing row must match (`LD-40`).
+fn build_goal_contribution_expected_payload(
+    input: &RecordedGoalContributionEvent<'_>,
+) -> TransactionIdempotencyPayload {
+    TransactionIdempotencyPayload {
+        recorded_by: input.recorded_by,
+        kind: TransactionKind::Transfer,
+        amount: input.amount.clone(),
+        destination_amount: None,
+        source_account_id: Some(input.source_account_id),
+        destination_account_id: Some(input.destination_account_id),
+        category_id: None,
+        tags: Vec::new(),
+        description: input.description.clone(),
+        occurred_at: loan_payment_occurred_at(input.contributed_date),
     }
 }

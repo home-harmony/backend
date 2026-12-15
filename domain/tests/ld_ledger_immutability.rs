@@ -13,14 +13,18 @@ use domain::events::DomainEvent;
 use domain::ledger::{
     AccountAccess, AmendTransactionParams, AmendedPair, Category, CategoryIcon, CategoryKind,
     CategoryName, CategoryParams, CreateCategoryParams, LedgerError, LedgerEvent,
-    RecordCashWithdrawalParams, RecordExpenseParams, RecordIncomeParams, RecordLoanPaymentTxParams,
-    RecordTransferParams, Tag, Transaction, TransactionCapabilities, TransactionDescription,
-    TransactionIdempotencyPayload, TransactionKind, TransactionParams, UpdateCategoryParams,
-    derive_loan_payment_idempotency_key, derive_reversal_idempotency_key, loan_payment_occurred_at,
+    RecordCashWithdrawalParams, RecordExpenseParams, RecordGoalContributionTxParams,
+    RecordIncomeParams, RecordLoanPaymentTxParams, RecordTransferParams, Tag, Transaction,
+    TransactionCapabilities, TransactionDescription, TransactionIdempotencyPayload,
+    TransactionKind, TransactionParams, TransactionSource, UpdateCategoryParams,
+    derive_goal_contribution_idempotency_key, derive_goal_contribution_reversal_idempotency_key,
+    derive_loan_payment_idempotency_key, derive_recurring_record_idempotency_key,
+    derive_reversal_idempotency_key, loan_payment_occurred_at,
 };
 use domain::shared_kernel::{
-    AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, GuestPermission, HexColor,
-    LoanPaymentId, MemberId, PositiveMoney, Role, SignedMoney, TransactionId,
+    AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, GoalContributionId, GoalId,
+    GuestPermission, HexColor, LoanPaymentId, MemberId, PositiveMoney, RecurringPaymentRecordId,
+    Role, SignedMoney, TransactionId,
 };
 
 #[derive(Debug)]
@@ -4242,5 +4246,263 @@ fn ld_32_reverse_loan_payment_guards_already_amended_non_loan_payment_and_keeps_
     let owner = FamilyActor::new(member_id, Role::Owner, &[]);
     let caps = loan_tx.capabilities_for(true, &[source_account], owner);
     assert!(!caps.can_amend && !caps.can_delete);
+    Ok(())
+}
+
+// ─── LD-40..41, LD-44..45, LD-48..50: goal contribution ledger rows ──────────
+
+#[test]
+fn ld_40_goal_contribution_builds_sourced_transfer_and_ledgerized_event() -> Result<(), DomainError>
+{
+    let family_id = FamilyId::new_v4();
+    let goal_id = GoalId::new_v4();
+    let contribution_id = GoalContributionId::now_v7();
+    let member_id = MemberId::new_v4();
+    let source_account = account_with_currency(member_id, AccountKind::BankAccount, "EUR")?;
+    let destination_account = account_with_currency(member_id, AccountKind::BankAccount, "EUR")?;
+    let amount = PositiveMoney::new(Decimal::new(10_000, 2), currency("EUR")?)?;
+    let contributed_date = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+    let now = Utc::now().trunc_subsecs(6);
+    let description = Some(TransactionDescription::try_new("Vacation")?);
+
+    let (tx, events) = Transaction::record_goal_contribution_at(
+        RecordGoalContributionTxParams {
+            family_id,
+            goal_id,
+            contribution_id,
+            recorded_by: member_id,
+            source_account: &source_account,
+            destination_account: &destination_account,
+            contributed_date,
+            amount: amount.clone(),
+            description: description.clone(),
+        },
+        now,
+    )?;
+
+    let expected_key = derive_goal_contribution_idempotency_key(family_id, contribution_id);
+    assert_ne!(
+        expected_key,
+        derive_recurring_record_idempotency_key(
+            family_id,
+            RecurringPaymentRecordId::from_uuid_unchecked(contribution_id.into_inner()),
+        )
+    );
+    assert_ne!(
+        expected_key,
+        derive_goal_contribution_reversal_idempotency_key(family_id, contribution_id)
+    );
+    assert_eq!(tx.kind(), TransactionKind::Transfer);
+    assert_eq!(tx.source_account_id(), Some(source_account.account_id));
+    assert_eq!(
+        tx.destination_account_id(),
+        Some(destination_account.account_id)
+    );
+    assert_eq!(tx.destination_amount(), None);
+    assert_eq!(tx.category_id(), None);
+    assert_eq!(tx.description(), description.as_ref());
+    assert_eq!(tx.amount(), &amount);
+    assert_eq!(tx.idempotency_key(), expected_key);
+    assert_eq!(tx.occurred_at(), loan_payment_occurred_at(contributed_date));
+    assert_eq!(tx.recorded_by(), member_id);
+    assert_eq!(tx.created_at(), now);
+    assert_eq!(
+        tx.source(),
+        Some(TransactionSource::GoalContribution(contribution_id))
+    );
+    assert_eq!(
+        events,
+        vec![
+            tx.to_recorded_event(),
+            DomainEvent::Ledger(LedgerEvent::GoalContributionLedgerized {
+                family_id,
+                goal_id,
+                contribution_id,
+                transaction_id: tx.id(),
+                occurred_at: now,
+            }),
+        ]
+    );
+    let _ = ("LD-40", "LD-48");
+    Ok(())
+}
+
+#[test]
+fn ld_41_goal_contribution_guards_currency_same_account_and_deleted() -> Result<(), DomainError> {
+    let family_id = FamilyId::new_v4();
+    let goal_id = GoalId::new_v4();
+    let contribution_id = GoalContributionId::now_v7();
+    let member_id = MemberId::new_v4();
+    let eur_src = account_with_currency(member_id, AccountKind::BankAccount, "EUR")?;
+    let eur_dst = account_with_currency(member_id, AccountKind::BankAccount, "EUR")?;
+    let mdl_src = account_with_currency(member_id, AccountKind::BankAccount, "MDL")?;
+    let eur_amount = PositiveMoney::new(Decimal::new(10_000, 2), currency("EUR")?)?;
+    let now = Utc::now().trunc_subsecs(6);
+    let try_record = |src: &AccountAccess, dst: &AccountAccess| {
+        Transaction::record_goal_contribution_at(
+            RecordGoalContributionTxParams {
+                family_id,
+                goal_id,
+                contribution_id,
+                recorded_by: member_id,
+                source_account: src,
+                destination_account: dst,
+                contributed_date: NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
+                amount: eur_amount.clone(),
+                description: None,
+            },
+            now,
+        )
+    };
+
+    assert_eq!(
+        try_record(&mdl_src, &eur_dst),
+        Err(DomainError::CurrencyMismatch {
+            expected: currency("MDL")?,
+            actual: currency("EUR")?,
+        })
+    );
+    assert_eq!(
+        try_record(&eur_dst, &eur_dst),
+        Err(DomainError::SameAccountTransfer {
+            account_id: eur_dst.account_id,
+        })
+    );
+    let deleted_src = AccountAccess {
+        is_deleted: true,
+        ..eur_src.clone()
+    };
+    assert_eq!(
+        try_record(&deleted_src, &eur_dst),
+        Err(DomainError::AccountDeleted {
+            account_id: deleted_src.account_id,
+        })
+    );
+    let deleted_dst = AccountAccess {
+        is_deleted: true,
+        ..eur_dst.clone()
+    };
+    assert_eq!(
+        try_record(&eur_src, &deleted_dst),
+        Err(DomainError::AccountDeleted {
+            account_id: deleted_dst.account_id,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn ld_44_45_49_50_goal_contribution_reversal_and_source_mutation_locks() -> Result<(), DomainError>
+{
+    let family_id = FamilyId::new_v4();
+    let goal_id = GoalId::new_v4();
+    let contribution_id = GoalContributionId::now_v7();
+    let member_id = MemberId::new_v4();
+    let src = account_with_currency(member_id, AccountKind::BankAccount, "EUR")?;
+    let dst = account_with_currency(member_id, AccountKind::BankAccount, "EUR")?;
+    let amount = PositiveMoney::new(Decimal::new(10_000, 2), currency("EUR")?)?;
+    let t_rec = Utc::now().trunc_subsecs(6);
+    let t_rev = t_rec + Duration::days(3);
+
+    let (orig, _) = Transaction::record_goal_contribution_at(
+        RecordGoalContributionTxParams {
+            family_id,
+            goal_id,
+            contribution_id,
+            recorded_by: member_id,
+            source_account: &src,
+            destination_account: &dst,
+            contributed_date: NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
+            amount: amount.clone(),
+            description: None,
+        },
+        t_rec,
+    )?;
+
+    let owner = FamilyActor::new(member_id, Role::Owner, &[]);
+    let caps = orig.capabilities_for(false, &[src.clone(), dst.clone()], owner);
+    assert!(!caps.can_amend && !caps.can_delete);
+    let mut direct_del = orig.clone();
+    assert_eq!(
+        direct_del.soft_delete_at(owner, false, &[src.clone(), dst.clone()], t_rev),
+        Err(DomainError::Ledger(
+            LedgerError::CannotMutateSourcedTransaction
+        ))
+    );
+
+    let (reversal, events) = Transaction::reverse_goal_contribution_at(
+        &orig,
+        false,
+        goal_id,
+        contribution_id,
+        member_id,
+        t_rev,
+    )?;
+    assert_eq!(reversal.kind(), TransactionKind::Reversal);
+    assert_eq!(reversal.source_account_id(), Some(dst.account_id));
+    assert_eq!(reversal.destination_account_id(), Some(src.account_id));
+    assert_eq!(reversal.amount(), &amount);
+    assert_eq!(reversal.amendment_of_id(), Some(orig.id()));
+    assert_eq!(
+        reversal.idempotency_key(),
+        derive_goal_contribution_reversal_idempotency_key(family_id, contribution_id)
+    );
+    assert_eq!(reversal.occurred_at(), orig.occurred_at());
+    assert_eq!(reversal.created_at(), t_rev);
+    assert_eq!(reversal.source(), None);
+    assert_eq!(
+        events,
+        vec![DomainEvent::Ledger(
+            LedgerEvent::GoalContributionReversalLedgerized {
+                family_id,
+                goal_id,
+                contribution_id,
+                reversal_transaction_id: reversal.id(),
+                amendment_of_id: orig.id(),
+                source_account_id: Some(dst.account_id),
+                destination_account_id: Some(src.account_id),
+                amount,
+                original_occurred_at: orig.occurred_at(),
+                reversed_by: member_id,
+                occurred_at: t_rev,
+            }
+        )]
+    );
+
+    assert_eq!(
+        Transaction::reverse_goal_contribution_at(
+            &orig,
+            true,
+            goal_id,
+            contribution_id,
+            member_id,
+            t_rev
+        ),
+        Err(DomainError::Ledger(
+            LedgerError::TransactionAlreadyAmended {
+                transaction_id: orig.id(),
+            }
+        ))
+    );
+    let wrong_id = GoalContributionId::now_v7();
+    assert!(matches!(
+        Transaction::reverse_goal_contribution_at(
+            &orig, false, goal_id, wrong_id, member_id, t_rev
+        ),
+        Err(DomainError::InvariantViolation { .. })
+    ));
+    let expense = sample_expense_tx(base_time(), Uuid::new_v4())?;
+    assert!(matches!(
+        Transaction::reverse_goal_contribution_at(
+            &expense,
+            false,
+            goal_id,
+            contribution_id,
+            member_id,
+            t_rev
+        ),
+        Err(DomainError::InvariantViolation { .. })
+    ));
+    let _ = ("LD-44", "LD-45", "LD-49", "LD-50", expense.id());
     Ok(())
 }

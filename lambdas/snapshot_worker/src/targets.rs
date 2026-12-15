@@ -88,6 +88,20 @@ fn reversal_or_delete_facts(event: &DomainEvent) -> Option<LedgerFacts> {
                 destination_account_id,
                 original_occurred_at,
                 ..
+            }
+            | LedgerEvent::RecurringPaymentReversalLedgerized {
+                family_id,
+                source_account_id,
+                destination_account_id,
+                original_occurred_at,
+                ..
+            }
+            | LedgerEvent::GoalContributionReversalLedgerized {
+                family_id,
+                source_account_id,
+                destination_account_id,
+                original_occurred_at,
+                ..
             },
         ) => Some((
             *family_id,

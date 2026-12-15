@@ -10,8 +10,8 @@ use crate::ledger::TransactionKind;
 use crate::shared_kernel::{
     PositiveMoney,
     ids::{
-        AccountId, CategoryId, FamilyId, LoanPaymentId, MemberId, RecurringPaymentId,
-        RecurringPaymentRecordId, TransactionId,
+        AccountId, CategoryId, FamilyId, GoalContributionId, GoalId, LoanPaymentId, MemberId,
+        RecurringPaymentId, RecurringPaymentRecordId, TransactionId,
     },
 };
 
@@ -106,6 +106,29 @@ pub enum LedgerEvent {
         reversed_by: MemberId,
         occurred_at: DateTime<Utc>,
     },
+    /// The ledger wrote the `transfer` row of a goal contribution (`LD-40`); consumed by
+    /// `planning_events` (`SG-35`).
+    GoalContributionLedgerized {
+        family_id: FamilyId,
+        goal_id: GoalId,
+        contribution_id: GoalContributionId,
+        transaction_id: TransactionId,
+        occurred_at: DateTime<Utc>,
+    },
+    /// The ledger wrote the `Reversal` row of a reversed goal contribution (`LD-44`).
+    GoalContributionReversalLedgerized {
+        family_id: FamilyId,
+        goal_id: GoalId,
+        contribution_id: GoalContributionId,
+        reversal_transaction_id: TransactionId,
+        amendment_of_id: TransactionId,
+        source_account_id: Option<AccountId>,
+        destination_account_id: Option<AccountId>,
+        amount: PositiveMoney,
+        original_occurred_at: DateTime<Utc>,
+        reversed_by: MemberId,
+        occurred_at: DateTime<Utc>,
+    },
 }
 
 impl LedgerEvent {
@@ -119,7 +142,9 @@ impl LedgerEvent {
             | Self::LoanPaymentLedgerized { family_id, .. }
             | Self::LoanPaymentReversalLedgerized { family_id, .. }
             | Self::RecurringPaymentLedgerized { family_id, .. }
-            | Self::RecurringPaymentReversalLedgerized { family_id, .. } => *family_id,
+            | Self::RecurringPaymentReversalLedgerized { family_id, .. }
+            | Self::GoalContributionLedgerized { family_id, .. }
+            | Self::GoalContributionReversalLedgerized { family_id, .. } => *family_id,
         }
     }
 
@@ -133,7 +158,9 @@ impl LedgerEvent {
             | Self::LoanPaymentLedgerized { occurred_at, .. }
             | Self::LoanPaymentReversalLedgerized { occurred_at, .. }
             | Self::RecurringPaymentLedgerized { occurred_at, .. }
-            | Self::RecurringPaymentReversalLedgerized { occurred_at, .. } => *occurred_at,
+            | Self::RecurringPaymentReversalLedgerized { occurred_at, .. }
+            | Self::GoalContributionLedgerized { occurred_at, .. }
+            | Self::GoalContributionReversalLedgerized { occurred_at, .. } => *occurred_at,
         }
     }
 
@@ -148,6 +175,8 @@ impl LedgerEvent {
             Self::LoanPaymentReversalLedgerized { .. } => "LoanPaymentReversalLedgerized",
             Self::RecurringPaymentLedgerized { .. } => "RecurringPaymentLedgerized",
             Self::RecurringPaymentReversalLedgerized { .. } => "RecurringPaymentReversalLedgerized",
+            Self::GoalContributionLedgerized { .. } => "GoalContributionLedgerized",
+            Self::GoalContributionReversalLedgerized { .. } => "GoalContributionReversalLedgerized",
         }
     }
 }

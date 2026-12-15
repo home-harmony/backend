@@ -31,14 +31,16 @@ use domain::{
         CategoryRepository, CreateCategoryParams, LedgerEvent, ListedTransaction,
         MutationTargetState, RecordOutcome, RecordTransactionContext, ReverseLoanPaymentOutcome,
         Transaction, TransactionIdempotencyPayload, TransactionKind, TransactionListFilter,
-        TransactionRepository, derive_loan_payment_idempotency_key,
+        TransactionRepository, derive_goal_contribution_idempotency_key,
+        derive_goal_contribution_reversal_idempotency_key, derive_loan_payment_idempotency_key,
         derive_recurring_record_idempotency_key, derive_recurring_record_reversal_idempotency_key,
     },
+    planning::{GoalName, PlanningEvent},
     recurring::{RecurringEvent, RecurringName},
     shared_kernel::{
-        AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, LoanId, LoanPaymentId,
-        MemberId, NonNegativeMoney, PositiveMoney, RecurringPaymentId, RecurringPaymentRecordId,
-        Role, SignedMoney, TransactionId, UserId,
+        AccountId, CategoryId, CurrencyCode, FamilyActor, FamilyId, GoalContributionId, GoalId,
+        LoanId, LoanPaymentId, MemberId, NonNegativeMoney, PositiveMoney, RecurringPaymentId,
+        RecurringPaymentRecordId, Role, SignedMoney, TransactionId, UserId,
     },
 };
 use infrastructure::{
@@ -1041,4 +1043,256 @@ fn sqs_record(message_id: &str, body: &str) -> SqsMessage {
     msg.message_id = Some(message_id.to_owned());
     msg.body = Some(body.to_owned());
     msg
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p ledger_service --test ledger_events_pg -- --ignored)"]
+async fn ld_42_43_ledger_events_handles_bookkeeping_and_replays_goal_contribution() -> Result<()> {
+    let (_container, pool) = start_migrated_postgres().await?;
+    let tx_repo = DsqlTransactionRepository::new(pool.clone());
+    let fx = seed_goal_fixture(&pool, "Goal Events 42 43").await?;
+    let publisher = SpyPublisher::new();
+    let now = Utc::now().trunc_subsecs(6);
+
+    // LD-42 (a)-(c): bookkeeping-only contributions acknowledged with zero rows / events.
+    for (idx, (src, dst)) in [
+        (None, Some(fx.dst_account_id)),
+        (Some(fx.src_account_id), None),
+        (None, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ev = sample_goal_contribution_recorded(&fx, GoalContributionId::now_v7(), src, dst)?;
+        let res = handle_sqs_batch(
+            &tx_repo,
+            &publisher,
+            &sqs_event(vec![sqs_record(
+                &format!("bk-{idx}"),
+                &eventbridge_envelope(&ev),
+            )]),
+            now,
+        )
+        .await;
+        assert!(res.batch_item_failures.is_empty());
+    }
+    let count_after_bk: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ledger_transactions WHERE family_id = $1")
+            .bind(fx.family_id.into_inner())
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(count_after_bk, 0);
+    assert!(publisher.events().await.is_empty());
+
+    // LD-43: 3 deliveries -> 1 transfer row, 3 identical pairs [TransactionRecorded, GoalContributionLedgerized].
+    let q = GoalContributionId::now_v7();
+    let ev = sample_goal_contribution_recorded(
+        &fx,
+        q,
+        Some(fx.src_account_id),
+        Some(fx.dst_account_id),
+    )?;
+    let sqs = sqs_event(vec![sqs_record("q-deliv", &eventbridge_envelope(&ev))]);
+    for _ in 0..3 {
+        let res = handle_sqs_batch(&tx_repo, &publisher, &sqs, now).await;
+        assert!(res.batch_item_failures.is_empty());
+    }
+    let row_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ledger_transactions \
+         WHERE family_id = $1 AND kind = 'transfer' AND idempotency_key = $2",
+    )
+    .bind(fx.family_id.into_inner())
+    .bind(derive_goal_contribution_idempotency_key(fx.family_id, q))
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(row_count, 1);
+
+    let published = publisher.events().await;
+    assert_eq!(published.len(), 6);
+    let ledgerized_tx_ids: Vec<TransactionId> = published
+        .iter()
+        .filter_map(|e| match e {
+            DomainEvent::Ledger(LedgerEvent::GoalContributionLedgerized {
+                transaction_id, ..
+            }) => Some(*transaction_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ledgerized_tx_ids.len(), 3);
+    assert!(ledgerized_tx_ids.windows(2).all(|w| w[0] == w[1]));
+    let _ = ("LD-42", "LD-43");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker (run: cargo test -p ledger_service --test ledger_events_pg -- --ignored)"]
+async fn ld_46_47_ledger_events_handles_goal_reversal_bookkeeping_early_and_replay() -> Result<()> {
+    let (_container, pool) = start_migrated_postgres().await?;
+    let tx_repo = DsqlTransactionRepository::new(pool.clone());
+    let fx = seed_goal_fixture(&pool, "Goal Events 46 47").await?;
+    let publisher = SpyPublisher::new();
+    let now = Utc::now().trunc_subsecs(6);
+
+    // LD-46 (a), (b): bookkeeping reversal acknowledged without row or event.
+    for (idx, (src, dst)) in [
+        (None, Some(fx.dst_account_id)),
+        (Some(fx.src_account_id), None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rev = sample_goal_contribution_reversed(&fx, GoalContributionId::now_v7(), src, dst);
+        let res = handle_sqs_batch(
+            &tx_repo,
+            &publisher,
+            &sqs_event(vec![sqs_record(
+                &format!("bk-rev-{idx}"),
+                &eventbridge_envelope(&rev),
+            )]),
+            now,
+        )
+        .await;
+        assert!(res.batch_item_failures.is_empty());
+    }
+    assert!(publisher.events().await.is_empty());
+
+    // LD-46 (c): both accounts set, but transfer row missing -> NOT acknowledged.
+    let q_early = GoalContributionId::now_v7();
+    let early_rev = sample_goal_contribution_reversed(
+        &fx,
+        q_early,
+        Some(fx.src_account_id),
+        Some(fx.dst_account_id),
+    );
+    let early_res = handle_sqs_batch(
+        &tx_repo,
+        &publisher,
+        &sqs_event(vec![sqs_record(
+            "early-goal-rev",
+            &eventbridge_envelope(&early_rev),
+        )]),
+        now,
+    )
+    .await;
+    assert_eq!(early_res.batch_item_failures.len(), 1);
+    assert_eq!(
+        early_res.batch_item_failures[0].item_identifier,
+        "early-goal-rev"
+    );
+
+    // LD-47: record contribution, then reverse twice -> 1 Reversal row, same reversal_transaction_id.
+    let q = GoalContributionId::now_v7();
+    let rec = sample_goal_contribution_recorded(
+        &fx,
+        q,
+        Some(fx.src_account_id),
+        Some(fx.dst_account_id),
+    )?;
+    let rec_res = handle_sqs_batch(
+        &tx_repo,
+        &publisher,
+        &sqs_event(vec![sqs_record("goal-rec", &eventbridge_envelope(&rec))]),
+        now,
+    )
+    .await;
+    assert!(rec_res.batch_item_failures.is_empty());
+
+    let rev =
+        sample_goal_contribution_reversed(&fx, q, Some(fx.src_account_id), Some(fx.dst_account_id));
+    let rev_sqs = sqs_event(vec![sqs_record("goal-rev", &eventbridge_envelope(&rev))]);
+    for _ in 0..2 {
+        let res = handle_sqs_batch(&tx_repo, &publisher, &rev_sqs, now).await;
+        assert!(res.batch_item_failures.is_empty());
+    }
+    let reversal_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ledger_transactions \
+         WHERE family_id = $1 AND kind = 'reversal' AND idempotency_key = $2",
+    )
+    .bind(fx.family_id.into_inner())
+    .bind(derive_goal_contribution_reversal_idempotency_key(
+        fx.family_id,
+        q,
+    ))
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(reversal_count, 1);
+
+    let rev_tx_ids: Vec<TransactionId> = publisher
+        .events()
+        .await
+        .iter()
+        .filter_map(|e| match e {
+            DomainEvent::Ledger(LedgerEvent::GoalContributionReversalLedgerized {
+                reversal_transaction_id,
+                ..
+            }) => Some(*reversal_transaction_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rev_tx_ids.len(), 2);
+    assert_eq!(rev_tx_ids[0], rev_tx_ids[1]);
+    let _ = ("LD-46", "LD-47");
+    Ok(())
+}
+
+struct GoalFixture {
+    family_id: FamilyId,
+    member_id: MemberId,
+    goal_id: GoalId,
+    src_account_id: AccountId,
+    dst_account_id: AccountId,
+}
+
+async fn seed_goal_fixture(pool: &PgPool, name: &str) -> Result<GoalFixture> {
+    let fam_repo = DsqlFamilyRepository::new(pool.clone());
+    let acct_repo = DsqlPaymentAccountRepository::new(pool.clone());
+    let (family_id, owner) = seed_family(&fam_repo, name).await?;
+    let src = seed_eur_account(&acct_repo, family_id, owner, "Checking").await?;
+    let dst = seed_eur_account(&acct_repo, family_id, owner, "Savings").await?;
+    Ok(GoalFixture {
+        family_id,
+        member_id: owner.member_id(),
+        goal_id: GoalId::new_v4(),
+        src_account_id: src.id(),
+        dst_account_id: dst.id(),
+    })
+}
+
+fn sample_goal_contribution_recorded(
+    fx: &GoalFixture,
+    contribution_id: GoalContributionId,
+    source_account_id: Option<AccountId>,
+    destination_account_id: Option<AccountId>,
+) -> Result<DomainEvent> {
+    Ok(DomainEvent::Planning(
+        PlanningEvent::GoalContributionRecorded {
+            family_id: fx.family_id,
+            goal_id: fx.goal_id,
+            goal_name: GoalName::try_new("Vacation")?,
+            contribution_id,
+            source_account_id,
+            destination_account_id,
+            amount: PositiveMoney::new(Decimal::new(10_000, 2), CurrencyCode::try_new("EUR")?)?,
+            contributed_date: NaiveDate::from_ymd_opt(2026, 12, 7).context("valid date")?,
+            recorded_by: fx.member_id,
+            occurred_at: utc(2026, 12, 7, 20, 0)?,
+        },
+    ))
+}
+
+fn sample_goal_contribution_reversed(
+    fx: &GoalFixture,
+    contribution_id: GoalContributionId,
+    source_account_id: Option<AccountId>,
+    destination_account_id: Option<AccountId>,
+) -> DomainEvent {
+    DomainEvent::Planning(PlanningEvent::GoalContributionReversed {
+        family_id: fx.family_id,
+        goal_id: fx.goal_id,
+        contribution_id,
+        source_account_id,
+        destination_account_id,
+        reversed_by: fx.member_id,
+        occurred_at: Utc::now().trunc_subsecs(6),
+    })
 }

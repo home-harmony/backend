@@ -15,6 +15,7 @@ use crate::debt::errors::DebtError;
 use crate::family::errors::FamilyError;
 use crate::fx::errors::FxError;
 use crate::ledger::errors::LedgerError;
+use crate::planning::errors::PlanningError;
 use crate::recurring::errors::RecurringError;
 use crate::shared_kernel::{
     CurrencyCode, Role,
@@ -48,6 +49,9 @@ pub enum DomainError {
 
     #[error(transparent)]
     Budget(BudgetError),
+
+    #[error(transparent)]
+    Planning(PlanningError),
 
     // ── Money / Currency ──────────────────────────────────────────────────────────
     #[error("Cannot mix currencies: expected {expected}, got {actual}")]

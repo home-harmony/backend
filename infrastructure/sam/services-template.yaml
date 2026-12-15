@@ -516,8 +516,9 @@ Resources:
             Path: /budget/{year}/{month}/approve
             Method: POST
 
-  # ─── Savings Goals Microservice Lambda (Sprint 6, S6-P0-2) ──────────────────
-  # B0 skeleton: routes are authorized by GOALS_ROUTE_POLICIES and answer 501 until B5.
+  # ─── Savings Goals Microservice Lambda (Sprint 6, S6-P0-2, B5) ─────────────
+  # Routes are authorized by GOALS_ROUTE_POLICIES; contributions publish GoalContributionRecorded /
+  # GoalContributionReversed (source familyledger.planning_service) to ledger_events.
   FamilyLedgerPlanningServiceFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -613,7 +614,13 @@ Resources:
         Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
       EventPattern:
         source: [familyledger.ledger_service, familyledger.ledger_events]
-        detail-type: [TransactionRecorded, TransactionReversed, TransactionDeleted, LoanPaymentReversalLedgerized]
+        detail-type:
+          - TransactionRecorded
+          - TransactionReversed
+          - TransactionDeleted
+          - LoanPaymentReversalLedgerized
+          - RecurringPaymentReversalLedgerized
+          - GoalContributionReversalLedgerized
       Targets:
         - Id: SnapshotEventsQueue
           Arn: !GetAtt SnapshotEventsQueue.Arn
@@ -743,7 +750,7 @@ Resources:
     Type: AWS::Events::Rule
     Properties:
       Name: !Sub "familyledger-ledger-loan-payment-events-${Environment}"
-      Description: "Routes loan payment and recurring payment record events (and their reversals) to ledger_events"
+      Description: "Routes loan payment, recurring payment record, and goal contribution events (and their reversals) to ledger_events"
       EventBusName:
         Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
       # Each detail-type is published by exactly one service and its sweep, so the source x
@@ -754,11 +761,15 @@ Resources:
           - familyledger.debt_events
           - familyledger.recurring_service
           - familyledger.recurring_events
+          - familyledger.planning_service
+          - familyledger.planning_events
         detail-type:
           - LoanPaymentRecorded
           - LoanPaymentReversed
           - RecurringPaymentRecorded
           - RecurringPaymentRecordReversed
+          - GoalContributionRecorded
+          - GoalContributionReversed
       Targets:
         - Id: LedgerEventsQueue
           Arn: !GetAtt LedgerEventsQueue.Arn
@@ -1165,6 +1176,170 @@ Resources:
       # Each failed record is counted once (the run that marks it); no data is not an incident.
       TreatMissingData: notBreaching
 
+  # ─── Goal Contribution Choreography: planning_events (Sprint 6 B5, SG-35, SG-36) ─
+  # Mirrors debt_events / recurring_events: ledger_events answers GoalContributionRecorded /
+  # GoalContributionReversed with GoalContributionLedgerized / GoalContributionReversalLedgerized,
+  # which planning_events stores; the 15-minute sweep republishes ledger-expected contributions still
+  # pending after 10 minutes.
+  PlanningEventsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "familyledger-planning-events-dlq-${Environment}"
+      MessageRetentionPeriod: 1209600 # 14 days
+      SqsManagedSseEnabled: true
+
+  PlanningEventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "familyledger-planning-events-${Environment}"
+      VisibilityTimeout: 360 # 6 x consumer timeout (60 s)
+      MessageRetentionPeriod: 345600 # 4 days
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt PlanningEventsDeadLetterQueue.Arn
+        maxReceiveCount: 5
+
+  PlanningLedgerEventsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "familyledger-planning-ledger-events-${Environment}"
+      Description: "Routes GoalContributionLedgerized and GoalContributionReversalLedgerized events back to planning_events"
+      EventBusName:
+        Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
+      EventPattern:
+        source: [familyledger.ledger_events]
+        detail-type: [GoalContributionLedgerized, GoalContributionReversalLedgerized]
+      Targets:
+        - Id: PlanningEventsQueue
+          Arn: !GetAtt PlanningEventsQueue.Arn
+
+  PlanningEventsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref PlanningEventsQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowPlanningLedgerEventsRule
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt PlanningEventsQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt PlanningLedgerEventsRule.Arn
+
+  PlanningEventsQueueConsumePolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub "familyledger-planning-events-sqs-${Environment}"
+      Roles:
+        - !Sub "familyledger-worker-role-${Environment}"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowPlanningEventsQueueConsume
+            Effect: Allow
+            Action:
+              - sqs:ReceiveMessage
+              - sqs:DeleteMessage
+              - sqs:GetQueueAttributes
+              - sqs:ChangeMessageVisibility
+            Resource: !GetAtt PlanningEventsQueue.Arn
+
+  FamilyLedgerPlanningEventsFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: PlanningEventsQueueConsumePolicy
+    Properties:
+      FunctionName: !Sub "familyledger-planning-events-${Environment}"
+      Description: "Links GoalContributionLedgerized and GoalContributionReversalLedgerized transactions and runs 15-min reconciliation sweeps"
+      CodeUri: ../../target/lambda/planning_events/
+      Handler: bootstrap
+      Timeout: 60
+      Role:
+        Fn::ImportValue: !Sub "${DataStackName}-WorkerRoleArn"
+      Environment:
+        Variables:
+          DSQL_ENDPOINT: !Sub "${DsqlClusterIdentifier}.dsql.${AWS::Region}.on.aws"
+          DSQL_USER: !Ref DsqlUser
+          EVENT_BUS_NAME:
+            Fn::ImportValue: !Sub "${DataStackName}-EventBusName"
+      Events:
+        LedgerEvents:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt PlanningEventsQueue.Arn
+            BatchSize: 10
+            MaximumBatchingWindowInSeconds: 5
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            ScalingConfig:
+              MaximumConcurrency: 2
+        ReconciliationSweep:
+          Type: ScheduleV2
+          Properties:
+            Name: !Sub "familyledger-planning-sweep-${Environment}"
+            Description: "Republishes pending GoalContributionRecorded and GoalContributionReversed events (>= 10 min)"
+            ScheduleExpression: "rate(15 minutes)"
+            ScheduleExpressionTimezone: UTC
+            Input: '{"job":"reconciliation_sweep"}'
+            RetryPolicy:
+              MaximumRetryAttempts: 2
+
+  PlanningEventsDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "familyledger-planning-events-dlq-${Environment}"
+      AlarmDescription: "planning_events messages reached the DLQ; investigate goal contribution linking failures"
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt PlanningEventsDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  PlanningStalePendingContributionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "familyledger-planning-stale-pending-contributions-${Environment}"
+      AlarmDescription: "One or more goal contributions stayed pending ledgerization > 1 hour"
+      Namespace: FamilyLedger/Planning
+      MetricName: StalePendingGoalContributions
+      Dimensions:
+        - Name: Environment
+          Value: !Ref Environment
+      Statistic: Maximum
+      # Two 15-minute sweep runs per period, so one late run never leaves an empty period.
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      # A sweep that stops emitting (Lambda/Scheduler down) must surface as INSUFFICIENT_DATA.
+      TreatMissingData: missing
+
+  PlanningFailedContributionLedgerizationsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "familyledger-planning-failed-ledgerizations-${Environment}"
+      AlarmDescription: "A goal contribution exhausted its ledger republishes (ledger_failed_at set)"
+      Namespace: FamilyLedger/Planning
+      MetricName: FailedGoalContributionLedgerizations
+      Dimensions:
+        - Name: Environment
+          Value: !Ref Environment
+      Statistic: Sum
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      # Each failed contribution is counted once (the run that marks it); no data is not an incident.
+      TreatMissingData: notBreaching
+
   # ─── Exchange-rate fetcher (ADR-0016 amendment 2026-12-10, FX-06) ───────────
   # Daily: stores BNM (MDL) and ECB/Frankfurter (EUR) official rates, insert-only per
   # (provider, base, quote, rate_date). A failed run only leaves rates a day older; the lookup
@@ -1374,6 +1549,12 @@ Resources:
       LogGroupName: !Sub "/aws/lambda/familyledger-recurring-events-${Environment}"
       RetentionInDays: !If [IsDev, 14, 90]
 
+  PlanningEventsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/familyledger-planning-events-${Environment}"
+      RetentionInDays: !If [IsDev, 14, 90]
+
   ExchangeRateFetcherLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
@@ -1445,6 +1626,14 @@ Outputs:
     Value: !Ref RecurringEventsQueue
   RecurringEventsDeadLetterQueueUrl:
     Value: !Ref RecurringEventsDeadLetterQueue
+  PlanningEventsFunctionName:
+    Value: !Ref FamilyLedgerPlanningEventsFunction
+  PlanningEventsFunctionArn:
+    Value: !GetAtt FamilyLedgerPlanningEventsFunction.Arn
+  PlanningEventsQueueUrl:
+    Value: !Ref PlanningEventsQueue
+  PlanningEventsDeadLetterQueueUrl:
+    Value: !Ref PlanningEventsDeadLetterQueue
   ExchangeRateFetcherFunctionName:
     Value: !Ref FamilyLedgerExchangeRateFetcherFunction
   ExchangeRateFetcherFunctionArn:

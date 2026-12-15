@@ -46,7 +46,7 @@ use crate::{
         authz::{FamilyActor, FamilyMemberCapability},
         currency_code::CurrencyCode,
         ids::{
-            AccountId, CategoryId, FamilyId, GoalContributionId, LoanPaymentId, MemberId,
+            AccountId, CategoryId, FamilyId, GoalContributionId, GoalId, LoanPaymentId, MemberId,
             RecurringPaymentId, RecurringPaymentRecordId, TransactionId,
         },
         money::{PositiveMoney, SignedMoney},
@@ -58,6 +58,10 @@ const LOAN_PAYMENT_IDEMPOTENCY_DOMAIN: &[u8] = b"home-harmony:loan-payment-idemp
 const RECURRING_RECORD_IDEMPOTENCY_DOMAIN: &[u8] = b"home-harmony:recurring-record-idempotency:v1:";
 const RECURRING_RECORD_REVERSAL_IDEMPOTENCY_DOMAIN: &[u8] =
     b"home-harmony:recurring-record-reversal-idempotency:v1:";
+const GOAL_CONTRIBUTION_IDEMPOTENCY_DOMAIN: &[u8] =
+    b"home-harmony:goal-contribution-idempotency:v1:";
+const GOAL_CONTRIBUTION_REVERSAL_IDEMPOTENCY_DOMAIN: &[u8] =
+    b"home-harmony:goal-contribution-reversal-idempotency:v1:";
 const TIMESTAMPTZ_SUBSEC_DIGITS: u16 = 6;
 const RECORD_CAPABILITIES: [FamilyMemberCapability; 2] = [
     FamilyMemberCapability::RecordOwnTransactions,
@@ -169,6 +173,24 @@ pub struct RecordRecurringExpenseTxParams<'a> {
     pub paid_date: NaiveDate,
     pub amount: PositiveMoney,
     /// The item's name at record time.
+    pub description: Option<TransactionDescription>,
+}
+
+/// Parameters for writing the `transfer` row of a savings goal contribution (`LD-40`), taken from
+/// `GoalContributionRecorded`.
+#[derive(Debug, Clone)]
+pub struct RecordGoalContributionTxParams<'a> {
+    pub family_id: FamilyId,
+    pub goal_id: GoalId,
+    pub contribution_id: GoalContributionId,
+    pub recorded_by: MemberId,
+    /// Source account, soft-deleted included.
+    pub source_account: &'a AccountAccess,
+    /// Destination (goal's linked) account, soft-deleted included.
+    pub destination_account: &'a AccountAccess,
+    pub contributed_date: NaiveDate,
+    pub amount: PositiveMoney,
+    /// The goal's name at record time.
     pub description: Option<TransactionDescription>,
 }
 
@@ -635,6 +657,96 @@ impl Transaction {
         Ok((reversal, vec![event]))
     }
 
+    /// Writes the `transfer` row of a savings goal contribution at an explicit `now` (`LD-40`,
+    /// `LD-41`, `LD-48`): dated `contributed_date` at 12:00 UTC, described with the goal's name,
+    /// keyed by [`derive_goal_contribution_idempotency_key`] and marked with its source.
+    pub fn record_goal_contribution_at(
+        params: RecordGoalContributionTxParams<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
+        ensure_account_active(params.source_account)?;
+        ensure_account_active(params.destination_account)?;
+        ensure_distinct_accounts(
+            params.source_account.account_id,
+            params.destination_account.account_id,
+        )?;
+        validate_currency(&params.source_account.currency, params.amount.currency())?;
+        validate_currency(
+            &params.destination_account.currency,
+            params.amount.currency(),
+        )?;
+        let created_at = normalize_timestamp(now);
+        let (mut transaction, recorded) = build_transaction_with_id(
+            TransactionId::now_v7(),
+            RecordedSpec {
+                family_id: params.family_id,
+                recorded_by: params.recorded_by,
+                kind: TransactionKind::Transfer,
+                amount: params.amount,
+                destination_amount: None,
+                source_account_id: Some(params.source_account.account_id),
+                destination_account_id: Some(params.destination_account.account_id),
+                category_id: None,
+                amendment_of_id: None,
+                tags: Vec::new(),
+                description: params.description,
+                occurred_at: loan_payment_occurred_at(params.contributed_date),
+                created_at,
+                idempotency_key: derive_goal_contribution_idempotency_key(
+                    params.family_id,
+                    params.contribution_id,
+                ),
+            },
+        );
+        transaction.source = Some(TransactionSource::GoalContribution(params.contribution_id));
+        let ledgerized = DomainEvent::Ledger(LedgerEvent::GoalContributionLedgerized {
+            family_id: params.family_id,
+            goal_id: params.goal_id,
+            contribution_id: params.contribution_id,
+            transaction_id: transaction.id,
+            occurred_at: created_at,
+        });
+        Ok((transaction, vec![recorded, ledgerized]))
+    }
+
+    /// Writes the `Reversal` row of a reversed goal contribution at an explicit `now` (`LD-44`,
+    /// `LD-45`): mirrors `original`, keeps its date, has no source and no corrected row, and emits
+    /// only `GoalContributionReversalLedgerized`.
+    pub fn reverse_goal_contribution_at(
+        original: &Transaction,
+        is_already_amended: bool,
+        goal_id: GoalId,
+        contribution_id: GoalContributionId,
+        reversed_by: MemberId,
+        now: DateTime<Utc>,
+    ) -> Result<(Self, Vec<DomainEvent>), DomainError> {
+        guard_goal_contribution_reversal(original, is_already_amended, contribution_id)?;
+        let created_at = normalize_timestamp(now);
+        let mut reversal = build_reversal_transaction(
+            TransactionId::now_v7(),
+            original,
+            reversed_by,
+            contribution_id.into_inner(),
+            created_at,
+        );
+        reversal.idempotency_key =
+            derive_goal_contribution_reversal_idempotency_key(original.family_id, contribution_id);
+        let event = DomainEvent::Ledger(LedgerEvent::GoalContributionReversalLedgerized {
+            family_id: original.family_id,
+            goal_id,
+            contribution_id,
+            reversal_transaction_id: reversal.id,
+            amendment_of_id: original.id,
+            source_account_id: reversal.source_account_id,
+            destination_account_id: reversal.destination_account_id,
+            amount: reversal.amount.clone(),
+            original_occurred_at: original.occurred_at,
+            reversed_by,
+            occurred_at: created_at,
+        });
+        Ok((reversal, vec![event]))
+    }
+
     /// Amends an active, un-amended non-reversal transaction using `Utc::now()` as `created_at`
     /// (`LD-13`–`LD-15`, `LD-17`).
     pub fn amend(
@@ -986,6 +1098,34 @@ pub fn derive_recurring_record_reversal_idempotency_key(
         RECURRING_RECORD_REVERSAL_IDEMPOTENCY_DOMAIN,
         family_id,
         record_id.into_inner(),
+    )
+}
+
+/// The RFC 9562 UUID v8 idempotency key of the `transfer` row written for a goal contribution
+/// (`LD-40`), with its own domain separator.
+#[must_use]
+pub fn derive_goal_contribution_idempotency_key(
+    family_id: FamilyId,
+    contribution_id: GoalContributionId,
+) -> Uuid {
+    derive_domain_separated_key(
+        GOAL_CONTRIBUTION_IDEMPOTENCY_DOMAIN,
+        family_id,
+        contribution_id.into_inner(),
+    )
+}
+
+/// The RFC 9562 UUID v8 idempotency key of the `Reversal` row of a goal contribution (`LD-44`),
+/// with its own domain separator.
+#[must_use]
+pub fn derive_goal_contribution_reversal_idempotency_key(
+    family_id: FamilyId,
+    contribution_id: GoalContributionId,
+) -> Uuid {
+    derive_domain_separated_key(
+        GOAL_CONTRIBUTION_REVERSAL_IDEMPOTENCY_DOMAIN,
+        family_id,
+        contribution_id.into_inner(),
     )
 }
 
@@ -1405,6 +1545,42 @@ fn guard_recurring_expense_reversal(
     {
         return Err(DomainError::InvariantViolation {
             message: "record_id does not match the expense transaction idempotency_key".to_owned(),
+        });
+    }
+    if original.deleted_at.is_some() {
+        return Err(DomainError::Ledger(LedgerError::TransactionDeleted {
+            transaction_id: original.id,
+        }));
+    }
+    if is_already_amended {
+        return Err(DomainError::Ledger(
+            LedgerError::TransactionAlreadyAmended {
+                transaction_id: original.id,
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// `LD-45`: only the un-amended `transfer` row written for `contribution_id` can be reversed
+/// this way.
+fn guard_goal_contribution_reversal(
+    original: &Transaction,
+    is_already_amended: bool,
+    contribution_id: GoalContributionId,
+) -> Result<(), DomainError> {
+    if original.kind != TransactionKind::Transfer {
+        return Err(DomainError::InvariantViolation {
+            message: "Only transfer transactions can be reversed via reverse_goal_contribution_at"
+                .to_owned(),
+        });
+    }
+    if original.idempotency_key
+        != derive_goal_contribution_idempotency_key(original.family_id, contribution_id)
+    {
+        return Err(DomainError::InvariantViolation {
+            message: "contribution_id does not match the transfer transaction idempotency_key"
+                .to_owned(),
         });
     }
     if original.deleted_at.is_some() {

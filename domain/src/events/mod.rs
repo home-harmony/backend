@@ -20,6 +20,7 @@ use crate::budget::events::BudgetEvent;
 use crate::debt::events::DebtEvent;
 use crate::family::events::FamilyEvent;
 use crate::ledger::events::LedgerEvent;
+use crate::planning::events::PlanningEvent;
 use crate::recurring::events::RecurringEvent;
 use crate::shared_kernel::ids::FamilyId;
 
@@ -39,7 +40,8 @@ pub enum DomainEvent {
     Recurring(RecurringEvent),
     /// Monthly Budget (Sprint 6 B3).
     Budget(BudgetEvent),
-    // Sprint 6 adds `Planning(PlanningEvent)` in B5.
+    /// Future Planning / Savings Goals (Sprint 6 B5).
+    Planning(PlanningEvent),
 }
 
 impl DomainEvent {
@@ -53,6 +55,7 @@ impl DomainEvent {
             Self::Debt(event) => event.family_id(),
             Self::Recurring(event) => event.family_id(),
             Self::Budget(event) => event.family_id(),
+            Self::Planning(event) => event.family_id(),
         }
     }
 
@@ -65,6 +68,7 @@ impl DomainEvent {
             Self::Debt(event) => event.occurred_at(),
             Self::Recurring(event) => event.occurred_at(),
             Self::Budget(event) => event.occurred_at(),
+            Self::Planning(event) => event.occurred_at(),
         }
     }
 
@@ -77,6 +81,7 @@ impl DomainEvent {
             Self::Debt(event) => event.detail_type(),
             Self::Recurring(event) => event.detail_type(),
             Self::Budget(event) => event.detail_type(),
+            Self::Planning(event) => event.detail_type(),
         }
     }
 }
@@ -91,11 +96,12 @@ mod tests {
     use crate::debt::{LoanKindName, LoanName};
     use crate::family::value_objects::{FamilyName, InviteTokenHash};
     use crate::ledger::TransactionKind;
+    use crate::planning::GoalName;
     use crate::shared_kernel::{
         CurrencyCode, NonNegativeMoney, PositiveMoney, Role, SignedMoney, YearMonth,
         ids::{
-            AccountId, CategoryId, InviteId, LoanId, LoanKindId, LoanPaymentId, MemberId,
-            SnapshotId, TransactionId, UserId,
+            AccountId, CategoryId, GoalContributionId, GoalId, InviteId, LoanId, LoanKindId,
+            LoanPaymentId, MemberId, SnapshotId, TransactionId, UserId,
         },
     };
 
@@ -193,6 +199,11 @@ mod tests {
         )));
         events.extend(wrap(sample_debt_events(family_id, member_id, occurred_at)));
         events.extend(wrap(sample_loan_ledgerization_events(
+            family_id,
+            member_id,
+            occurred_at,
+        )));
+        events.extend(wrap(sample_planning_events(
             family_id,
             member_id,
             occurred_at,
@@ -485,6 +496,44 @@ mod tests {
                     occurred_at,
                 },
                 "LoanPaymentReversalLedgerized",
+            ),
+        ]
+    }
+
+    fn sample_planning_events(
+        family_id: FamilyId,
+        member_id: MemberId,
+        occurred_at: DateTime<Utc>,
+    ) -> Vec<(PlanningEvent, &'static str)> {
+        let eur = CurrencyCode::try_new("EUR").unwrap();
+        let amount = PositiveMoney::new(rust_decimal_macros::dec!(100.00), eur).unwrap();
+        vec![
+            (
+                PlanningEvent::GoalContributionRecorded {
+                    family_id,
+                    goal_id: GoalId::new_v4(),
+                    goal_name: GoalName::try_new("Summer trip").unwrap(),
+                    contribution_id: GoalContributionId::now_v7(),
+                    source_account_id: Some(AccountId::new_v4()),
+                    destination_account_id: Some(AccountId::new_v4()),
+                    amount,
+                    contributed_date: NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
+                    recorded_by: member_id,
+                    occurred_at,
+                },
+                "GoalContributionRecorded",
+            ),
+            (
+                PlanningEvent::GoalContributionReversed {
+                    family_id,
+                    goal_id: GoalId::new_v4(),
+                    contribution_id: GoalContributionId::now_v7(),
+                    source_account_id: Some(AccountId::new_v4()),
+                    destination_account_id: Some(AccountId::new_v4()),
+                    reversed_by: member_id,
+                    occurred_at,
+                },
+                "GoalContributionReversed",
             ),
         ]
     }
