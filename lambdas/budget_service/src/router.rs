@@ -19,7 +19,8 @@ use api::{
     response::{no_store_cache_layer, nosniff_layer},
 };
 use domain::{
-    budget::BudgetRepository,
+    budget::{BudgetLoanReader, BudgetRepository, MonthlySpendingReader},
+    debt::LinkedObligationsReader,
     family::MembershipReader,
     ledger::{CategoryRepository, ExchangeRateReader, FamilyCurrencyReader},
     recurring::RecurringPaymentRepository,
@@ -32,7 +33,7 @@ use crate::{app_state::AppState, handlers};
 const DENY_ALL_POLICY: RouteAccessPolicy = RouteAccessPolicy::AnyOf(&[]);
 
 /// Builds the `budget_service` Axum [`Router`].
-pub fn build_router<B, R, C, E, M, P>(state: AppState<B, R, C, E, M, P>) -> Router
+pub fn build_router<B, R, C, E, M, P, S, L, O>(state: AppState<B, R, C, E, M, P, S, L, O>) -> Router
 where
     B: BudgetRepository + 'static,
     R: RecurringPaymentRepository + 'static,
@@ -40,31 +41,34 @@ where
     E: ExchangeRateReader + 'static,
     M: MembershipReader + FamilyCurrencyReader + Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
+    S: MonthlySpendingReader + 'static,
+    L: BudgetLoanReader + 'static,
+    O: LinkedObligationsReader + 'static,
 {
     let base = "/budget/{year}/{month}";
     let router = family_route(
         Router::new(),
         &state,
         ("POST", base),
-        post(handlers::post_create_draft::<B, R, C, E, M, P>),
+        post(handlers::post_create_draft::<B, R, C, E, M, P, S, L, O>),
     );
     let router = family_route(
         router,
         &state,
         ("GET", base),
-        get(handlers::get_budget::<B, R, C, E, M, P>),
+        get(handlers::get_budget::<B, R, C, E, M, P, S, L, O>),
     );
     let router = family_route(
         router,
         &state,
         ("PUT", "/budget/{year}/{month}/envelopes"),
-        put(handlers::put_envelopes::<B, R, C, E, M, P>),
+        put(handlers::put_envelopes::<B, R, C, E, M, P, S, L, O>),
     );
     family_route(
         router,
         &state,
         ("POST", "/budget/{year}/{month}/approve"),
-        post(handlers::post_approve::<B, R, C, E, M, P>),
+        post(handlers::post_approve::<B, R, C, E, M, P, S, L, O>),
     )
     .layer(middleware::from_fn(lambda_identity_middleware))
     .layer(nosniff_layer())
@@ -84,12 +88,13 @@ pub(crate) fn budget_route_policy(method: &str, path: &str) -> RouteAccessPolicy
         .unwrap_or(DENY_ALL_POLICY)
 }
 
-fn family_route<B, R, C, E, M, P>(
-    router: Router<AppState<B, R, C, E, M, P>>,
-    state: &AppState<B, R, C, E, M, P>,
+#[allow(clippy::type_complexity)]
+fn family_route<B, R, C, E, M, P, S, L, O>(
+    router: Router<AppState<B, R, C, E, M, P, S, L, O>>,
+    state: &AppState<B, R, C, E, M, P, S, L, O>,
     route: (&'static str, &'static str),
-    method_router: MethodRouter<AppState<B, R, C, E, M, P>>,
-) -> Router<AppState<B, R, C, E, M, P>>
+    method_router: MethodRouter<AppState<B, R, C, E, M, P, S, L, O>>,
+) -> Router<AppState<B, R, C, E, M, P, S, L, O>>
 where
     B: Send + Sync + 'static,
     R: Send + Sync + 'static,
@@ -97,6 +102,9 @@ where
     E: Send + Sync + 'static,
     M: MembershipReader + Send + Sync + 'static,
     P: Send + Sync + 'static,
+    S: Send + Sync + 'static,
+    L: Send + Sync + 'static,
+    O: Send + Sync + 'static,
 {
     let auth_state = FamilyAuthState {
         membership_reader: Arc::clone(&state.membership_reader),

@@ -1,5 +1,5 @@
 //! Layer 2b Axum `oneshot()` tests for `budget_service` (`specs/api/budget-approval.md`,
-//! Sprint 6 B3: `BG-01..06`, `BG-08`, `BG-16..35`, `BG-37..38`).
+//! Sprint 6 B3 + B4: `BG-01..39`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode, header},
 };
-use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 use lambda_http::{
     aws_lambda_events::apigw::{
         ApiGatewayRequestAuthorizer, ApiGatewayRequestAuthorizerJwtDescription,
@@ -28,9 +28,12 @@ use uuid::Uuid;
 use budget_service::{AppState, build_router};
 use domain::{
     budget::{
-        BudgetEnvelope, BudgetEnvelopeParams, BudgetError, BudgetEvent, BudgetRepository,
-        BudgetStatus, CreateDraftOutcome, EnvelopeKind, MonthlyBudget, MonthlyBudgetParams,
+        BudgetEnvelope, BudgetEnvelopeParams, BudgetError, BudgetEvent, BudgetLoanCommitment,
+        BudgetLoanReader, BudgetRepository, BudgetStatus, CreateDraftOutcome, EnvelopeKind,
+        MonthlyBudget, MonthlyBudgetParams, MonthlySpendingEntry, MonthlySpendingReader,
+        SpendingEntryKind,
     },
+    debt::{LinkedObligationsReader, LoanStatus},
     errors::DomainError,
     events::DomainEvent,
     family::{MemberAccess, MembershipReader},
@@ -62,6 +65,9 @@ struct InMemoryBudgetWorld {
     rates: Mutex<Vec<(CurrencyCode, CurrencyCode, NaiveDate, Decimal)>>,
     members: Mutex<HashMap<(FamilyId, UserId), MemberAccess>>,
     currencies: Mutex<HashMap<FamilyId, CurrencyCode>>,
+    spending: Mutex<Vec<(FamilyId, MonthlySpendingEntry)>>,
+    loans: Mutex<Vec<BudgetLoanCommitment>>,
+    obligations: Mutex<Vec<(FamilyId, LoanId, NonNegativeMoney)>>,
 }
 
 impl BudgetRepository for InMemoryBudgetWorld {
@@ -350,12 +356,70 @@ impl FamilyCurrencyReader for InMemoryBudgetWorld {
     }
 }
 
+impl MonthlySpendingReader for InMemoryBudgetWorld {
+    async fn list_monthly_spending(
+        &self,
+        family_id: FamilyId,
+        year_month: YearMonth,
+    ) -> Result<Vec<MonthlySpendingEntry>, DomainError> {
+        let rows = self.spending.lock().await;
+        Ok(rows
+            .iter()
+            .filter(|(fid, entry)| {
+                *fid == family_id
+                    && YearMonth::from_ym(entry.occurred_date.year(), entry.occurred_date.month())
+                        .ok()
+                        == Some(year_month)
+            })
+            .map(|(_, entry)| entry.clone())
+            .collect())
+    }
+}
+
+impl BudgetLoanReader for InMemoryBudgetWorld {
+    async fn list_loans_for_budget(
+        &self,
+        family_id: FamilyId,
+    ) -> Result<Vec<BudgetLoanCommitment>, DomainError> {
+        Ok(self
+            .loans
+            .lock()
+            .await
+            .iter()
+            .filter(|loan| loan.family_id == family_id)
+            .cloned()
+            .collect())
+    }
+}
+
+impl LinkedObligationsReader for InMemoryBudgetWorld {
+    async fn obligations_by_loan(
+        &self,
+        family_id: FamilyId,
+    ) -> Result<HashMap<LoanId, NonNegativeMoney>, DomainError> {
+        let rows = self.obligations.lock().await;
+        Ok(rows
+            .iter()
+            .filter(|(fid, _, _)| *fid == family_id)
+            .map(|(_, loan_id, money)| (*loan_id, money.clone()))
+            .collect())
+    }
+
+    async fn linked_insurance_counts(
+        &self,
+        _family_id: FamilyId,
+    ) -> Result<HashMap<LoanId, u32>, DomainError> {
+        Ok(HashMap::new())
+    }
+}
+
 // ─── Shared Fixture (`budget-approval.md`) ────────────────────────────────────
 
 struct Fixture {
     world: Arc<InMemoryBudgetWorld>,
     spy: Arc<SpyPublisher>,
     family_id: FamilyId,
+    other_family_id: FamilyId,
     owner: (UserId, MemberId),
     member: UserId,
     child: UserId,
@@ -373,6 +437,7 @@ struct Fixture {
     cat_x_food: CategoryId,
     cat_sys_healthcare: CategoryId,
     account_id: AccountId,
+    loan_l2: LoanId,
 }
 
 fn cur(code: &str) -> CurrencyCode {
@@ -615,6 +680,44 @@ impl Fixture {
 
         let account_id = AccountId::new_v4();
         let loan_l1 = LoanId::new_v4();
+        let loan_l2 = LoanId::new_v4();
+        let loan_l3 = LoanId::new_v4();
+        let loan_l4 = LoanId::new_v4();
+        world.loans.lock().await.extend([
+            BudgetLoanCommitment {
+                loan_id: loan_l1,
+                family_id,
+                status: LoanStatus::Active,
+                is_deleted: false,
+                monthly_payment: PositiveMoney::new(dec!(200.00), cur("EUR"))?,
+            },
+            BudgetLoanCommitment {
+                loan_id: loan_l2,
+                family_id,
+                status: LoanStatus::Active,
+                is_deleted: false,
+                monthly_payment: PositiveMoney::new(dec!(4000.00), cur("MDL"))?,
+            },
+            BudgetLoanCommitment {
+                loan_id: loan_l3,
+                family_id,
+                status: LoanStatus::PaidOff,
+                is_deleted: false,
+                monthly_payment: PositiveMoney::new(dec!(1500.00), cur("MDL"))?,
+            },
+            BudgetLoanCommitment {
+                loan_id: loan_l4,
+                family_id,
+                status: LoanStatus::Active,
+                is_deleted: true,
+                monthly_payment: PositiveMoney::new(dec!(700.00), cur("MDL"))?,
+            },
+        ]);
+        world.obligations.lock().await.push((
+            family_id,
+            loan_l1,
+            NonNegativeMoney::new(dec!(10.00), cur("EUR"))?,
+        ));
         // Recurring payments R1..R7 + family X item.
         world.recurring.lock().await.extend([
             make_recurring(
@@ -779,6 +882,7 @@ impl Fixture {
             world,
             spy: Arc::new(SpyPublisher::new()),
             family_id,
+            other_family_id,
             owner: (owner_user, owner_member),
             member,
             child,
@@ -796,6 +900,7 @@ impl Fixture {
             cat_x_food,
             cat_sys_healthcare,
             account_id,
+            loan_l2,
         })
     }
 
@@ -807,6 +912,9 @@ impl Fixture {
             Arc::clone(&self.world),
             Arc::clone(&self.world),
             Arc::clone(&self.spy),
+            Arc::clone(&self.world),
+            Arc::clone(&self.world),
+            Arc::clone(&self.world),
             Arc::new(move || now),
         ))
     }
@@ -1806,5 +1914,733 @@ async fn bg_35_seeding_without_required_fx_rate_returns_422_with_missing_pairs()
     assert_eq!(err_b["code"], "EXCHANGE_RATE_UNAVAILABLE");
     assert_eq!(err_b["missing_pairs"], json!(["USD/MDL"]));
     assert!(fx.spy.events().await.is_empty());
+    Ok(())
+}
+
+async fn seed_jan_2027_draft(fx: &Fixture) -> Result<Value> {
+    let (status, body) = fx
+        .send(
+            ts(2027, 1, 3, 9, 0),
+            Method::POST,
+            "/budget/2027/01",
+            fx.owner.0,
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    Ok(body)
+}
+
+#[tokio::test]
+async fn bg_07_get_returns_budget_with_envelopes_totals_tds_and_status() -> Result<()> {
+    let fx = Fixture::new().await?;
+    seed_jan_2027_draft(&fx).await?;
+
+    let (status, body) = fx
+        .send(
+            ts(2027, 1, 8, 10, 0),
+            Method::GET,
+            "/budget/2027/01",
+            fx.owner.0,
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["year_month"], "2027-01");
+    assert_eq!(body["status"], "draft");
+    assert_eq!(body["approved_by"], json!(null));
+    assert_eq!(body["approved_at"], json!(null));
+    assert_eq!(
+        body["total_income_expected"],
+        json!({ "amount": "25000.00", "currency": "MDL" })
+    );
+    assert_eq!(
+        body["loan_payments"],
+        json!({
+            "amount": { "amount": "7880.00", "currency": "MDL" },
+            "spent": { "amount": "0.00", "currency": "MDL" }
+        })
+    );
+    assert_eq!(
+        body["total_committed"],
+        json!({ "amount": "14624.00", "currency": "MDL" })
+    );
+    assert_eq!(
+        body["total_discretionary_limit"],
+        json!({ "amount": "4000.00", "currency": "MDL" })
+    );
+    assert_eq!(
+        body["total_spent"],
+        json!({ "amount": "0.00", "currency": "MDL" })
+    );
+    assert_eq!(body["spent_incomplete"], false);
+    assert_eq!(body["missing_pairs"], json!([]));
+    assert_eq!(
+        body["true_disposable_surplus"],
+        json!({ "amount": "6376.00", "currency": "MDL" })
+    );
+    assert_eq!(body["surplus_missing_pairs"], json!([]));
+
+    let envs = body["envelopes"].as_array().unwrap();
+    assert_eq!(envs.len(), 5);
+    assert_eq!(envs[0]["category_id"], fx.cat_insurance.to_string());
+    assert_eq!(envs[1]["category_id"], fx.cat_rent.to_string());
+    assert_eq!(envs[2]["category_id"], fx.cat_utilities.to_string());
+    assert_eq!(envs[3]["category_id"], fx.cat_groceries.to_string());
+    assert_eq!(envs[4]["category_id"], fx.cat_dining.to_string());
+    for env in envs {
+        assert!(env["id"].as_str().is_some());
+        assert_eq!(env["spent"], json!({ "amount": "0.00", "currency": "MDL" }));
+        assert_eq!(env["remaining"], env["limit_amount"]);
+        assert_eq!(env["alert_reached"], false);
+        assert_eq!(env["spent_incomplete"], false);
+        assert_eq!(env["missing_pairs"], json!([]));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bg_09_loan_payments_line_reflects_minimums_paused_loans_and_dated_spending() -> Result<()>
+{
+    let fx = Fixture::new().await?;
+    seed_jan_2027_draft(&fx).await?;
+
+    // L1: 200.00 EUR @2027-01-05 (rate 19.40 -> 3880.00) + L2: 4000.00 MDL @2027-01-15.
+    // Reversed payments are excluded by `MonthlySpendingReader` (verified in PG16 tests).
+    fx.world.spending.lock().await.extend([
+        (
+            fx.family_id,
+            MonthlySpendingEntry {
+                kind: SpendingEntryKind::LoanPayment,
+                category_id: None,
+                amount: PositiveMoney::new(dec!(200.00), cur("EUR"))?,
+                occurred_date: d(2027, 1, 5),
+            },
+        ),
+        (
+            fx.family_id,
+            MonthlySpendingEntry {
+                kind: SpendingEntryKind::LoanPayment,
+                category_id: None,
+                amount: PositiveMoney::new(dec!(4000.00), cur("MDL"))?,
+                occurred_date: d(2027, 1, 15),
+            },
+        ),
+    ]);
+
+    // Clock 2027-01-20 -> read-day rate 19.50 -> L1 (200 * 19.50 = 3900.00) + L2 4000.00 = 7900.00.
+    let (s, body) = fx
+        .send(
+            ts(2027, 1, 20, 10, 0),
+            Method::GET,
+            "/budget/2027/01",
+            fx.owner.0,
+            None,
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["loan_payments"],
+        json!({
+            "amount": { "amount": "7900.00", "currency": "MDL" },
+            "spent": { "amount": "7880.00", "currency": "MDL" }
+        })
+    );
+    assert_eq!(
+        body["total_spent"],
+        json!({ "amount": "7880.00", "currency": "MDL" })
+    );
+    for env in body["envelopes"].as_array().unwrap() {
+        assert!(matches!(
+            env["kind"].as_str(),
+            Some("committed" | "discretionary")
+        ));
+    }
+
+    // Update L2.monthly_payment to 4100.00 -> loan_payments.amount updates on read without budget write.
+    {
+        let mut loans = fx.world.loans.lock().await;
+        let l2 = loans.iter_mut().find(|l| l.loan_id == fx.loan_l2).unwrap();
+        l2.monthly_payment = PositiveMoney::new(dec!(4100.00), cur("MDL"))?;
+    }
+    let (_, body2) = fx
+        .send(
+            ts(2027, 1, 20, 10, 0),
+            Method::GET,
+            "/budget/2027/01",
+            fx.owner.0,
+            None,
+        )
+        .await?;
+    assert_eq!(
+        body2["loan_payments"]["amount"],
+        json!({ "amount": "8000.00", "currency": "MDL" })
+    );
+
+    // Pause L2 with 4000.00 -> paused loan still counts.
+    {
+        let mut loans = fx.world.loans.lock().await;
+        let l2 = loans.iter_mut().find(|l| l.loan_id == fx.loan_l2).unwrap();
+        l2.monthly_payment = PositiveMoney::new(dec!(4000.00), cur("MDL"))?;
+        l2.status = LoanStatus::Paused;
+    }
+    let (_, body3) = fx
+        .send(
+            ts(2027, 1, 20, 10, 0),
+            Method::GET,
+            "/budget/2027/01",
+            fx.owner.0,
+            None,
+        )
+        .await?;
+    assert_eq!(
+        body3["loan_payments"]["amount"],
+        json!({ "amount": "7900.00", "currency": "MDL" })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bg_10_envelope_spent_uses_occurred_date_fx_and_month_boundaries() -> Result<()> {
+    let fx = Fixture::new().await?;
+    seed_jan_2027_draft(&fx).await?;
+
+    fx.world.spending.lock().await.extend([
+        // E1: 1200.00 MDL on 2027-01-03
+        (
+            fx.family_id,
+            MonthlySpendingEntry {
+                kind: SpendingEntryKind::Expense,
+                category_id: Some(fx.cat_groceries),
+                amount: PositiveMoney::new(dec!(1200.00), cur("MDL"))?,
+                occurred_date: d(2027, 1, 3),
+            },
+        ),
+        // E2: 50.00 EUR on 2027-01-04 (rate 19.40 -> 970.00 MDL, not read-day 19.50 -> 975.00)
+        (
+            fx.family_id,
+            MonthlySpendingEntry {
+                kind: SpendingEntryKind::Expense,
+                category_id: Some(fx.cat_groceries),
+                amount: PositiveMoney::new(dec!(50.00), cur("EUR"))?,
+                occurred_date: d(2027, 1, 4),
+            },
+        ),
+        // E4: previous month 2026-12-31
+        (
+            fx.family_id,
+            MonthlySpendingEntry {
+                kind: SpendingEntryKind::Expense,
+                category_id: Some(fx.cat_groceries),
+                amount: PositiveMoney::new(dec!(400.00), cur("MDL"))?,
+                occurred_date: d(2026, 12, 31),
+            },
+        ),
+        // E5: next month 2027-02-01
+        (
+            fx.family_id,
+            MonthlySpendingEntry {
+                kind: SpendingEntryKind::Expense,
+                category_id: Some(fx.cat_groceries),
+                amount: PositiveMoney::new(dec!(250.00), cur("MDL"))?,
+                occurred_date: d(2027, 2, 1),
+            },
+        ),
+        // E6: 100.00 MDL on 2027-01-31
+        (
+            fx.family_id,
+            MonthlySpendingEntry {
+                kind: SpendingEntryKind::Expense,
+                category_id: Some(fx.cat_groceries),
+                amount: PositiveMoney::new(dec!(100.00), cur("MDL"))?,
+                occurred_date: d(2027, 1, 31),
+            },
+        ),
+        // Other family X expense
+        (
+            fx.other_family_id,
+            MonthlySpendingEntry {
+                kind: SpendingEntryKind::Expense,
+                category_id: Some(fx.cat_groceries),
+                amount: PositiveMoney::new(dec!(5000.00), cur("MDL"))?,
+                occurred_date: d(2027, 1, 10),
+            },
+        ),
+    ]);
+
+    let (status, body) = fx
+        .send(
+            ts(2027, 2, 2, 10, 0),
+            Method::GET,
+            "/budget/2027/01",
+            fx.owner.0,
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let groceries = body["envelopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["category_id"] == fx.cat_groceries.to_string())
+        .unwrap();
+    assert_eq!(
+        groceries["spent"],
+        json!({ "amount": "2270.00", "currency": "MDL" })
+    );
+    assert_eq!(groceries["spent_incomplete"], false);
+    assert_eq!(groceries["missing_pairs"], json!([]));
+    assert_eq!(
+        body["total_spent"],
+        json!({ "amount": "2270.00", "currency": "MDL" })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bg_11_missing_fx_rate_marks_spent_incomplete_instead_of_failing() -> Result<()> {
+    let fx = Fixture::new().await?;
+    seed_jan_2027_draft(&fx).await?;
+
+    fx.world.spending.lock().await.extend([
+        (
+            fx.family_id,
+            MonthlySpendingEntry {
+                kind: SpendingEntryKind::Expense,
+                category_id: Some(fx.cat_dining),
+                amount: PositiveMoney::new(dec!(20.00), cur("USD"))?,
+                occurred_date: d(2027, 1, 4),
+            },
+        ),
+        (
+            fx.family_id,
+            MonthlySpendingEntry {
+                kind: SpendingEntryKind::Expense,
+                category_id: Some(fx.cat_dining),
+                amount: PositiveMoney::new(dec!(500.00), cur("MDL"))?,
+                occurred_date: d(2027, 1, 5),
+            },
+        ),
+    ]);
+
+    let (status, body) = fx
+        .send(
+            ts(2027, 1, 8, 10, 0),
+            Method::GET,
+            "/budget/2027/01",
+            fx.owner.0,
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for env in body["envelopes"].as_array().unwrap() {
+        if env["category_id"] == fx.cat_dining.to_string() {
+            assert_eq!(env["spent_incomplete"], true);
+            assert_eq!(env["missing_pairs"], json!(["USD/MDL"]));
+            assert_eq!(
+                env["spent"],
+                json!({ "amount": "500.00", "currency": "MDL" })
+            );
+            assert_eq!(
+                env["remaining"],
+                json!({ "amount": "500.00", "currency": "MDL" })
+            );
+        } else {
+            assert_eq!(env["spent_incomplete"], false);
+            assert_eq!(env["missing_pairs"], json!([]));
+        }
+    }
+    assert_eq!(body["spent_incomplete"], true);
+    assert_eq!(body["missing_pairs"], json!(["USD/MDL"]));
+    assert_eq!(
+        body["total_spent"],
+        json!({ "amount": "500.00", "currency": "MDL" })
+    );
+    assert_eq!(
+        body["true_disposable_surplus"],
+        json!({ "amount": "6376.00", "currency": "MDL" })
+    );
+    assert_eq!(body["surplus_missing_pairs"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn bg_12_remaining_is_signed_and_alert_reached_at_threshold_and_zero_limit() -> Result<()> {
+    let fx = Fixture::new().await?;
+    seed_jan_2027_draft(&fx).await?;
+
+    // Add Transport envelope with 0.00 limit alongside Dining (1000.00, alert 90).
+    let (s, _) = fx
+        .send(
+            ts(2027, 1, 8, 10, 0),
+            Method::PUT,
+            "/budget/2027/01/envelopes",
+            fx.owner.0,
+            Some(json!({
+                "total_income_expected": { "amount": "25000.00", "currency": "MDL" },
+                "envelopes": [
+                    { "kind": "discretionary", "category_id": fx.cat_dining, "limit_amount": { "amount": "1000.00", "currency": "MDL" }, "order_index": 0, "alert_threshold_percent": 90 },
+                    { "kind": "discretionary", "category_id": fx.cat_transport, "limit_amount": { "amount": "0.00", "currency": "MDL" }, "order_index": 1, "alert_threshold_percent": 80 }
+                ]
+            })),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK);
+
+    // (a) Dining 899.99 (false), (d) Transport 0.00 (false)
+    fx.world.spending.lock().await.push((
+        fx.family_id,
+        MonthlySpendingEntry {
+            kind: SpendingEntryKind::Expense,
+            category_id: Some(fx.cat_dining),
+            amount: PositiveMoney::new(dec!(899.99), cur("MDL"))?,
+            occurred_date: d(2027, 1, 5),
+        },
+    ));
+    let (_, b_a) = fx
+        .send(
+            ts(2027, 1, 8, 10, 0),
+            Method::GET,
+            "/budget/2027/01",
+            fx.owner.0,
+            None,
+        )
+        .await?;
+    let envs = b_a["envelopes"].as_array().unwrap();
+    assert_eq!(
+        envs[0]["remaining"],
+        json!({ "amount": "100.01", "currency": "MDL" })
+    );
+    assert_eq!(envs[0]["alert_reached"], false);
+    assert_eq!(
+        envs[1]["remaining"],
+        json!({ "amount": "0.00", "currency": "MDL" })
+    );
+    assert_eq!(envs[1]["alert_reached"], false);
+
+    // (b) Dining +0.01 = 900.00 (true), (e) Transport +0.01 = 0.01 (true)
+    fx.world.spending.lock().await.extend([
+        (
+            fx.family_id,
+            MonthlySpendingEntry {
+                kind: SpendingEntryKind::Expense,
+                category_id: Some(fx.cat_dining),
+                amount: PositiveMoney::new(dec!(0.01), cur("MDL"))?,
+                occurred_date: d(2027, 1, 5),
+            },
+        ),
+        (
+            fx.family_id,
+            MonthlySpendingEntry {
+                kind: SpendingEntryKind::Expense,
+                category_id: Some(fx.cat_transport),
+                amount: PositiveMoney::new(dec!(0.01), cur("MDL"))?,
+                occurred_date: d(2027, 1, 5),
+            },
+        ),
+    ]);
+    let (_, b_b) = fx
+        .send(
+            ts(2027, 1, 8, 10, 0),
+            Method::GET,
+            "/budget/2027/01",
+            fx.owner.0,
+            None,
+        )
+        .await?;
+    let envs = b_b["envelopes"].as_array().unwrap();
+    assert_eq!(
+        envs[0]["remaining"],
+        json!({ "amount": "100.00", "currency": "MDL" })
+    );
+    assert_eq!(envs[0]["alert_reached"], true);
+    assert_eq!(
+        envs[1]["remaining"],
+        json!({ "amount": "-0.01", "currency": "MDL" })
+    );
+    assert_eq!(envs[1]["alert_reached"], true);
+
+    // (c) Dining +350.00 = 1250.00 -> remaining -250.00, alert_reached true
+    fx.world.spending.lock().await.push((
+        fx.family_id,
+        MonthlySpendingEntry {
+            kind: SpendingEntryKind::Expense,
+            category_id: Some(fx.cat_dining),
+            amount: PositiveMoney::new(dec!(350.00), cur("MDL"))?,
+            occurred_date: d(2027, 1, 5),
+        },
+    ));
+    let (_, b_c) = fx
+        .send(
+            ts(2027, 1, 8, 10, 0),
+            Method::GET,
+            "/budget/2027/01",
+            fx.owner.0,
+            None,
+        )
+        .await?;
+    let envs = b_c["envelopes"].as_array().unwrap();
+    assert_eq!(
+        envs[0]["remaining"],
+        json!({ "amount": "-250.00", "currency": "MDL" })
+    );
+    assert_eq!(envs[0]["alert_reached"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bg_13_spending_is_tracked_against_draft_and_active_identically() -> Result<()> {
+    let fx = Fixture::new().await?;
+    seed_jan_2027_draft(&fx).await?;
+    fx.world.spending.lock().await.extend([
+        (
+            fx.family_id,
+            MonthlySpendingEntry {
+                kind: SpendingEntryKind::Expense,
+                category_id: Some(fx.cat_groceries),
+                amount: PositiveMoney::new(dec!(1300.00), cur("MDL"))?,
+                occurred_date: d(2027, 1, 3),
+            },
+        ),
+        (
+            fx.family_id,
+            MonthlySpendingEntry {
+                kind: SpendingEntryKind::Expense,
+                category_id: Some(fx.cat_groceries),
+                amount: PositiveMoney::new(dec!(50.00), cur("EUR"))?,
+                occurred_date: d(2027, 1, 4),
+            },
+        ),
+    ]);
+
+    let (_, draft_body) = fx
+        .send(
+            ts(2027, 2, 2, 10, 0),
+            Method::GET,
+            "/budget/2027/01",
+            fx.owner.0,
+            None,
+        )
+        .await?;
+    assert_eq!(draft_body["status"], "draft");
+    let groceries_draft = draft_body["envelopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["category_id"] == fx.cat_groceries.to_string())
+        .unwrap();
+    assert_eq!(
+        groceries_draft["spent"],
+        json!({ "amount": "2270.00", "currency": "MDL" })
+    );
+
+    let (s, _) = fx
+        .send(
+            ts(2027, 2, 2, 10, 0),
+            Method::POST,
+            "/budget/2027/01/approve",
+            fx.owner.0,
+            None,
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK);
+
+    let (_, active_body) = fx
+        .send(
+            ts(2027, 2, 2, 10, 0),
+            Method::GET,
+            "/budget/2027/01",
+            fx.owner.0,
+            None,
+        )
+        .await?;
+    assert_eq!(active_body["status"], "active");
+    let groceries_active = active_body["envelopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["category_id"] == fx.cat_groceries.to_string())
+        .unwrap();
+    assert_eq!(
+        groceries_active["spent"],
+        json!({ "amount": "2270.00", "currency": "MDL" })
+    );
+    assert_eq!(
+        groceries_active["remaining"],
+        json!({ "amount": "730.00", "currency": "MDL" })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bg_14_tds_combines_income_unlinked_recurring_discretionary_and_debt_service_cost()
+-> Result<()> {
+    let fx = Fixture::new().await?;
+    seed_jan_2027_draft(&fx).await?;
+
+    let (status, body) = fx
+        .send(
+            ts(2027, 1, 8, 10, 0),
+            Method::GET,
+            "/budget/2027/01",
+            fx.owner.0,
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // 25000.00 - (6000 + 250 + 300) - (3000 + 1000) - ((200 + 10) * 19.40 + 4000) = 6376.00
+    assert_eq!(
+        body["true_disposable_surplus"],
+        json!({ "amount": "6376.00", "currency": "MDL" })
+    );
+    assert_eq!(body["surplus_missing_pairs"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn bg_15_tds_may_be_negative_as_signed_money() -> Result<()> {
+    let fx = Fixture::new().await?;
+    seed_jan_2027_draft(&fx).await?;
+
+    let (s, put_body) = fx
+        .send(
+            ts(2027, 1, 8, 10, 0),
+            Method::PUT,
+            "/budget/2027/01/envelopes",
+            fx.owner.0,
+            Some(json!({
+                "total_income_expected": { "amount": "15000.00", "currency": "MDL" },
+                "envelopes": [
+                    { "kind": "committed", "category_id": fx.cat_insurance, "limit_amount": { "amount": "194.00", "currency": "MDL" }, "order_index": 0 },
+                    { "kind": "committed", "category_id": fx.cat_rent, "limit_amount": { "amount": "6000.00", "currency": "MDL" }, "order_index": 1 },
+                    { "kind": "committed", "category_id": fx.cat_utilities, "limit_amount": { "amount": "550.00", "currency": "MDL" }, "order_index": 2 },
+                    { "kind": "discretionary", "category_id": fx.cat_groceries, "limit_amount": { "amount": "3000.00", "currency": "MDL" }, "order_index": 3, "alert_threshold_percent": 80 },
+                    { "kind": "discretionary", "category_id": fx.cat_dining, "limit_amount": { "amount": "1000.00", "currency": "MDL" }, "order_index": 4, "alert_threshold_percent": 90 }
+                ]
+            })),
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{put_body}");
+    assert_eq!(
+        put_body["true_disposable_surplus"],
+        json!({ "amount": "-3624.00", "currency": "MDL" })
+    );
+
+    let (s, get_body) = fx
+        .send(
+            ts(2027, 1, 8, 10, 0),
+            Method::GET,
+            "/budget/2027/01",
+            fx.owner.0,
+            None,
+        )
+        .await?;
+    assert_eq!(s, StatusCode::OK, "{get_body}");
+    assert_eq!(
+        get_body["true_disposable_surplus"],
+        json!({ "amount": "-3624.00", "currency": "MDL" })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bg_36_missing_rate_on_read_makes_tds_null_and_reports_surplus_missing_pairs() -> Result<()>
+{
+    let fx = Fixture::new().await?;
+    seed_jan_2027_draft(&fx).await?;
+
+    // Add R8 (USD, active, unlinked) after draft creation.
+    fx.world.recurring.lock().await.push(make_recurring(
+        fx.family_id,
+        "Language course",
+        RecurringKind::Subscription,
+        PaymentFrequency::Monthly,
+        None,
+        dec!(30.00),
+        "USD",
+        fx.cat_transport,
+        fx.account_id,
+        None,
+        true,
+        false,
+    )?);
+
+    let (status, body) = fx
+        .send(
+            ts(2027, 1, 8, 10, 0),
+            Method::GET,
+            "/budget/2027/01",
+            fx.owner.0,
+            None,
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["true_disposable_surplus"], json!(null));
+    assert_eq!(body["surplus_missing_pairs"], json!(["USD/MDL"]));
+    assert_eq!(body["envelopes"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        body["total_committed"],
+        json!({ "amount": "14624.00", "currency": "MDL" })
+    );
+    assert_eq!(
+        body["total_discretionary_limit"],
+        json!({ "amount": "4000.00", "currency": "MDL" })
+    );
+    assert_eq!(
+        body["total_spent"],
+        json!({ "amount": "0.00", "currency": "MDL" })
+    );
+    assert_eq!(body["spent_incomplete"], false);
+    assert_eq!(body["missing_pairs"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn bg_39_owner_may_change_envelope_kind_and_committed_limits() -> Result<()> {
+    let fx = Fixture::new().await?;
+    seed_jan_2027_draft(&fx).await?;
+
+    let (status, body) = fx
+        .send(
+            ts(2027, 1, 8, 10, 0),
+            Method::PUT,
+            "/budget/2027/01/envelopes",
+            fx.owner.0,
+            Some(json!({
+                "total_income_expected": { "amount": "25000.00", "currency": "MDL" },
+                "envelopes": [
+                    { "kind": "committed", "category_id": fx.cat_rent, "limit_amount": { "amount": "6000.00", "currency": "MDL" }, "order_index": 0 },
+                    { "kind": "discretionary", "category_id": fx.cat_utilities, "limit_amount": { "amount": "600.00", "currency": "MDL" }, "order_index": 1 },
+                    { "kind": "committed", "category_id": fx.cat_insurance, "limit_amount": { "amount": "250.00", "currency": "MDL" }, "order_index": 2 },
+                    { "kind": "discretionary", "category_id": fx.cat_groceries, "limit_amount": { "amount": "3000.00", "currency": "MDL" }, "order_index": 3, "alert_threshold_percent": 80 },
+                    { "kind": "discretionary", "category_id": fx.cat_dining, "limit_amount": { "amount": "1000.00", "currency": "MDL" }, "order_index": 4, "alert_threshold_percent": 90 }
+                ]
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let envs = body["envelopes"].as_array().unwrap();
+    assert_eq!(envs[1]["kind"], "discretionary");
+    assert_eq!(
+        envs[1]["limit_amount"],
+        json!({ "amount": "600.00", "currency": "MDL" })
+    );
+    assert_eq!(
+        envs[2]["limit_amount"],
+        json!({ "amount": "250.00", "currency": "MDL" })
+    );
+    assert_eq!(
+        body["total_committed"],
+        json!({ "amount": "14130.00", "currency": "MDL" })
+    );
+    assert_eq!(
+        body["total_discretionary_limit"],
+        json!({ "amount": "4600.00", "currency": "MDL" })
+    );
+    // Live recurring shares (6550.00) still apply in TDS: 25000 - 6550 - 4600 - 8074 = 5776.00
+    assert_eq!(
+        body["true_disposable_surplus"],
+        json!({ "amount": "5776.00", "currency": "MDL" })
+    );
     Ok(())
 }

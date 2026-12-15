@@ -10,9 +10,10 @@ use std::fmt::Write as _;
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{Loan, LoanStatus, PlanResult, Strategy};
+use super::{Loan, LoanStatus, PlanResult, Strategy, ports::SurplusSource};
 use crate::errors::DomainError;
 use crate::shared_kernel::{CurrencyCode, FamilyId, LoanId, NonNegativeMoney, PlanId};
 
@@ -46,12 +47,58 @@ pub struct PortfolioHashInput<'a> {
     pub loans: &'a [PortfolioLoan],
 }
 
-/// A generated repayment plan as stored in `debt_repayment_plans` (`LN-52`).
+/// Where a stored plan's `extra_budget` came from (`LN-63`, `LN-64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtraBudgetSource {
+    /// Explicit `extra_budget` passed in `POST /loans/repayment-plan/generate`.
+    Request,
+    /// Derived from the current UTC month's `active` budget TDS (`max(0, TDS)`).
+    BudgetActive,
+    /// Derived from the current UTC month's `draft` budget TDS (`max(0, TDS)`).
+    BudgetDraft,
+}
+
+impl ExtraBudgetSource {
+    /// Wire/database string representation matching `debt_repayment_plans.extra_budget_source`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::BudgetActive => "budget_active",
+            Self::BudgetDraft => "budget_draft",
+        }
+    }
+
+    /// Parses a persisted `extra_budget_source` column value.
+    pub fn try_from_str(value: &str) -> Result<Self, DomainError> {
+        match value {
+            "request" => Ok(Self::Request),
+            "budget_active" => Ok(Self::BudgetActive),
+            "budget_draft" => Ok(Self::BudgetDraft),
+            other => Err(DomainError::InvariantViolation {
+                message: format!("Unknown extra_budget_source: '{other}'"),
+            }),
+        }
+    }
+}
+
+impl From<SurplusSource> for ExtraBudgetSource {
+    fn from(source: SurplusSource) -> Self {
+        match source {
+            SurplusSource::BudgetActive => Self::BudgetActive,
+            SurplusSource::BudgetDraft => Self::BudgetDraft,
+        }
+    }
+}
+
+/// A generated repayment plan as stored in `debt_repayment_plans` (`LN-52`, `LN-63`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepaymentPlan {
     id: PlanId,
     family_id: FamilyId,
     extra_budget: NonNegativeMoney,
+    extra_budget_source: ExtraBudgetSource,
     portfolio_hash: PortfolioHash,
     generated_at: DateTime<Utc>,
     result: PlanResult,
@@ -63,6 +110,7 @@ pub struct RepaymentPlanParams {
     pub id: PlanId,
     pub family_id: FamilyId,
     pub extra_budget: NonNegativeMoney,
+    pub extra_budget_source: ExtraBudgetSource,
     pub portfolio_hash: PortfolioHash,
     pub generated_at: DateTime<Utc>,
     pub result: PlanResult,
@@ -144,10 +192,11 @@ pub fn portfolio_hash(input: &PortfolioHashInput<'_>) -> PortfolioHash {
 }
 
 impl RepaymentPlan {
-    /// Wraps an engine `result` as a new stored plan generated at `now` (`LN-52`).
+    /// Wraps an engine `result` as a new stored plan generated at `now` (`LN-52`, `LN-63`).
     pub fn generate_at(
         family_id: FamilyId,
         extra_budget: NonNegativeMoney,
+        extra_budget_source: ExtraBudgetSource,
         portfolio_hash: PortfolioHash,
         result: PlanResult,
         now: DateTime<Utc>,
@@ -162,6 +211,7 @@ impl RepaymentPlan {
             id: PlanId::now_v7(),
             family_id,
             extra_budget,
+            extra_budget_source,
             portfolio_hash,
             generated_at: now,
             result,
@@ -175,6 +225,7 @@ impl RepaymentPlan {
             id: params.id,
             family_id: params.family_id,
             extra_budget: params.extra_budget,
+            extra_budget_source: params.extra_budget_source,
             portfolio_hash: params.portfolio_hash,
             generated_at: params.generated_at,
             result: params.result,
@@ -206,6 +257,11 @@ impl RepaymentPlan {
     #[must_use]
     pub const fn extra_budget(&self) -> &NonNegativeMoney {
         &self.extra_budget
+    }
+
+    #[must_use]
+    pub const fn extra_budget_source(&self) -> ExtraBudgetSource {
+        self.extra_budget_source
     }
 
     #[must_use]

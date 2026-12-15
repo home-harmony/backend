@@ -27,8 +27,8 @@ use crate::{
 };
 
 /// `GET /loan-kinds` — lists system standard and family custom loan kinds (`ViewLoans`).
-pub async fn get_loan_kinds<K, L, M, E, O, P>(
-    State(state): State<AppState<K, L, M, E, O, P>>,
+pub async fn get_loan_kinds<K, L, M, E, O, S, P>(
+    State(state): State<AppState<K, L, M, E, O, S, P>>,
     claims: AuthClaims,
     query: Result<Query<ListLoanKindsQuery>, QueryRejection>,
 ) -> Response
@@ -38,6 +38,7 @@ where
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: Send + Sync + 'static,
+    S: Send + Sync + 'static,
     P: Send + Sync + 'static,
 {
     let params = match query {
@@ -58,8 +59,8 @@ where
 }
 
 /// `POST /loan-kinds` — creates a custom family loan kind (`ManageLoans`).
-pub async fn post_loan_kinds<K, L, M, E, O, P>(
-    State(state): State<AppState<K, L, M, E, O, P>>,
+pub async fn post_loan_kinds<K, L, M, E, O, S, P>(
+    State(state): State<AppState<K, L, M, E, O, S, P>>,
     claims: AuthClaims,
     ApiJson(req): ApiJson<CreateLoanKindRequest>,
 ) -> Response
@@ -69,6 +70,7 @@ where
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: Send + Sync + 'static,
+    S: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     match create_loan_kind_workflow(&state, &claims, req).await {
@@ -78,8 +80,8 @@ where
 }
 
 /// `PUT /loan-kinds/{id}` — renames a custom family loan kind (`ManageLoans`).
-pub async fn put_loan_kind<K, L, M, E, O, P>(
-    State(state): State<AppState<K, L, M, E, O, P>>,
+pub async fn put_loan_kind<K, L, M, E, O, S, P>(
+    State(state): State<AppState<K, L, M, E, O, S, P>>,
     claims: AuthClaims,
     Path(raw_id): Path<String>,
     ApiJson(req): ApiJson<UpdateLoanKindRequest>,
@@ -90,6 +92,7 @@ where
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: Send + Sync + 'static,
+    S: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let loan_kind_id = match parse_path_loan_kind_id(&raw_id) {
@@ -103,8 +106,8 @@ where
 }
 
 /// `DELETE /loan-kinds/{id}` — soft-deletes a custom family loan kind (`ManageLoans`).
-pub async fn delete_loan_kind<K, L, M, E, O, P>(
-    State(state): State<AppState<K, L, M, E, O, P>>,
+pub async fn delete_loan_kind<K, L, M, E, O, S, P>(
+    State(state): State<AppState<K, L, M, E, O, S, P>>,
     claims: AuthClaims,
     Path(raw_id): Path<String>,
 ) -> Response
@@ -114,6 +117,7 @@ where
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: Send + Sync + 'static,
+    S: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let loan_kind_id = match parse_path_loan_kind_id(&raw_id) {
@@ -138,8 +142,8 @@ async fn list_loan_kinds_workflow<K: LoanKindRepository>(
     Ok(ListLoanKindsResponse { items })
 }
 
-async fn create_loan_kind_workflow<K, L, M, E, O, P>(
-    state: &AppState<K, L, M, E, O, P>,
+async fn create_loan_kind_workflow<K, L, M, E, O, S, P>(
+    state: &AppState<K, L, M, E, O, S, P>,
     claims: &AuthClaims,
     req: CreateLoanKindRequest,
 ) -> Result<LoanKindResponse, DomainError>
@@ -154,8 +158,8 @@ where
     Ok(LoanKindResponse::from(&kind))
 }
 
-async fn rename_loan_kind_workflow<K, L, M, E, O, P>(
-    state: &AppState<K, L, M, E, O, P>,
+async fn rename_loan_kind_workflow<K, L, M, E, O, S, P>(
+    state: &AppState<K, L, M, E, O, S, P>,
     claims: &AuthClaims,
     loan_kind_id: LoanKindId,
     req: UpdateLoanKindRequest,
@@ -177,8 +181,8 @@ where
     Ok(updated.value)
 }
 
-async fn delete_loan_kind_workflow<K, L, M, E, O, P>(
-    state: &AppState<K, L, M, E, O, P>,
+async fn delete_loan_kind_workflow<K, L, M, E, O, S, P>(
+    state: &AppState<K, L, M, E, O, S, P>,
     claims: &AuthClaims,
     loan_kind_id: LoanKindId,
 ) -> Result<(), DomainError>

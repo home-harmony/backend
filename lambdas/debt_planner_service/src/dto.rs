@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use domain::{
     debt::{
-        ExcludedLoan, LenderName, Loan, LoanKind, LoanKindName, LoanMonthEntry, LoanName,
-        LoanPayment, LoanPayoffSummary, LoanStatus, LoanWithKind, MonthlyProjection,
+        ExcludedLoan, ExtraBudgetSource, LenderName, Loan, LoanKind, LoanKindName, LoanMonthEntry,
+        LoanName, LoanPayment, LoanPayoffSummary, LoanStatus, LoanWithKind, MonthlyProjection,
         PaymentPurpose, PlanLoanStatus, PlanResult, PlanSummary, RepaymentPlan, Strategy,
     },
     errors::DomainError,
@@ -231,12 +231,15 @@ pub struct LoanPaymentResponse {
     pub created_at: DateTime<Utc>,
 }
 
-/// Request body for `POST /loans/repayment-plan/generate`.
+/// Request body for `POST /loans/repayment-plan/generate` (`LN-63..65`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GenerateRepaymentPlanRequest {
     pub strategy: Strategy,
-    pub extra_budget: MoneyInput,
+    /// Optional explicit monthly acceleration budget; omitted or `null` falls back to the
+    /// current month's budget TDS (`LN-63`, `LN-65`).
+    #[serde(default)]
+    pub extra_budget: Option<MoneyInput>,
 }
 
 /// Query parameters for `GET /loans/repayment-plan` (`strategy` required, `LN-54`).
@@ -247,13 +250,14 @@ pub struct StoredPlanQuery {
 }
 
 /// Response of `POST /loans/repayment-plan/generate` and `GET /loans/repayment-plan`: the plan
-/// plus its storage metadata (`LN-52`, `LN-54`).
+/// plus its storage metadata (`LN-52`, `LN-54`, `LN-63`).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct StoredRepaymentPlanResponse {
     pub plan_id: PlanId,
     pub generated_at: DateTime<Utc>,
     pub is_stale: bool,
     pub extra_budget: NonNegativeMoney,
+    pub extra_budget_source: ExtraBudgetSource,
     #[serde(flatten)]
     pub plan: RepaymentPlanResponse,
 }
@@ -265,11 +269,13 @@ impl StoredRepaymentPlanResponse {
         let plan_id = plan.id();
         let generated_at = plan.generated_at();
         let extra_budget = plan.extra_budget().clone();
+        let extra_budget_source = plan.extra_budget_source();
         Self {
             plan_id,
             generated_at,
             is_stale,
             extra_budget,
+            extra_budget_source,
             plan: RepaymentPlanResponse::from(plan.into_result()),
         }
     }

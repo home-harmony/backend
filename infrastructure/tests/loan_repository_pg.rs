@@ -815,15 +815,34 @@ async fn ln_54_stored_plans_round_trip_and_newest_per_strategy_is_returned_per_f
             .await?
             .is_none()
     );
-    let t1 = sample_plan(f1, Strategy::Avalanche, "a", pay_now())?;
+    let t1 = sample_plan(
+        f1,
+        Strategy::Avalanche,
+        domain::debt::ExtraBudgetSource::Request,
+        "a",
+        pay_now(),
+    )?;
     let t2 = sample_plan(
         f1,
         Strategy::Avalanche,
+        domain::debt::ExtraBudgetSource::BudgetActive,
         "b",
         pay_now() + Duration::seconds(5),
     )?;
-    let snow = sample_plan(f1, Strategy::Snowball, "c", pay_now())?;
-    let foreign = sample_plan(f2, Strategy::Avalanche, "d", pay_now() + Duration::days(1))?;
+    let snow = sample_plan(
+        f1,
+        Strategy::Snowball,
+        domain::debt::ExtraBudgetSource::BudgetDraft,
+        "c",
+        pay_now(),
+    )?;
+    let foreign = sample_plan(
+        f2,
+        Strategy::Avalanche,
+        domain::debt::ExtraBudgetSource::Request,
+        "d",
+        pay_now() + Duration::days(1),
+    )?;
     for plan in [&t2, &t1, &snow, &foreign] {
         loan_repo.insert_plan(plan).await?;
     }
@@ -862,6 +881,7 @@ async fn ln_54_stored_plans_round_trip_and_newest_per_strategy_is_returned_per_f
 fn sample_plan(
     family_id: FamilyId,
     strategy: Strategy,
+    extra_budget_source: domain::debt::ExtraBudgetSource,
     hash_char: &str,
     generated_at: DateTime<Utc>,
 ) -> Result<RepaymentPlan> {
@@ -885,6 +905,7 @@ fn sample_plan(
     Ok(RepaymentPlan::generate_at(
         family_id,
         budget,
+        extra_budget_source,
         hash,
         result,
         generated_at,

@@ -39,8 +39,8 @@ struct ParsedPaymentsQuery {
 }
 
 /// `POST /loans/{id}/payments` — records an idempotent payment (`ViewLoans` + payer ledger rights).
-pub async fn post_loan_payment<K, L, M, E, O, P>(
-    State(state): State<AppState<K, L, M, E, O, P>>,
+pub async fn post_loan_payment<K, L, M, E, O, S, P>(
+    State(state): State<AppState<K, L, M, E, O, S, P>>,
     claims: AuthClaims,
     Path(raw_id): Path<String>,
     ApiJson(req): ApiJson<RecordLoanPaymentRequest>,
@@ -51,6 +51,7 @@ where
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: Send + Sync + 'static,
+    S: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let loan_id = match parse_path_loan_id(&raw_id) {
@@ -65,8 +66,8 @@ where
 }
 
 /// `GET /loans/{id}/payments` — lists payments for `loan_id` using keyset pagination (`ViewLoans`).
-pub async fn get_loan_payments<K, L, M, E, O, P>(
-    State(state): State<AppState<K, L, M, E, O, P>>,
+pub async fn get_loan_payments<K, L, M, E, O, S, P>(
+    State(state): State<AppState<K, L, M, E, O, S, P>>,
     claims: AuthClaims,
     Path(raw_id): Path<String>,
     query: Result<Query<ListLoanPaymentsQuery>, QueryRejection>,
@@ -77,6 +78,7 @@ where
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: Send + Sync + 'static,
+    S: Send + Sync + 'static,
     P: Send + Sync + 'static,
 {
     let loan_id = match parse_path_loan_id(&raw_id) {
@@ -95,8 +97,8 @@ where
 
 /// `POST /loans/{id}/payments/{payment_id}/reverse` — reverses the latest non-reversed payment
 /// (`ViewLoans` + payer ledger rights).
-pub async fn post_reverse_loan_payment<K, L, M, E, O, P>(
-    State(state): State<AppState<K, L, M, E, O, P>>,
+pub async fn post_reverse_loan_payment<K, L, M, E, O, S, P>(
+    State(state): State<AppState<K, L, M, E, O, S, P>>,
     claims: AuthClaims,
     Path((raw_loan_id, raw_payment_id)): Path<(String, String)>,
 ) -> Response
@@ -106,6 +108,7 @@ where
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: Send + Sync + 'static,
+    S: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let loan_id = match parse_path_loan_id(&raw_loan_id) {
@@ -122,8 +125,8 @@ where
     }
 }
 
-async fn reverse_payment_workflow<K, L, M, E, O, P>(
-    state: &AppState<K, L, M, E, O, P>,
+async fn reverse_payment_workflow<K, L, M, E, O, S, P>(
+    state: &AppState<K, L, M, E, O, S, P>,
     claims: &AuthClaims,
     loan_id: LoanId,
     payment_id: LoanPaymentId,
@@ -150,8 +153,8 @@ where
     Ok(LoanPaymentResponse::from(&payment))
 }
 
-async fn record_payment_workflow<K, L, M, E, O, P>(
-    state: &AppState<K, L, M, E, O, P>,
+async fn record_payment_workflow<K, L, M, E, O, S, P>(
+    state: &AppState<K, L, M, E, O, S, P>,
     claims: &AuthClaims,
     loan_id: LoanId,
     req: RecordLoanPaymentRequest,

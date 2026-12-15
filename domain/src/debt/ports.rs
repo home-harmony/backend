@@ -391,6 +391,10 @@ pub trait SurplusReader: Send + Sync {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ZeroLinkedObligationsReader;
 
+/// Test/fallback [`SurplusReader`] reporting no budget for the current month (`Ok(None)`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoBudgetSurplusReader;
+
 impl PendingLedgerizationPayment {
     /// Builds the `LoanPaymentRecorded` domain event needed by `ledger_events` to repair a missing
     /// or dropped ledgerization publish (`LN-21`).
@@ -428,5 +432,15 @@ impl LinkedObligationsReader for ZeroLinkedObligationsReader {
         _family_id: FamilyId,
     ) -> Result<HashMap<LoanId, u32>, DomainError> {
         Ok(HashMap::new())
+    }
+}
+
+impl SurplusReader for NoBudgetSurplusReader {
+    async fn current_month_surplus(
+        &self,
+        _family_id: FamilyId,
+        _today: NaiveDate,
+    ) -> Result<Option<SurplusView>, DomainError> {
+        Ok(None)
     }
 }

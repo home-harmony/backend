@@ -34,8 +34,8 @@ use crate::{
 };
 
 /// `GET /loans` — lists family loans (`ViewLoans`); linked loans carry their derived balance.
-pub async fn get_loans<K, L, M, E, O, P>(
-    State(state): State<AppState<K, L, M, E, O, P>>,
+pub async fn get_loans<K, L, M, E, O, S, P>(
+    State(state): State<AppState<K, L, M, E, O, S, P>>,
     claims: AuthClaims,
     query: Result<Query<ListLoansQuery>, QueryRejection>,
 ) -> Response
@@ -45,6 +45,7 @@ where
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: LinkedObligationsReader + Send + Sync + 'static,
+    S: Send + Sync + 'static,
     P: Send + Sync + 'static,
 {
     let params = match query {
@@ -73,8 +74,8 @@ where
 
 /// `POST /loans` — registers a new loan, linked to a card when `linked_account_id` is given
 /// (`ManageLoans`; `LN-57`).
-pub async fn post_loans<K, L, M, E, O, P>(
-    State(state): State<AppState<K, L, M, E, O, P>>,
+pub async fn post_loans<K, L, M, E, O, S, P>(
+    State(state): State<AppState<K, L, M, E, O, S, P>>,
     claims: AuthClaims,
     ApiJson(req): ApiJson<CreateLoanRequest>,
 ) -> Response
@@ -84,6 +85,7 @@ where
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: Send + Sync + 'static,
+    S: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     // Without a link the balance is an input (`LN-01`): keep answering a missing field the
@@ -98,8 +100,8 @@ where
 }
 
 /// `GET /loans/{id}` — loads loan details (`ViewLoans`; `410 LOAN_DELETED` if soft-deleted).
-pub async fn get_loan<K, L, M, E, O, P>(
-    State(state): State<AppState<K, L, M, E, O, P>>,
+pub async fn get_loan<K, L, M, E, O, S, P>(
+    State(state): State<AppState<K, L, M, E, O, S, P>>,
     claims: AuthClaims,
     Path(raw_id): Path<String>,
 ) -> Response
@@ -109,6 +111,7 @@ where
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: LinkedObligationsReader + Send + Sync + 'static,
+    S: Send + Sync + 'static,
     P: Send + Sync + 'static,
 {
     let loan_id = match parse_path_loan_id(&raw_id) {
@@ -129,8 +132,8 @@ where
 }
 
 /// `PUT /loans/{id}` — updates mutable loan details (`ManageLoans`).
-pub async fn put_loan<K, L, M, E, O, P>(
-    State(state): State<AppState<K, L, M, E, O, P>>,
+pub async fn put_loan<K, L, M, E, O, S, P>(
+    State(state): State<AppState<K, L, M, E, O, S, P>>,
     claims: AuthClaims,
     Path(raw_id): Path<String>,
     ApiJson(req): ApiJson<UpdateLoanRequest>,
@@ -141,6 +144,7 @@ where
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: LinkedObligationsReader + Send + Sync + 'static,
+    S: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let loan_id = match parse_path_loan_id(&raw_id) {
@@ -163,8 +167,8 @@ where
 }
 
 /// `DELETE /loans/{id}` — soft-deletes an active loan (`ManageLoans`).
-pub async fn delete_loan<K, L, M, E, O, P>(
-    State(state): State<AppState<K, L, M, E, O, P>>,
+pub async fn delete_loan<K, L, M, E, O, S, P>(
+    State(state): State<AppState<K, L, M, E, O, S, P>>,
     claims: AuthClaims,
     Path(raw_id): Path<String>,
 ) -> Response
@@ -174,6 +178,7 @@ where
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: Send + Sync + 'static,
+    S: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let loan_id = match parse_path_loan_id(&raw_id) {
@@ -188,8 +193,8 @@ where
 
 /// `POST /loans/{id}/link` — links a loan of the system `credit_card` kind to a card account
 /// (`ManageLoans`; `LN-22`, `LN-23`).
-pub async fn post_link_loan<K, L, M, E, O, P>(
-    State(state): State<AppState<K, L, M, E, O, P>>,
+pub async fn post_link_loan<K, L, M, E, O, S, P>(
+    State(state): State<AppState<K, L, M, E, O, S, P>>,
     claims: AuthClaims,
     Path(raw_id): Path<String>,
     ApiJson(req): ApiJson<LinkLoanRequest>,
@@ -200,6 +205,7 @@ where
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: LinkedObligationsReader + Send + Sync + 'static,
+    S: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let loan_id = match parse_path_loan_id(&raw_id) {
@@ -214,8 +220,8 @@ where
 
 /// `POST /loans/{id}/unlink` — unlinks a loan, freezing its balance at the derived value
 /// (`ManageLoans`; `LN-27`).
-pub async fn post_unlink_loan<K, L, M, E, O, P>(
-    State(state): State<AppState<K, L, M, E, O, P>>,
+pub async fn post_unlink_loan<K, L, M, E, O, S, P>(
+    State(state): State<AppState<K, L, M, E, O, S, P>>,
     claims: AuthClaims,
     Path(raw_id): Path<String>,
 ) -> Response
@@ -225,6 +231,7 @@ where
     M: Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: LinkedObligationsReader + Send + Sync + 'static,
+    S: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let loan_id = match parse_path_loan_id(&raw_id) {
@@ -286,8 +293,8 @@ where
     LoanDetailResponse::from_with_kind(&pair, count)
 }
 
-async fn create_loan_workflow<K, L, M, E, O, P>(
-    state: &AppState<K, L, M, E, O, P>,
+async fn create_loan_workflow<K, L, M, E, O, S, P>(
+    state: &AppState<K, L, M, E, O, S, P>,
     claims: &AuthClaims,
     req: CreateLoanRequest,
 ) -> Result<LoanResponse, DomainError>
@@ -322,8 +329,8 @@ where
     Ok(LoanResponse::new(&loan, kind.name().clone(), 0))
 }
 
-async fn update_loan_workflow<K, L, M, E, O, P>(
-    state: &AppState<K, L, M, E, O, P>,
+async fn update_loan_workflow<K, L, M, E, O, S, P>(
+    state: &AppState<K, L, M, E, O, S, P>,
     claims: &AuthClaims,
     loan_id: LoanId,
     req: UpdateLoanRequest,
@@ -354,8 +361,8 @@ where
     Ok(LoanResponse::new(&loan, kind.name().clone(), count))
 }
 
-async fn delete_loan_workflow<K, L, M, E, O, P>(
-    state: &AppState<K, L, M, E, O, P>,
+async fn delete_loan_workflow<K, L, M, E, O, S, P>(
+    state: &AppState<K, L, M, E, O, S, P>,
     claims: &AuthClaims,
     loan_id: LoanId,
 ) -> Result<(), DomainError>
@@ -375,8 +382,8 @@ where
     Ok(())
 }
 
-async fn link_loan_workflow<K, L, M, E, O, P>(
-    state: &AppState<K, L, M, E, O, P>,
+async fn link_loan_workflow<K, L, M, E, O, S, P>(
+    state: &AppState<K, L, M, E, O, S, P>,
     claims: &AuthClaims,
     loan_id: LoanId,
     account_id: AccountId,
@@ -410,8 +417,8 @@ where
     Ok(LoanResponse::new(&loan, kind.name().clone(), count))
 }
 
-async fn unlink_loan_workflow<K, L, M, E, O, P>(
-    state: &AppState<K, L, M, E, O, P>,
+async fn unlink_loan_workflow<K, L, M, E, O, S, P>(
+    state: &AppState<K, L, M, E, O, S, P>,
     claims: &AuthClaims,
     loan_id: LoanId,
 ) -> Result<LoanResponse, DomainError>

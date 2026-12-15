@@ -1,6 +1,6 @@
 //! Repayment plan handlers: `POST /loans/repayment-plan/generate` computes and stores a plan
-//! (`LN-44`, `LN-45`, `LN-52`); `GET /loans/repayment-plan?strategy=` returns the newest stored
-//! plan with `is_stale` (`LN-53`, `LN-54`).
+//! (`LN-44`, `LN-45`, `LN-52`, `LN-63..65`); `GET /loans/repayment-plan?strategy=` returns the
+//! newest stored plan with `is_stale` (`LN-53`, `LN-54`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -9,7 +9,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use chrono::{NaiveDate, Utc};
+use chrono::NaiveDate;
 use rust_decimal::{Decimal, RoundingStrategy};
 
 use api::{
@@ -19,11 +19,11 @@ use api::{
 };
 use domain::{
     debt::{
-        DebtError, LinkedAccountBalanceReader, LinkedObligationsReader, Loan, LoanRepository,
-        LoanStatus, PlanExchangeRate, PlanLoanInput, PortfolioHash, PortfolioHashInput,
-        PortfolioLoan, RepaymentPlan, RepaymentPlanCalculator, RepaymentPlanInput,
-        RepaymentPlanRepository, Strategy, apply_linked_balances, plan_loan_input_from_loan,
-        portfolio_hash,
+        DebtError, ExtraBudgetSource, LinkedAccountBalanceReader, LinkedObligationsReader, Loan,
+        LoanRepository, LoanStatus, PlanExchangeRate, PlanLoanInput, PortfolioHash,
+        PortfolioHashInput, PortfolioLoan, RepaymentPlan, RepaymentPlanCalculator,
+        RepaymentPlanInput, RepaymentPlanRepository, Strategy, SurplusReader, SurplusView,
+        apply_linked_balances, plan_loan_input_from_loan, portfolio_hash,
     },
     errors::DomainError,
     family::FamilyError,
@@ -35,13 +35,13 @@ use domain::{
 use super::parse_non_negative_money;
 use crate::{
     app_state::AppState,
-    dto::{GenerateRepaymentPlanRequest, StoredPlanQuery, StoredRepaymentPlanResponse},
+    dto::{GenerateRepaymentPlanRequest, MoneyInput, StoredPlanQuery, StoredRepaymentPlanResponse},
 };
 
 /// `POST /loans/repayment-plan/generate` — computes one strategy + baseline and stores it
-/// (`ViewLoans`; `LN-52`).
-pub async fn post_generate_repayment_plan<K, L, M, E, O, P>(
-    State(state): State<AppState<K, L, M, E, O, P>>,
+/// (`ViewLoans`; `LN-52`, `LN-63..65`).
+pub async fn post_generate_repayment_plan<K, L, M, E, O, S, P>(
+    State(state): State<AppState<K, L, M, E, O, S, P>>,
     claims: AuthClaims,
     ApiJson(req): ApiJson<GenerateRepaymentPlanRequest>,
 ) -> Response
@@ -56,6 +56,7 @@ where
     M: FamilyCurrencyReader + Send + Sync + 'static,
     E: ExchangeRateReader + Send + Sync + 'static,
     O: LinkedObligationsReader + Send + Sync + 'static,
+    S: SurplusReader + Send + Sync + 'static,
     P: Send + Sync + 'static,
 {
     match generate_plan_workflow(&state, &claims, req).await {
@@ -64,8 +65,8 @@ where
     }
 }
 
-async fn generate_plan_workflow<K, L, M, E, O, P>(
-    state: &AppState<K, L, M, E, O, P>,
+async fn generate_plan_workflow<K, L, M, E, O, S, P>(
+    state: &AppState<K, L, M, E, O, S, P>,
     claims: &AuthClaims,
     req: GenerateRepaymentPlanRequest,
 ) -> Result<StoredRepaymentPlanResponse, DomainError>
@@ -74,10 +75,20 @@ where
     M: FamilyCurrencyReader,
     E: ExchangeRateReader,
     O: LinkedObligationsReader,
+    S: SurplusReader,
 {
-    let extra_budget = parse_non_negative_money(&req.extra_budget, "extra_budget")?;
     let home_currency = resolve_home_currency(&*state.membership_reader, claims.family_id).await?;
-    ensure_currency_match(&home_currency, extra_budget.currency())?;
+    let now = state.now();
+    // Resolve `extra_budget` before loading loan FX rates so absent/incomplete TDS produces
+    // `422 EXTRA_BUDGET_REQUIRED` (`LN-65`), never `EXCHANGE_RATE_UNAVAILABLE`.
+    let (extra_budget, extra_budget_source) = resolve_extra_budget(
+        &*state.surplus_reader,
+        claims.family_id,
+        &home_currency,
+        req.extra_budget.as_ref(),
+        now.date_naive(),
+    )
+    .await?;
 
     let mut loans = state
         .loan_repo
@@ -86,7 +97,6 @@ where
     // ADR-0014 revision change 8: plans read a linked loan's derived balance.
     let mut loan_refs: Vec<&mut Loan> = loans.iter_mut().map(|pair| &mut pair.loan).collect();
     apply_linked_balances(&*state.loan_repo, claims.family_id, &mut loan_refs).await?;
-    let now = Utc::now();
     // `LN-45`: today's (UTC) rate from the FX-04 lookup; the response names each rate's date.
     let dated_rates = load_required_rates(
         &*state.rate_reader,
@@ -129,15 +139,68 @@ where
         })
         .collect();
     // `LN-52`: every generation is stored; reads return the newest per strategy.
-    let plan = RepaymentPlan::generate_at(claims.family_id, extra_budget, hash, result, now)?;
+    let plan = RepaymentPlan::generate_at(
+        claims.family_id,
+        extra_budget,
+        extra_budget_source,
+        hash,
+        result,
+        now,
+    )?;
     state.loan_repo.insert_plan(&plan).await?;
     Ok(StoredRepaymentPlanResponse::new(plan, false))
 }
 
+async fn resolve_extra_budget<S: SurplusReader>(
+    reader: &S,
+    family_id: FamilyId,
+    home_currency: &CurrencyCode,
+    explicit: Option<&MoneyInput>,
+    today: NaiveDate,
+) -> Result<(NonNegativeMoney, ExtraBudgetSource), DomainError> {
+    if let Some(raw) = explicit {
+        let money = parse_non_negative_money(raw, "extra_budget")?;
+        ensure_currency_match(home_currency, money.currency())?;
+        return Ok((money, ExtraBudgetSource::Request));
+    }
+
+    let view = reader
+        .current_month_surplus(family_id, today)
+        .await?
+        .ok_or_else(|| {
+            DomainError::Debt(DebtError::ExtraBudgetRequired {
+                missing_pairs: Vec::new(),
+            })
+        })?;
+    let SurplusView {
+        amount,
+        source,
+        missing_pairs,
+    } = view;
+    let Some(tds) = amount else {
+        return Err(DomainError::Debt(DebtError::ExtraBudgetRequired {
+            missing_pairs,
+        }));
+    };
+    ensure_currency_match(home_currency, tds.currency())?;
+    let mut clamped = if tds.amount() <= Decimal::ZERO {
+        Decimal::ZERO
+    } else {
+        tds.amount()
+    };
+    if clamped.scale() < 2 {
+        clamped.rescale(2);
+    }
+    Ok((
+        NonNegativeMoney::new(clamped, home_currency.clone())?,
+        ExtraBudgetSource::from(source),
+    ))
+}
+
 /// `GET /loans/repayment-plan?strategy=` — the newest stored plan for `strategy` with
 /// `is_stale` (`ViewLoans`; `LN-54`).
-pub async fn get_stored_repayment_plan<K, L, M, E, O, P>(
-    State(state): State<AppState<K, L, M, E, O, P>>,
+pub async fn get_stored_repayment_plan<K, L, M, E, O, S, P>(
+    State(state): State<AppState<K, L, M, E, O, S, P>>,
     claims: AuthClaims,
     query: Result<Query<StoredPlanQuery>, QueryRejection>,
 ) -> Response
@@ -147,6 +210,7 @@ where
     M: FamilyCurrencyReader + Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: LinkedObligationsReader + Send + Sync + 'static,
+    S: Send + Sync + 'static,
     P: Send + Sync + 'static,
 {
     let strategy = match query {
@@ -166,8 +230,8 @@ where
     }
 }
 
-async fn stored_plan_workflow<K, L, M, E, O, P>(
-    state: &AppState<K, L, M, E, O, P>,
+async fn stored_plan_workflow<K, L, M, E, O, S, P>(
+    state: &AppState<K, L, M, E, O, S, P>,
     claims: &AuthClaims,
     strategy: Strategy,
 ) -> Result<StoredRepaymentPlanResponse, DomainError>

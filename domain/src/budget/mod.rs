@@ -6,6 +6,7 @@
 //! monthly share and `debt`'s `DebtServiceCost` instead of copying their formulas.
 
 pub mod errors;
+pub mod evaluation;
 pub mod events;
 pub mod monthly_budget;
 pub mod ports;
@@ -13,11 +14,18 @@ pub mod seeding;
 pub mod value_objects;
 
 pub use errors::BudgetError;
+pub use evaluation::{
+    BudgetEvaluation, BudgetEvaluationInput, EvaluatedEnvelope, TdsInput, TdsResult,
+    compute_true_disposable_surplus, evaluate_budget,
+};
 pub use events::BudgetEvent;
 pub use monthly_budget::{
     BudgetEnvelope, BudgetEnvelopeParams, EnvelopeInput, MonthlyBudget, MonthlyBudgetParams,
 };
-pub use ports::{BudgetRepository, CreateDraftOutcome};
+pub use ports::{
+    BudgetLoanCommitment, BudgetLoanReader, BudgetRepository, CreateDraftOutcome,
+    MonthlySpendingEntry, MonthlySpendingReader, SpendingEntryKind,
+};
 pub use seeding::{SeedDraftInput, seed_draft};
 pub use value_objects::{
     BudgetStatus, DEFAULT_ALERT_THRESHOLD_PERCENT, EnvelopeKind, MAX_ALERT_THRESHOLD_PERCENT,

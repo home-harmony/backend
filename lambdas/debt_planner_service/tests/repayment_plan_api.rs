@@ -732,6 +732,7 @@ async fn post_generate_repayment_plan_preserves_4dp_and_clamps_subcent_fx_minimu
             dec!(10.00),
             vec![eur_loan_id],
         )),
+        Arc::new(domain::debt::NoBudgetSurplusReader),
         Arc::new(SpyPublisher::new()),
     ));
     let req = post_req(

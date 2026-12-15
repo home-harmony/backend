@@ -1,6 +1,6 @@
-//! HTTP handlers for Monthly Budget (`/budget/{year}/{month}*`, `BG-01..08`, `BG-16..38`).
+//! HTTP handlers for Monthly Budget (`/budget/{year}/{month}*`, `BG-01..39`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::{
     extract::{Path, State},
@@ -16,9 +16,11 @@ use api::{
 };
 use domain::{
     budget::{
-        BudgetError, BudgetRepository, CreateDraftOutcome, EnvelopeInput, SeedDraftInput,
-        seed_draft,
+        BudgetEnvelope, BudgetError, BudgetEvaluationInput, BudgetLoanCommitment, BudgetLoanReader,
+        BudgetRepository, CreateDraftOutcome, EnvelopeInput, MonthlyBudget, MonthlySpendingEntry,
+        MonthlySpendingReader, SeedDraftInput, SpendingEntryKind, evaluate_budget, seed_draft,
     },
+    debt::LinkedObligationsReader,
     errors::DomainError,
     events::DomainEvent,
     family::FamilyError,
@@ -36,8 +38,9 @@ use crate::{
 
 /// `POST /budget/{year}/{month}` — idempotently seeds a draft budget (`ManageBudget`; `BG-01..06`,
 /// `BG-33..35`). Returns `201 Created` on creation or `200 OK` if the month already has a budget.
-pub async fn post_create_draft<B, R, C, E, M, P>(
-    State(state): State<AppState<B, R, C, E, M, P>>,
+#[allow(clippy::type_complexity)]
+pub async fn post_create_draft<B, R, C, E, M, P, S, L, O>(
+    State(state): State<AppState<B, R, C, E, M, P, S, L, O>>,
     claims: AuthClaims,
     Path((raw_year, raw_month)): Path<(String, String)>,
 ) -> Response
@@ -48,6 +51,9 @@ where
     E: ExchangeRateReader + 'static,
     M: FamilyCurrencyReader + Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
+    S: MonthlySpendingReader + 'static,
+    L: BudgetLoanReader + 'static,
+    O: LinkedObligationsReader + 'static,
 {
     let ym = match parse_year_month_path(&raw_year, &raw_month) {
         Ok(ym) => ym,
@@ -60,19 +66,24 @@ where
     }
 }
 
-/// `GET /budget/{year}/{month}` — returns the month's budget (`ViewBudget`; `BG-07..08`, `BG-29`).
-pub async fn get_budget<B, R, C, E, M, P>(
-    State(state): State<AppState<B, R, C, E, M, P>>,
+/// `GET /budget/{year}/{month}` — returns the month's budget (`ViewBudget`; `BG-07..15`,
+/// `BG-29`, `BG-36`, `BG-39`).
+#[allow(clippy::type_complexity)]
+pub async fn get_budget<B, R, C, E, M, P, S, L, O>(
+    State(state): State<AppState<B, R, C, E, M, P, S, L, O>>,
     claims: AuthClaims,
     Path((raw_year, raw_month)): Path<(String, String)>,
 ) -> Response
 where
     B: BudgetRepository + 'static,
-    R: Send + Sync + 'static,
+    R: RecurringPaymentRepository + 'static,
     C: CategoryRepository + 'static,
-    E: Send + Sync + 'static,
+    E: ExchangeRateReader + 'static,
     M: Send + Sync + 'static,
     P: Send + Sync + 'static,
+    S: MonthlySpendingReader + 'static,
+    L: BudgetLoanReader + 'static,
+    O: LinkedObligationsReader + 'static,
 {
     let ym = match parse_year_month_path(&raw_year, &raw_month) {
         Ok(ym) => ym,
@@ -86,19 +97,23 @@ where
 
 /// `PUT /budget/{year}/{month}/envelopes` — replaces expected income and all envelopes of a draft
 /// (`ManageBudget`; `BG-16..25`, `BG-32`, `BG-37..39`).
-pub async fn put_envelopes<B, R, C, E, M, P>(
-    State(state): State<AppState<B, R, C, E, M, P>>,
+#[allow(clippy::type_complexity)]
+pub async fn put_envelopes<B, R, C, E, M, P, S, L, O>(
+    State(state): State<AppState<B, R, C, E, M, P, S, L, O>>,
     claims: AuthClaims,
     Path((raw_year, raw_month)): Path<(String, String)>,
     ApiJson(req): ApiJson<PutBudgetEnvelopesRequest>,
 ) -> Response
 where
     B: BudgetRepository + 'static,
-    R: Send + Sync + 'static,
+    R: RecurringPaymentRepository + 'static,
     C: CategoryRepository + 'static,
-    E: Send + Sync + 'static,
+    E: ExchangeRateReader + 'static,
     M: Send + Sync + 'static,
     P: Send + Sync + 'static,
+    S: MonthlySpendingReader + 'static,
+    L: BudgetLoanReader + 'static,
+    O: LinkedObligationsReader + 'static,
 {
     let ym = match parse_year_month_path(&raw_year, &raw_month) {
         Ok(ym) => ym,
@@ -112,18 +127,22 @@ where
 
 /// `POST /budget/{year}/{month}/approve` — transitions a draft to active and emits
 /// `BudgetApproved` (`ManageBudget`; `BG-25..28`).
-pub async fn post_approve<B, R, C, E, M, P>(
-    State(state): State<AppState<B, R, C, E, M, P>>,
+#[allow(clippy::type_complexity)]
+pub async fn post_approve<B, R, C, E, M, P, S, L, O>(
+    State(state): State<AppState<B, R, C, E, M, P, S, L, O>>,
     claims: AuthClaims,
     Path((raw_year, raw_month)): Path<(String, String)>,
 ) -> Response
 where
     B: BudgetRepository + 'static,
-    R: Send + Sync + 'static,
+    R: RecurringPaymentRepository + 'static,
     C: CategoryRepository + 'static,
-    E: Send + Sync + 'static,
+    E: ExchangeRateReader + 'static,
     M: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
+    S: MonthlySpendingReader + 'static,
+    L: BudgetLoanReader + 'static,
+    O: LinkedObligationsReader + 'static,
 {
     let ym = match parse_year_month_path(&raw_year, &raw_month) {
         Ok(ym) => ym,
@@ -135,8 +154,8 @@ where
     }
 }
 
-async fn create_draft_workflow<B, R, C, E, M, P>(
-    state: &AppState<B, R, C, E, M, P>,
+async fn create_draft_workflow<B, R, C, E, M, P, S, L, O>(
+    state: &AppState<B, R, C, E, M, P, S, L, O>,
     claims: &AuthClaims,
     ym: YearMonth,
 ) -> Result<(BudgetResponse, bool), DomainError>
@@ -147,6 +166,9 @@ where
     E: ExchangeRateReader,
     M: FamilyCurrencyReader,
     P: EventPublisher,
+    S: MonthlySpendingReader,
+    L: BudgetLoanReader,
+    O: LinkedObligationsReader,
 {
     let category_names = load_category_names(&*state.category_repo, claims.family_id).await?;
     if let Some(existing) = state
@@ -154,23 +176,12 @@ where
         .find_by_month(claims.family_id, ym)
         .await?
     {
-        return Ok((
-            BudgetResponse::from_budget_b3(&existing, &category_names)?,
-            false,
-        ));
+        let resp = build_evaluated_response(state, &existing, &category_names).await?;
+        return Ok((resp, false));
     }
 
     let home_currency = resolve_home_currency(&*state.membership_reader, claims.family_id).await?;
-    let recurring = state
-        .recurring_repo
-        .list_for_family(
-            claims.family_id,
-            RecurringListFilter {
-                include_inactive: false,
-                linked_loan_id: None,
-            },
-        )
-        .await?;
+    let recurring = load_active_recurring(&*state.recurring_repo, claims.family_id).await?;
     let now = state.now();
     let rates = load_seeding_rates(
         &*state.rate_reader,
@@ -204,26 +215,29 @@ where
     match state.budget_repo.create_if_absent(&draft).await? {
         CreateDraftOutcome::Created(budget) => {
             publish_best_effort(&*state.publisher, &events).await;
-            Ok((
-                BudgetResponse::from_budget_b3(&budget, &category_names)?,
-                true,
-            ))
+            let resp = build_evaluated_response(state, &budget, &category_names).await?;
+            Ok((resp, true))
         }
-        CreateDraftOutcome::Existing(budget) => Ok((
-            BudgetResponse::from_budget_b3(&budget, &category_names)?,
-            false,
-        )),
+        CreateDraftOutcome::Existing(budget) => {
+            let resp = build_evaluated_response(state, &budget, &category_names).await?;
+            Ok((resp, false))
+        }
     }
 }
 
-async fn get_budget_workflow<B, R, C, E, M, P>(
-    state: &AppState<B, R, C, E, M, P>,
+async fn get_budget_workflow<B, R, C, E, M, P, S, L, O>(
+    state: &AppState<B, R, C, E, M, P, S, L, O>,
     claims: &AuthClaims,
     ym: YearMonth,
 ) -> Result<BudgetResponse, DomainError>
 where
     B: BudgetRepository,
+    R: RecurringPaymentRepository,
     C: CategoryRepository,
+    E: ExchangeRateReader,
+    S: MonthlySpendingReader,
+    L: BudgetLoanReader,
+    O: LinkedObligationsReader,
 {
     let budget = state
         .budget_repo
@@ -231,18 +245,23 @@ where
         .await?
         .ok_or(BudgetError::BudgetNotFound { year_month: ym })?;
     let category_names = load_category_names(&*state.category_repo, claims.family_id).await?;
-    BudgetResponse::from_budget_b3(&budget, &category_names)
+    build_evaluated_response(state, &budget, &category_names).await
 }
 
-async fn put_envelopes_workflow<B, R, C, E, M, P>(
-    state: &AppState<B, R, C, E, M, P>,
+async fn put_envelopes_workflow<B, R, C, E, M, P, S, L, O>(
+    state: &AppState<B, R, C, E, M, P, S, L, O>,
     claims: &AuthClaims,
     ym: YearMonth,
     req: PutBudgetEnvelopesRequest,
 ) -> Result<BudgetResponse, DomainError>
 where
     B: BudgetRepository,
+    R: RecurringPaymentRepository,
     C: CategoryRepository,
+    E: ExchangeRateReader,
+    S: MonthlySpendingReader,
+    L: BudgetLoanReader,
+    O: LinkedObligationsReader,
 {
     let total_income = parse_signed_money(&req.total_income_expected, "total_income_expected")?;
     let inputs = parse_envelope_inputs(&req)?;
@@ -257,18 +276,23 @@ where
             Ok(Vec::new())
         })
         .await?;
-    BudgetResponse::from_budget_b3(&updated.value, &category_names)
+    build_evaluated_response(state, &updated.value, &category_names).await
 }
 
-async fn approve_workflow<B, R, C, E, M, P>(
-    state: &AppState<B, R, C, E, M, P>,
+async fn approve_workflow<B, R, C, E, M, P, S, L, O>(
+    state: &AppState<B, R, C, E, M, P, S, L, O>,
     claims: &AuthClaims,
     ym: YearMonth,
 ) -> Result<BudgetResponse, DomainError>
 where
     B: BudgetRepository,
+    R: RecurringPaymentRepository,
     C: CategoryRepository,
+    E: ExchangeRateReader,
     P: EventPublisher,
+    S: MonthlySpendingReader,
+    L: BudgetLoanReader,
+    O: LinkedObligationsReader,
 {
     let actor = claims.actor();
     let now = state.now();
@@ -278,7 +302,155 @@ where
         .await?;
     publish_best_effort(&*state.publisher, &updated.events).await;
     let category_names = load_category_names(&*state.category_repo, claims.family_id).await?;
-    BudgetResponse::from_budget_b3(&updated.value, &category_names)
+    build_evaluated_response(state, &updated.value, &category_names).await
+}
+
+async fn build_evaluated_response<B, R, C, E, M, P, S, L, O>(
+    state: &AppState<B, R, C, E, M, P, S, L, O>,
+    budget: &MonthlyBudget,
+    category_names: &HashMap<CategoryId, String>,
+) -> Result<BudgetResponse, DomainError>
+where
+    R: RecurringPaymentRepository,
+    E: ExchangeRateReader,
+    S: MonthlySpendingReader,
+    L: BudgetLoanReader,
+    O: LinkedObligationsReader,
+{
+    let family_id = budget.family_id();
+    let recurring = load_active_recurring(&*state.recurring_repo, family_id).await?;
+    let loans = state.loan_reader.list_loans_for_budget(family_id).await?;
+    let linked_obligations = state
+        .obligations_reader
+        .obligations_by_loan(family_id)
+        .await?;
+    let spending_entries = state
+        .spending_reader
+        .list_monthly_spending(family_id, budget.year_month())
+        .await?;
+
+    let read_day = state.now().date_naive();
+    let (read_day_rates, dated_rates) = load_evaluation_rates(
+        &*state.rate_reader,
+        budget,
+        &recurring,
+        &loans,
+        &spending_entries,
+        read_day,
+    )
+    .await?;
+
+    let eval = evaluate_budget(&BudgetEvaluationInput {
+        budget,
+        category_names,
+        recurring_payments: &recurring,
+        loans: &loans,
+        linked_obligations: &linked_obligations,
+        spending_entries: &spending_entries,
+        read_day_rates: &read_day_rates,
+        dated_rates: &dated_rates,
+    })?;
+    Ok(BudgetResponse::from_evaluation(budget, eval))
+}
+
+async fn load_active_recurring<R: RecurringPaymentRepository>(
+    repo: &R,
+    family_id: FamilyId,
+) -> Result<Vec<RecurringPayment>, DomainError> {
+    repo.list_for_family(
+        family_id,
+        RecurringListFilter {
+            include_inactive: false,
+            linked_loan_id: None,
+        },
+    )
+    .await
+}
+
+type EvaluationRates = (
+    BTreeMap<CurrencyCode, Decimal>,
+    BTreeMap<(CurrencyCode, NaiveDate), Decimal>,
+);
+
+async fn load_evaluation_rates<E: ExchangeRateReader>(
+    reader: &E,
+    budget: &MonthlyBudget,
+    recurring: &[RecurringPayment],
+    loans: &[BudgetLoanCommitment],
+    entries: &[MonthlySpendingEntry],
+    read_day: NaiveDate,
+) -> Result<EvaluationRates, DomainError> {
+    let home = budget.currency();
+    let read_currencies = collect_read_day_currencies(home, recurring, loans);
+    let dated_keys = collect_entry_rate_keys(home, budget.envelopes(), entries);
+
+    let mut queries: BTreeSet<(CurrencyCode, NaiveDate)> = dated_keys;
+    for currency in &read_currencies {
+        queries.insert((currency.clone(), read_day));
+    }
+
+    let mut dated_rates = BTreeMap::new();
+    for (quote, date) in queries {
+        if let Some(found) = reader.find_rate(home, &quote, date).await?
+            && found.rate > Decimal::ZERO
+        {
+            dated_rates.insert((quote, date), found.rate);
+        }
+    }
+
+    let read_day_rates = read_currencies
+        .into_iter()
+        .filter_map(|quote| {
+            dated_rates
+                .get(&(quote.clone(), read_day))
+                .copied()
+                .map(|rate| (quote, rate))
+        })
+        .collect();
+    Ok((read_day_rates, dated_rates))
+}
+
+fn collect_read_day_currencies(
+    home: &CurrencyCode,
+    recurring: &[RecurringPayment],
+    loans: &[BudgetLoanCommitment],
+) -> BTreeSet<CurrencyCode> {
+    let mut set = BTreeSet::new();
+    for item in recurring {
+        if item.is_active()
+            && !item.is_deleted()
+            && item.linked_loan_id().is_none()
+            && item.schedule().frequency() != PaymentFrequency::Irregular
+            && item.amount().currency() != home
+        {
+            set.insert(item.amount().currency().clone());
+        }
+    }
+    for loan in loans {
+        if !loan.is_deleted && loan.monthly_payment.currency() != home {
+            set.insert(loan.monthly_payment.currency().clone());
+        }
+    }
+    set
+}
+
+fn collect_entry_rate_keys(
+    home: &CurrencyCode,
+    envelopes: &[BudgetEnvelope],
+    entries: &[MonthlySpendingEntry],
+) -> BTreeSet<(CurrencyCode, NaiveDate)> {
+    let env_cats: HashSet<CategoryId> = envelopes.iter().map(BudgetEnvelope::category_id).collect();
+    entries
+        .iter()
+        .filter(|entry| match entry.kind {
+            SpendingEntryKind::LoanPayment => true,
+            SpendingEntryKind::Expense => {
+                entry.category_id.is_some_and(|cid| env_cats.contains(&cid))
+            }
+        })
+        .filter(|entry| entry.amount.currency() != home)
+        .map(|entry| (entry.amount.currency().clone(), entry.occurred_date))
+        .collect()
 }
 
 /// Parses `{year}/{month}` path parameters (`BG-05`): padded or unpadded month (`1..=12`), year

@@ -54,14 +54,29 @@ impl YearMonth {
         self.to_string()
     }
 
-    /// Returns the exact last microsecond of this calendar month in UTC (`YYYY-MM-DDT23:59:59.999999Z`).
+    /// Returns the exact first microsecond of this calendar month in UTC (`YYYY-MM-01T00:00:00Z`).
     #[must_use]
-    pub fn end_of_month_utc(&self) -> DateTime<Utc> {
+    pub fn start_of_month_utc(&self) -> DateTime<Utc> {
+        NaiveDate::from_ymd_opt(self.year, self.month, 1)
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|dt| dt.and_utc())
+            .unwrap_or(DateTime::UNIX_EPOCH)
+    }
+
+    /// Returns the exclusive upper bound (`YYYY-(M+1)-01T00:00:00Z`) for UTC month queries.
+    #[must_use]
+    pub fn next_month_start_utc(&self) -> DateTime<Utc> {
         let (next_year, next_month) = self.next_ym();
         NaiveDate::from_ymd_opt(next_year, next_month, 1)
             .and_then(|d| d.and_hms_opt(0, 0, 0))
-            .map(|dt| dt.and_utc() - Duration::microseconds(1))
+            .map(|dt| dt.and_utc())
             .unwrap_or(DateTime::UNIX_EPOCH)
+    }
+
+    /// Returns the exact last microsecond of this calendar month in UTC (`YYYY-MM-DDT23:59:59.999999Z`).
+    #[must_use]
+    pub fn end_of_month_utc(&self) -> DateTime<Utc> {
+        self.next_month_start_utc() - Duration::microseconds(1)
     }
 
     /// Returns the UTC calendar month containing `ts` — the only month-bucketing function
@@ -140,5 +155,51 @@ fn split_year_month(value: &str) -> Result<(&str, &str), DomainError> {
 fn invalid_ym() -> DomainError {
     DomainError::InvalidYearMonth {
         reason: "YearMonth must be formatted as YYYY-MM (1970-01 to 9999-12)".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    #[test]
+    fn utc_month_bounds_cover_year_boundaries_and_max_year() {
+        let dec = YearMonth::from_ym(2026, 12).expect("valid");
+        assert_eq!(
+            dec.start_of_month_utc(),
+            Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap()
+        );
+        assert_eq!(
+            dec.next_month_start_utc(),
+            Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap()
+        );
+        assert_eq!(
+            dec.end_of_month_utc(),
+            Utc.with_ymd_and_hms(2026, 12, 31, 23, 59, 59).unwrap()
+                + Duration::microseconds(999_999)
+        );
+
+        let jan = YearMonth::from_ym(2027, 1).expect("valid");
+        assert_eq!(jan.start_of_month_utc(), dec.next_month_start_utc());
+        assert_eq!(
+            jan.next_month_start_utc(),
+            Utc.with_ymd_and_hms(2027, 2, 1, 0, 0, 0).unwrap()
+        );
+
+        let max = YearMonth::from_ym(9999, 12).expect("valid");
+        assert_eq!(
+            max.start_of_month_utc(),
+            Utc.with_ymd_and_hms(9999, 12, 1, 0, 0, 0).unwrap()
+        );
+        assert_eq!(
+            max.next_month_start_utc(),
+            NaiveDate::from_ymd_opt(10_000, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+        );
     }
 }

@@ -1,13 +1,11 @@
 //! Wire DTOs for Monthly Budget HTTP endpoints (`/budget/{year}/{month}*`, ADR-0025).
 
-use std::collections::HashMap;
-
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use domain::{
-    budget::{BudgetEnvelope, BudgetStatus, EnvelopeKind, MonthlyBudget},
+    budget::{BudgetEvaluation, BudgetStatus, EnvelopeKind, EvaluatedEnvelope, MonthlyBudget},
     errors::DomainError,
     shared_kernel::{
         BudgetEnvelopeId, BudgetId, CategoryId, CurrencyCode, FamilyId, MemberId, NonNegativeMoney,
@@ -90,33 +88,15 @@ pub struct BudgetResponse {
 }
 
 impl BudgetResponse {
-    /// Builds the B3 [`BudgetResponse`] with envelopes ordered by `(order_index, category_name)`
-    /// and zeroed spent/loan/TDS lines (populated from ledger & loans in Sprint 6 B4).
-    pub fn from_budget_b3(
-        budget: &MonthlyBudget,
-        category_names: &HashMap<CategoryId, String>,
-    ) -> Result<Self, DomainError> {
-        let currency = budget.currency();
-        let zero = NonNegativeMoney::zero(currency.clone());
-        let ordered = budget.envelopes_ordered(category_names);
-
-        let mut committed_sum = Decimal::ZERO;
-        let mut discretionary_sum = Decimal::ZERO;
-        let mut envelopes = Vec::with_capacity(ordered.len());
-        for env in ordered {
-            match env.kind() {
-                EnvelopeKind::Committed => {
-                    committed_sum = checked_add(committed_sum, env.limit_amount().amount())?;
-                }
-                EnvelopeKind::Discretionary => {
-                    discretionary_sum =
-                        checked_add(discretionary_sum, env.limit_amount().amount())?;
-                }
-            }
-            envelopes.push(envelope_response_b3(env, &zero));
-        }
-
-        Ok(Self {
+    /// Builds the full [`BudgetResponse`] from `budget` and its evaluated `eval` (`BG-07`).
+    #[must_use]
+    pub fn from_evaluation(budget: &MonthlyBudget, eval: BudgetEvaluation) -> Self {
+        let envelopes = eval
+            .envelopes
+            .into_iter()
+            .map(envelope_response_from_eval)
+            .collect();
+        Self {
             id: budget.id(),
             family_id: budget.family_id(),
             year_month: budget.year_month(),
@@ -124,47 +104,38 @@ impl BudgetResponse {
             total_income_expected: budget.total_income_expected().clone(),
             envelopes,
             loan_payments: LoanPaymentsLineResponse {
-                amount: zero.clone(),
-                spent: zero.clone(),
+                amount: eval.loan_payments_amount,
+                spent: eval.loan_payments_spent,
             },
-            total_committed: NonNegativeMoney::new(committed_sum, currency.clone())?,
-            total_discretionary_limit: NonNegativeMoney::new(discretionary_sum, currency.clone())?,
-            total_spent: zero,
-            spent_incomplete: false,
-            missing_pairs: Vec::new(),
-            true_disposable_surplus: None,
-            surplus_missing_pairs: Vec::new(),
+            total_committed: eval.total_committed,
+            total_discretionary_limit: eval.total_discretionary_limit,
+            total_spent: eval.total_spent,
+            spent_incomplete: eval.spent_incomplete,
+            missing_pairs: eval.missing_pairs,
+            true_disposable_surplus: eval.tds.amount,
+            surplus_missing_pairs: eval.tds.missing_pairs,
             created_at: budget.created_at(),
             created_by: budget.created_by(),
             approved_at: budget.approved_at(),
             approved_by: budget.approved_by(),
-        })
+        }
     }
 }
 
-fn envelope_response_b3(env: &BudgetEnvelope, zero: &NonNegativeMoney) -> BudgetEnvelopeResponse {
+fn envelope_response_from_eval(eval: EvaluatedEnvelope) -> BudgetEnvelopeResponse {
     BudgetEnvelopeResponse {
-        id: env.id(),
-        kind: env.kind(),
-        category_id: env.category_id(),
-        limit_amount: env.limit_amount().clone(),
-        order_index: env.order_index(),
-        alert_threshold_percent: env.alert_threshold_percent(),
-        spent: zero.clone(),
-        remaining: SignedMoney::new(
-            env.limit_amount().amount(),
-            env.limit_amount().currency().clone(),
-        ),
-        alert_reached: false,
-        spent_incomplete: false,
-        missing_pairs: Vec::new(),
+        id: eval.envelope.id(),
+        kind: eval.envelope.kind(),
+        category_id: eval.envelope.category_id(),
+        limit_amount: eval.envelope.limit_amount().clone(),
+        order_index: eval.envelope.order_index(),
+        alert_threshold_percent: eval.envelope.alert_threshold_percent(),
+        spent: eval.spent,
+        remaining: eval.remaining,
+        alert_reached: eval.alert_reached,
+        spent_incomplete: eval.spent_incomplete,
+        missing_pairs: eval.missing_pairs,
     }
-}
-
-fn checked_add(a: Decimal, b: Decimal) -> Result<Decimal, DomainError> {
-    a.checked_add(b).ok_or(DomainError::ArithmeticOverflow {
-        operation: "budget envelope limit sum",
-    })
 }
 
 /// Parses a wire [`MoneyInput`] into a [`SignedMoney`] bounded by `NUMERIC(19, 4)`.

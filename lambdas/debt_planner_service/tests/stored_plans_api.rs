@@ -298,8 +298,15 @@ fn foreign_plan(strategy: Strategy) -> RepaymentPlan {
         excluded_loans: Vec::new(),
     };
     let hash = PortfolioHash::try_from_hex(&"0".repeat(64)).unwrap_or_else(fail);
-    RepaymentPlan::generate_at(FamilyId::new_v4(), zero, hash, result, Utc::now())
-        .unwrap_or_else(fail)
+    RepaymentPlan::generate_at(
+        FamilyId::new_v4(),
+        zero,
+        domain::debt::ExtraBudgetSource::Request,
+        hash,
+        result,
+        Utc::now(),
+    )
+    .unwrap_or_else(fail)
 }
 
 fn generate_body(strategy: &str) -> Value {

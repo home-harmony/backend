@@ -26,7 +26,7 @@ use domain::{
     accounts::AccountKind,
     debt::{
         AnnualInterestRate, LinkedObligationsReader, Loan, LoanKind, LoanName, LoanStatus,
-        RegisterLoanParams, UpdateLoanParams,
+        NoBudgetSurplusReader, RegisterLoanParams, UpdateLoanParams,
     },
     errors::DomainError,
     ledger::AccountAccess,
@@ -147,6 +147,7 @@ fn build_app(
         membership,
         rates,
         obligations,
+        Arc::new(NoBudgetSurplusReader),
         Arc::new(SpyPublisher::new()),
     ))
 }

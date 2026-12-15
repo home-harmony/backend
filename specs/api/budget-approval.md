@@ -108,7 +108,7 @@ Every rule uses this state unless it says otherwise.
 - **Then**: Exactly one event is published: `BudgetDraftCreated { family_id: F, budget_id: <id in the response>, year_month: "2027-01", created_by: M_O, occurred_at: 2027-01-03T09:00:00Z }`.
 
 ### BG-07 — `GET` returns the budget with envelopes, totals, TDS and status
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `adr:0013`
 - **Given**: Draft `B`; no ledger rows in `2027-01`; caller `O`; clock `2027-01-08T10:00:00Z` (read-day rate `MDL/EUR 19.40`).
 - **When**: `GET /budget/2027/01`.
@@ -123,7 +123,7 @@ Every rule uses this state unless it says otherwise.
 - **Then**: `404` (`application/problem+json`, `code == "BUDGET_NOT_FOUND"`); no budget is created by the read.
 
 ### BG-09 — Loan minimums appear as the computed `loan_payments` line, never as an envelope
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B`. Ledger `loan_payment` rows of `F`: `200.00 EUR` for `L1` at `2027-01-05T12:00:00Z`; `4000.00 MDL` for `L2` at `2027-01-15T12:00:00Z`; `4000.00 MDL` for `L2` at `2027-01-02T12:00:00Z` that was later reversed. No expense rows. Caller `O`; clock `2027-01-20T10:00:00Z` (read-day rate `MDL/EUR 19.50`).
 - **When**: `GET /budget/2027/01`.
@@ -131,21 +131,21 @@ Every rule uses this state unless it says otherwise.
 - **Notes**: `amount` converts at the read day's rate (as `LN-61`), `spent` at each row's date (decided by the lead 2026-12-14).
 
 ### BG-10 — Envelope `spent` sums the month's non-reversed expenses in the category, converting each at its own date's rate
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B`. Ledger rows in category `Groceries`: `E1` expense `1200.00 MDL` at `2027-01-03T12:00:00Z`; `E2` expense `50.00 EUR` (EUR account) at `2027-01-04T12:00:00Z`; `E3` expense `300.00 MDL` at `2027-01-06T12:00:00Z`, reversed at `2027-01-07`; `E4` expense `400.00 MDL` at `2026-12-31T23:59:59Z`; `E5` expense `250.00 MDL` at `2027-02-01T00:00:00Z`; `E6` expense `100.00 MDL` at `2027-01-31T23:59:59Z`. No other ledger rows of `F`. Family `X` has a `5000.00 MDL` expense dated `2027-01-10` in its own data. Caller `O`; clock `2027-02-02T10:00:00Z` (read-day rate `19.50`).
 - **When**: `GET /budget/2027/01`.
 - **Then**: The `Groceries` envelope has `spent == 2270.00 MDL` (`E1 1200.00 + E2 50.00 × 19.40 = 970.00 + E6 100.00`; `E2` at its `2027-01-04` rate, not the read-day `19.50` which would give `975.00`), `spent_incomplete == false`, `missing_pairs == []`; `total_spent == 2270.00 MDL`. `E3` and its reversal, `E4` (previous UTC month), `E5` (next UTC month) and family `X`'s row are excluded.
 
 ### BG-11 — A missing exchange rate marks the envelope and the budget `spent_incomplete` with `missing_pairs` instead of failing
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B`. Ledger rows in category `Dining`: expense `20.00 USD` at `2027-01-04T12:00:00Z` (no `USD` rate, direct, inverse or cross); expense `500.00 MDL` at `2027-01-05T12:00:00Z`. No other ledger rows of `F`. Caller `O`; clock `2027-01-08T10:00:00Z`.
 - **When**: `GET /budget/2027/01`.
 - **Then**: `200 OK` (never `422 EXCHANGE_RATE_UNAVAILABLE`). The `Dining` envelope has `spent_incomplete == true`, `missing_pairs == ["USD/MDL"]` and `spent == 500.00 MDL` (only the rows that could be converted), `remaining 500.00 MDL`. Every other envelope has `spent_incomplete == false` and `missing_pairs == []`. The budget has top-level `spent_incomplete == true`, `missing_pairs == ["USD/MDL"]` (union over envelopes and `loan_payments.spent`) and `total_spent == 500.00 MDL` (`500.00` envelopes `+ 0.00` loan payments). `true_disposable_surplus` is unaffected (`6376.00 MDL`, `surplus_missing_pairs []`).
 
 ### BG-12 — `remaining` is signed and `alert_reached` turns true at the alert threshold
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B` (`Dining` limit `1000.00 MDL`, `alert_threshold_percent 90`); `Dining` expenses for `2027-01` totalling (a) `899.99 MDL`, (b) `900.00 MDL`, (c) `1250.00 MDL`. For (d) and (e), `B` additionally holds a discretionary `Transport` envelope with `limit_amount 0.00 MDL` (alert 80), with `Transport` expenses for `2027-01` totalling (d) `0.00 MDL` (no rows), (e) `0.01 MDL`. Caller `O`.
 - **When**: `GET /budget/2027/01` in each case.
@@ -153,7 +153,7 @@ Every rule uses this state unless it says otherwise.
 - **Notes**: For a `0.00` limit the threshold formula is replaced by `spent > 0.00`.
 
 ### BG-13 — Spending is tracked against a draft exactly as against an active budget
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B` with the `Groceries` ledger rows of `BG-10`; caller `O`; clock `2027-02-02T10:00:00Z`.
 - **When**: `GET /budget/2027/01`, then `POST /budget/2027/01/approve`, then `GET /budget/2027/01` again.
@@ -161,7 +161,7 @@ Every rule uses this state unless it says otherwise.
 - **Notes**: `S6-P0-9` A, following ADR-0013's "Pending Owner Approval" banner, which clients derive from `status == "draft"`.
 
 ### BG-14 — TDS is income minus unlinked recurring shares, discretionary limits and debt service costs
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `adr:0010`
 - **Given**: Draft `B`; caller `O`; clock `2027-01-08T10:00:00Z` (read-day rate `MDL/EUR 19.40`).
 - **When**: `GET /budget/2027/01`.
@@ -169,7 +169,7 @@ Every rule uses this state unless it says otherwise.
 - **Notes**: Unlinked recurring shares are read live from the recurring registry, not from committed envelope limits, and a foreign-currency share converts at the read day's rate, like `DebtServiceCost`. `DebtServiceCost` includes paused loans (none in the fixture; `L3` paid off and `L4` deleted are excluded). A missing rate makes TDS `null` (`BG-36`). Origin also `S6-P0-10`.
 
 ### BG-15 — TDS may be negative and is reported as signed money
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B` after `PUT /budget/2027/01/envelopes` kept the same five envelopes and set `total_income_expected` to `15000.00 MDL`; caller `O`; clock `2027-01-08T10:00:00Z`.
 - **When**: `GET /budget/2027/01`.
@@ -323,7 +323,7 @@ Every rule uses this state unless it says otherwise.
 - **Notes**: Rate lookup as `LN-45`: the latest rate dated on or before the seeding day; a later rate (`@2027-01-02` in case (a)) is not used.
 
 ### BG-36 — A rate missing on read makes TDS `null` and lists the pairs in `surplus_missing_pairs`
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B`; after `B` was seeded, the Owner created `R8` Language course, monthly, `30.00 USD`, category `Transport`, active, unlinked (no `USD` rate). No ledger rows in `2027-01`. Caller `O`; clock `2027-01-08T10:00:00Z`.
 - **When**: `GET /budget/2027/01`.
@@ -345,7 +345,7 @@ Every rule uses this state unless it says otherwise.
 - **Then**: (a) `422` (`code == "INVALID_ENVELOPE"`), `B` unchanged. (b) `200 OK`; envelopes are listed `Rent` (0), `Utilities` (0), `Dining` (1), `Groceries` (1), with the stored `order_index` values unchanged.
 
 ### BG-39 — The Owner may change an envelope's `kind` and committed limits
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Origin**: `doc:documentation/roadmap/sprint-6/sprint_6_plan.md`
 - **Given**: Draft `B`; caller `O`; clock `2027-01-08T10:00:00Z` (read-day rate `MDL/EUR 19.40`).
 - **When**: `PUT /budget/2027/01/envelopes` with income `25000.00 MDL` and envelopes committed `Rent 6000.00` (order 0), **discretionary** `Utilities 600.00` (order 1; seeded as committed `550.00`), committed `Insurance 250.00` (order 2; seeded `194.00`), discretionary `Groceries 3000.00` (order 3), discretionary `Dining 1000.00`/90 (order 4).

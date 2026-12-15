@@ -130,6 +130,9 @@ pub enum DebtError {
 
     #[error("No stored repayment plan for strategy {strategy}")]
     PlanNotFound { strategy: Strategy },
+
+    #[error("Extra monthly budget is required when no current-month budget TDS is available")]
+    ExtraBudgetRequired { missing_pairs: Vec<String> },
 }
 
 impl From<DebtError> for DomainError {

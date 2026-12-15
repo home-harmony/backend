@@ -12,7 +12,7 @@ use infrastructure::{
     events::EventBridgePublisher,
     repositories::{
         DsqlExchangeRateRepository, DsqlFamilyRepository, DsqlLinkedObligationsReader,
-        DsqlLoanKindRepository, DsqlLoanRepository,
+        DsqlLoanKindRepository, DsqlLoanRepository, DsqlSurplusReader,
     },
 };
 
@@ -30,7 +30,8 @@ async fn main() -> Result<(), lambda_http::Error> {
     let loan_repo = Arc::new(DsqlLoanRepository::new(pool.clone()));
     let membership_reader = Arc::new(DsqlFamilyRepository::new(pool.clone()));
     let rate_reader = Arc::new(DsqlExchangeRateRepository::new(pool.clone()));
-    let obligations_reader = Arc::new(DsqlLinkedObligationsReader::new(pool));
+    let obligations_reader = Arc::new(DsqlLinkedObligationsReader::new(pool.clone()));
+    let surplus_reader = Arc::new(DsqlSurplusReader::new(pool));
     let publisher = Arc::new(EventBridgePublisher::from_env(EVENT_SOURCE).await?);
     let app = ServiceBuilder::new()
         .map_request(strip_apigw_stage_prefix)
@@ -40,6 +41,7 @@ async fn main() -> Result<(), lambda_http::Error> {
             membership_reader,
             rate_reader,
             obligations_reader,
+            surplus_reader,
             publisher,
         )));
 

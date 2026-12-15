@@ -20,7 +20,7 @@ use api::{
 use domain::{
     debt::{
         LinkedAccountBalanceReader, LinkedObligationsReader, LoanKindRepository, LoanRepository,
-        RepaymentPlanRepository,
+        RepaymentPlanRepository, SurplusReader,
     },
     family::MembershipReader,
     ledger::{ExchangeRateReader, FamilyCurrencyReader},
@@ -33,7 +33,7 @@ use crate::{app_state::AppState, handlers};
 const DENY_ALL_POLICY: RouteAccessPolicy = RouteAccessPolicy::AnyOf(&[]);
 
 /// Builds the `debt_planner_service` Axum [`Router`] for Loan Kinds and Loans endpoints.
-pub fn build_router<K, L, M, E, O, P>(state: AppState<K, L, M, E, O, P>) -> Router
+pub fn build_router<K, L, M, E, O, S, P>(state: AppState<K, L, M, E, O, S, P>) -> Router
 where
     K: LoanKindRepository + Send + Sync + 'static,
     L: LoanRepository
@@ -45,6 +45,7 @@ where
     M: MembershipReader + FamilyCurrencyReader + Send + Sync + 'static,
     E: ExchangeRateReader + Send + Sync + 'static,
     O: LinkedObligationsReader + Send + Sync + 'static,
+    S: SurplusReader + Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let router = add_loan_kind_routes(Router::new(), &state);
@@ -69,16 +70,17 @@ pub(crate) fn debt_route_policy(method: &str, path: &str) -> RouteAccessPolicy {
         .unwrap_or(DENY_ALL_POLICY)
 }
 
-fn add_loan_kind_routes<K, L, M, E, O, P>(
-    router: Router<AppState<K, L, M, E, O, P>>,
-    state: &AppState<K, L, M, E, O, P>,
-) -> Router<AppState<K, L, M, E, O, P>>
+fn add_loan_kind_routes<K, L, M, E, O, S, P>(
+    router: Router<AppState<K, L, M, E, O, S, P>>,
+    state: &AppState<K, L, M, E, O, S, P>,
+) -> Router<AppState<K, L, M, E, O, S, P>>
 where
     K: LoanKindRepository + Send + Sync + 'static,
     L: Send + Sync + 'static,
     M: MembershipReader + Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: Send + Sync + 'static,
+    S: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let kinds = "/loan-kinds";
@@ -87,32 +89,32 @@ where
         router,
         state,
         ("GET", kinds),
-        get(handlers::get_loan_kinds::<K, L, M, E, O, P>),
+        get(handlers::get_loan_kinds::<K, L, M, E, O, S, P>),
     );
     let router = family_route(
         router,
         state,
         ("POST", kinds),
-        post(handlers::post_loan_kinds::<K, L, M, E, O, P>),
+        post(handlers::post_loan_kinds::<K, L, M, E, O, S, P>),
     );
     let router = family_route(
         router,
         state,
         ("PUT", item),
-        put(handlers::put_loan_kind::<K, L, M, E, O, P>),
+        put(handlers::put_loan_kind::<K, L, M, E, O, S, P>),
     );
     family_route(
         router,
         state,
         ("DELETE", item),
-        delete(handlers::delete_loan_kind::<K, L, M, E, O, P>),
+        delete(handlers::delete_loan_kind::<K, L, M, E, O, S, P>),
     )
 }
 
-fn add_loan_collection_routes<K, L, M, E, O, P>(
-    router: Router<AppState<K, L, M, E, O, P>>,
-    state: &AppState<K, L, M, E, O, P>,
-) -> Router<AppState<K, L, M, E, O, P>>
+fn add_loan_collection_routes<K, L, M, E, O, S, P>(
+    router: Router<AppState<K, L, M, E, O, S, P>>,
+    state: &AppState<K, L, M, E, O, S, P>,
+) -> Router<AppState<K, L, M, E, O, S, P>>
 where
     K: LoanKindRepository + Send + Sync + 'static,
     L: LoanRepository
@@ -124,44 +126,46 @@ where
     M: MembershipReader + FamilyCurrencyReader + Send + Sync + 'static,
     E: ExchangeRateReader + Send + Sync + 'static,
     O: LinkedObligationsReader + Send + Sync + 'static,
+    S: SurplusReader + Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let router = family_route(
         router,
         state,
         ("GET", "/loans"),
-        get(handlers::get_loans::<K, L, M, E, O, P>),
+        get(handlers::get_loans::<K, L, M, E, O, S, P>),
     );
     let router = family_route(
         router,
         state,
         ("POST", "/loans"),
-        post(handlers::post_loans::<K, L, M, E, O, P>),
+        post(handlers::post_loans::<K, L, M, E, O, S, P>),
     );
     let router = family_route(
         router,
         state,
         ("POST", "/loans/repayment-plan/generate"),
-        post(handlers::post_generate_repayment_plan::<K, L, M, E, O, P>),
+        post(handlers::post_generate_repayment_plan::<K, L, M, E, O, S, P>),
     );
     family_route(
         router,
         state,
         ("GET", "/loans/repayment-plan"),
-        get(handlers::get_stored_repayment_plan::<K, L, M, E, O, P>),
+        get(handlers::get_stored_repayment_plan::<K, L, M, E, O, S, P>),
     )
 }
 
-fn add_loan_item_routes<K, L, M, E, O, P>(
-    router: Router<AppState<K, L, M, E, O, P>>,
-    state: &AppState<K, L, M, E, O, P>,
-) -> Router<AppState<K, L, M, E, O, P>>
+fn add_loan_item_routes<K, L, M, E, O, S, P>(
+    router: Router<AppState<K, L, M, E, O, S, P>>,
+    state: &AppState<K, L, M, E, O, S, P>,
+) -> Router<AppState<K, L, M, E, O, S, P>>
 where
     K: LoanKindRepository + Send + Sync + 'static,
     L: LoanRepository + LinkedAccountBalanceReader + Send + Sync + 'static,
     M: MembershipReader + Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: LinkedObligationsReader + Send + Sync + 'static,
+    S: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let item = "/loans/{id}";
@@ -169,44 +173,45 @@ where
         router,
         state,
         ("GET", item),
-        get(handlers::get_loan::<K, L, M, E, O, P>),
+        get(handlers::get_loan::<K, L, M, E, O, S, P>),
     );
     let router = family_route(
         router,
         state,
         ("PUT", item),
-        put(handlers::put_loan::<K, L, M, E, O, P>),
+        put(handlers::put_loan::<K, L, M, E, O, S, P>),
     );
     let router = family_route(
         router,
         state,
         ("DELETE", item),
-        delete(handlers::delete_loan::<K, L, M, E, O, P>),
+        delete(handlers::delete_loan::<K, L, M, E, O, S, P>),
     );
     let router = family_route(
         router,
         state,
         ("POST", "/loans/{id}/link"),
-        post(handlers::post_link_loan::<K, L, M, E, O, P>),
+        post(handlers::post_link_loan::<K, L, M, E, O, S, P>),
     );
     family_route(
         router,
         state,
         ("POST", "/loans/{id}/unlink"),
-        post(handlers::post_unlink_loan::<K, L, M, E, O, P>),
+        post(handlers::post_unlink_loan::<K, L, M, E, O, S, P>),
     )
 }
 
-fn add_loan_payment_routes<K, L, M, E, O, P>(
-    router: Router<AppState<K, L, M, E, O, P>>,
-    state: &AppState<K, L, M, E, O, P>,
-) -> Router<AppState<K, L, M, E, O, P>>
+fn add_loan_payment_routes<K, L, M, E, O, S, P>(
+    router: Router<AppState<K, L, M, E, O, S, P>>,
+    state: &AppState<K, L, M, E, O, S, P>,
+) -> Router<AppState<K, L, M, E, O, S, P>>
 where
     K: Send + Sync + 'static,
     L: LoanRepository + Send + Sync + 'static,
     M: MembershipReader + Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: Send + Sync + 'static,
+    S: Send + Sync + 'static,
     P: EventPublisher + Send + Sync + 'static,
 {
     let payments = "/loans/{id}/payments";
@@ -214,35 +219,36 @@ where
         router,
         state,
         ("GET", payments),
-        get(handlers::get_loan_payments::<K, L, M, E, O, P>),
+        get(handlers::get_loan_payments::<K, L, M, E, O, S, P>),
     );
     let router = family_route(
         router,
         state,
         ("POST", payments),
-        post(handlers::post_loan_payment::<K, L, M, E, O, P>),
+        post(handlers::post_loan_payment::<K, L, M, E, O, S, P>),
     );
     family_route(
         router,
         state,
         ("POST", "/loans/{id}/payments/{payment_id}/reverse"),
-        post(handlers::post_reverse_loan_payment::<K, L, M, E, O, P>),
+        post(handlers::post_reverse_loan_payment::<K, L, M, E, O, S, P>),
     )
 }
 
 /// Adds one family-scoped route whose policy comes from [`DEBT_ROUTE_POLICIES`].
-fn family_route<K, L, M, E, O, P>(
-    router: Router<AppState<K, L, M, E, O, P>>,
-    state: &AppState<K, L, M, E, O, P>,
+fn family_route<K, L, M, E, O, S, P>(
+    router: Router<AppState<K, L, M, E, O, S, P>>,
+    state: &AppState<K, L, M, E, O, S, P>,
     (method, path): (&'static str, &'static str),
-    method_router: MethodRouter<AppState<K, L, M, E, O, P>>,
-) -> Router<AppState<K, L, M, E, O, P>>
+    method_router: MethodRouter<AppState<K, L, M, E, O, S, P>>,
+) -> Router<AppState<K, L, M, E, O, S, P>>
 where
     K: Send + Sync + 'static,
     L: Send + Sync + 'static,
     M: MembershipReader + Send + Sync + 'static,
     E: Send + Sync + 'static,
     O: Send + Sync + 'static,
+    S: Send + Sync + 'static,
     P: Send + Sync + 'static,
 {
     let auth_state = FamilyAuthState {

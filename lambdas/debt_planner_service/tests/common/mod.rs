@@ -31,8 +31,8 @@ use domain::{
         DebtError, LedgerSweepClaim, LinkedAccountBalanceReader, LinkedCard, Loan, LoanKind,
         LoanKindName, LoanKindParams, LoanKindRepository, LoanName, LoanPayment,
         LoanPaymentIdempotencyPayload, LoanPaymentListFilter, LoanPaymentParams, LoanRepository,
-        LoanWithKind, PendingLedgerizationPayment, RecordLoanPaymentOutcome, RepaymentPlan,
-        RepaymentPlanRepository, Strategy, ZeroLinkedObligationsReader,
+        LoanWithKind, NoBudgetSurplusReader, PendingLedgerizationPayment, RecordLoanPaymentOutcome,
+        RepaymentPlan, RepaymentPlanRepository, Strategy, ZeroLinkedObligationsReader,
     },
     errors::DomainError,
     events::DomainEvent,
@@ -1023,6 +1023,7 @@ pub fn test_app_with_rates(
         membership,
         rate_reader,
         Arc::new(ZeroLinkedObligationsReader),
+        Arc::new(NoBudgetSurplusReader),
         spy,
     ))
 }

@@ -26,7 +26,7 @@ pub use loan_payment::{
 };
 pub use ports::{
     CurrencyPair, LedgerSweepClaim, LinkedAccountBalanceReader, LinkedObligationsReader,
-    LoanKindRepository, LoanPaymentListFilter, LoanRepository, LoanWithKind,
+    LoanKindRepository, LoanPaymentListFilter, LoanRepository, LoanWithKind, NoBudgetSurplusReader,
     PendingLedgerizationPayment, RecordLoanPaymentOutcome, RepaymentPlanRepository, SurplusReader,
     SurplusSource, SurplusView, ZeroLinkedObligationsReader, apply_linked_balances,
 };
@@ -36,8 +36,8 @@ pub use repayment::{
     RepaymentPlanCalculator, RepaymentPlanInput, Strategy,
 };
 pub use repayment_plan::{
-    PortfolioHash, PortfolioHashInput, PortfolioLoan, RepaymentPlan, RepaymentPlanParams,
-    portfolio_hash,
+    ExtraBudgetSource, PortfolioHash, PortfolioHashInput, PortfolioLoan, RepaymentPlan,
+    RepaymentPlanParams, portfolio_hash,
 };
 pub use value_objects::{AnnualInterestRate, LenderName, LoanKindName, LoanName, LoanStatus};
 

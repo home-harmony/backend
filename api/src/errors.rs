@@ -39,7 +39,7 @@ pub struct ApiError {
 }
 
 #[derive(Serialize)]
-struct ExchangeRateProblem {
+struct MissingPairsProblem {
     #[serde(flatten)]
     base: ApiError,
     missing_pairs: Vec<String>,
@@ -101,11 +101,12 @@ pub fn domain_error_response(err: DomainError) -> Response {
     let (status, code) = domain_error_status_and_code(&err);
     let base = ApiError::problem(status, code, err.to_string());
     if let DomainError::Fx(FxError::ExchangeRateUnavailable { missing_pairs })
-    | DomainError::Budget(BudgetError::ExchangeRateUnavailable { missing_pairs }) = err
+    | DomainError::Budget(BudgetError::ExchangeRateUnavailable { missing_pairs })
+    | DomainError::Debt(DebtError::ExtraBudgetRequired { missing_pairs }) = err
     {
         return problem_response(
             status,
-            ExchangeRateProblem {
+            MissingPairsProblem {
                 base,
                 missing_pairs,
             },
@@ -267,6 +268,7 @@ fn debt_status_and_code(err: &DebtError) -> (StatusCode, &'static str) {
         E::InvalidPaymentSplit { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_PAYMENT_SPLIT"),
         E::InvalidPaymentDueDay { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_PAYMENT_DUE_DAY"),
         E::InvalidPaymentDate { .. } => (S::UNPROCESSABLE_ENTITY, "INVALID_PAYMENT_DATE"),
+        E::ExtraBudgetRequired { .. } => (S::UNPROCESSABLE_ENTITY, "EXTRA_BUDGET_REQUIRED"),
     }
 }
 
@@ -373,7 +375,10 @@ mod tests {
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
             assert_eq!(content_type.as_deref(), Some("application/problem+json"));
             assert_eq!(json["code"], expected_code);
-            if expected_code == "EXCHANGE_RATE_UNAVAILABLE" {
+            if matches!(
+                expected_code,
+                "EXCHANGE_RATE_UNAVAILABLE" | "EXTRA_BUDGET_REQUIRED"
+            ) {
                 assert_eq!(json["missing_pairs"], serde_json::json!(["USD/MDL"]));
             } else {
                 assert!(json.get("missing_pairs").is_none());
@@ -911,6 +916,12 @@ mod tests {
                 missing_pairs: vec!["USD/MDL".to_owned()],
             }),
             "EXCHANGE_RATE_UNAVAILABLE",
+        ));
+        cases.push((
+            DomainError::Debt(DebtError::ExtraBudgetRequired {
+                missing_pairs: vec!["USD/MDL".to_owned()],
+            }),
+            "EXTRA_BUDGET_REQUIRED",
         ));
         cases
     }

@@ -11,8 +11,9 @@ use infrastructure::{
     db::pool::create_service_pool,
     events::EventBridgePublisher,
     repositories::{
-        DsqlBudgetRepository, DsqlCategoryRepository, DsqlExchangeRateRepository,
-        DsqlFamilyRepository, DsqlRecurringPaymentRepository,
+        DsqlBudgetLoanReader, DsqlBudgetRepository, DsqlCategoryRepository,
+        DsqlExchangeRateRepository, DsqlFamilyRepository, DsqlLinkedObligationsReader,
+        DsqlMonthlySpendingReader, DsqlRecurringPaymentRepository,
     },
 };
 
@@ -30,7 +31,10 @@ async fn main() -> Result<(), lambda_http::Error> {
     let recurring_repo = Arc::new(DsqlRecurringPaymentRepository::new(pool.clone()));
     let category_repo = Arc::new(DsqlCategoryRepository::new(pool.clone()));
     let rate_reader = Arc::new(DsqlExchangeRateRepository::new(pool.clone()));
-    let membership_reader = Arc::new(DsqlFamilyRepository::new(pool));
+    let membership_reader = Arc::new(DsqlFamilyRepository::new(pool.clone()));
+    let spending_reader = Arc::new(DsqlMonthlySpendingReader::new(pool.clone()));
+    let loan_reader = Arc::new(DsqlBudgetLoanReader::new(pool.clone()));
+    let obligations_reader = Arc::new(DsqlLinkedObligationsReader::new(pool));
     let publisher = Arc::new(EventBridgePublisher::from_env(EVENT_SOURCE).await?);
     let app = ServiceBuilder::new()
         .map_request(strip_apigw_stage_prefix)
@@ -41,6 +45,9 @@ async fn main() -> Result<(), lambda_http::Error> {
             rate_reader,
             membership_reader,
             publisher,
+            spending_reader,
+            loan_reader,
+            obligations_reader,
         )));
 
     lambda_http::run(app).await

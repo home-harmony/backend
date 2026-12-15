@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use domain::{
     debt::{
-        PlanResult, PortfolioHash, RepaymentPlan, RepaymentPlanParams, RepaymentPlanRepository,
-        Strategy,
+        ExtraBudgetSource, PlanResult, PortfolioHash, RepaymentPlan, RepaymentPlanParams,
+        RepaymentPlanRepository, Strategy,
     },
     errors::DomainError,
     shared_kernel::{CurrencyCode, FamilyId, NonNegativeMoney, PlanId},
@@ -22,12 +22,13 @@ use domain::{
 use super::loan_repository::DsqlLoanRepository;
 
 const INSERT_PLAN_SQL: &str = "INSERT INTO debt_repayment_plans ( \
-        id, family_id, strategy, extra_budget_value, extra_budget_currency, plan_currency, \
-        portfolio_hash, generated_at, estimated_payoff_date, interest_saved_value, projection \
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)";
+        id, family_id, strategy, extra_budget_value, extra_budget_currency, extra_budget_source, \
+        plan_currency, portfolio_hash, generated_at, estimated_payoff_date, interest_saved_value, \
+        projection \
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)";
 
 const FIND_LATEST_PLAN_SQL: &str = "SELECT id, family_id, extra_budget_value, \
-        extra_budget_currency, portfolio_hash, generated_at, projection \
+        extra_budget_currency, extra_budget_source, portfolio_hash, generated_at, projection \
      FROM debt_repayment_plans \
      WHERE family_id = $1 AND strategy = $2 \
      ORDER BY generated_at DESC, id DESC \
@@ -39,6 +40,7 @@ struct PlanRow {
     family_id: Uuid,
     extra_budget_value: Decimal,
     extra_budget_currency: String,
+    extra_budget_source: String,
     portfolio_hash: String,
     generated_at: DateTime<Utc>,
     projection: Value,
@@ -90,6 +92,7 @@ async fn attempt_insert_plan(
         .bind(plan.strategy().as_str())
         .bind(plan.extra_budget().amount())
         .bind(plan.extra_budget().currency().as_str())
+        .bind(plan.extra_budget_source().as_str())
         .bind(plan.plan_currency().as_str())
         .bind(plan.portfolio_hash().as_str())
         .bind(plan.generated_at())
@@ -113,11 +116,13 @@ fn reconstitute_plan(row: PlanRow) -> Result<RepaymentPlan, DomainError> {
     let result: PlanResult = serde_json::from_value(row.projection)
         .map_err(|err| internal_err("Invalid persisted repayment plan projection", err))?;
     let currency = CurrencyCode::try_new(row.extra_budget_currency.trim())?;
+    let extra_budget_source = ExtraBudgetSource::try_from_str(row.extra_budget_source.trim())?;
     Ok(RepaymentPlan::from_params(RepaymentPlanParams {
         id: PlanId::try_from_uuid(row.id)
             .map_err(|err| internal_err("Invalid persisted plan id", err))?,
         family_id: FamilyId::from_uuid_unchecked(row.family_id),
         extra_budget: NonNegativeMoney::new(row.extra_budget_value, currency)?,
+        extra_budget_source,
         portfolio_hash: PortfolioHash::try_from_hex(row.portfolio_hash.trim())?,
         generated_at: row.generated_at,
         result,
