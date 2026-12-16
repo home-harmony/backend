@@ -87,7 +87,11 @@
 
 *None open.*
 
-**Decided by the human** (2026-12-14, all as recommended):
+---
+
+## Decisions
+
+**Decided by the human** (2026-12-14, all as recommended; moved here from Open Questions when Sprint 6 `LD` rules turned `Approved`):
 
 - **Sprint 6 Q2 (record-time names)**: (`LD-34`, `LD-40`) `RecurringPaymentRecorded` carries `recurring_payment_name` and `GoalContributionRecorded` carries `goal_name` (the name at record time); the ledger row's `description` is that name, as loan-payment rows take the loan name (`LD-28`).
 - **Sprint 6 Q4 (reversal event fields)**: (`LD-37`, `LD-44`) the reversal events keep the `LoanPaymentReversalLedgerized` field set; no `category_id` and no `TransactionReversed`. Budget `spent` reads ledger rows (the `Reversal` row keeps `category_id`), not events.

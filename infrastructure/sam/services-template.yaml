@@ -474,7 +474,8 @@ Resources:
             Method: POST
 
   # ─── Monthly Budget Microservice Lambda (Sprint 6, S6-P0-2, ADR-0013) ───────
-  # B0 skeleton: routes are authorized by BUDGET_ROUTE_POLICIES and answer 501 until B3–B4.
+  # Routes are authorized by BUDGET_ROUTE_POLICIES (B3–B4); publishes BudgetDraftCreated /
+  # BudgetApproved (source familyledger.budget_service).
   FamilyLedgerBudgetServiceFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -814,7 +815,7 @@ Resources:
     DependsOn: LedgerEventsQueueConsumePolicy
     Properties:
       FunctionName: !Sub "familyledger-ledger-events-${Environment}"
-      Description: "Ledgerizes loan payment and recurring payment record events (and reversals) into immutable ledger transactions"
+      Description: "Ledgerizes loan payment, recurring payment record, and goal contribution events (and reversals) into immutable ledger transactions"
       CodeUri: ../../target/lambda/ledger_events/
       Handler: bootstrap
       Timeout: 30
