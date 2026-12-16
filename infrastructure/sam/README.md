@@ -5,7 +5,7 @@ This directory contains Infrastructure-as-Code (IaC) templates for AWS SAM follo
 | Stack Name | Template File | Config File | Description | Idle Cost |
 | :--- | :--- | :--- | :--- | :--- |
 | `familyledger-core-dev` | `template.yaml` | `samconfig.toml` | Cognito User Pool (identity only; tenant context via `X-Family-Id`; optional MFA, `PreventUserExistenceErrors`, token revocation), optional Google IdP, `CognitoPreSignUpFunction` (safe account linking), Web Client, S3 SPA Bucket, CloudFront CDN with `FamilyLedgerSecurityHeadersPolicy` (HSTS, CSP, frame/nosniff) | **$0.00** |
-| `familyledger-data-dev` | `data-stream-template.yaml` | `samconfig-data.toml` | Custom EventBridge Event Bus (`familyledger-events-dev`), least-privilege IAM Execution Roles (`FamilyLedgerServiceRole`, `FamilyLedgerMigrationRunnerRole`), and `FamilyLedgerMigrateRunnerFunction` (`familyledger-migrate-dev`) | **$0.00** |
+| `familyledger-data-dev` | `data-stream-template.yaml` | `samconfig-data.toml` | Custom EventBridge Event Bus (`familyledger-events-dev`), least-privilege IAM Execution Roles (`FamilyLedgerServiceRole`, `FamilyLedgerWorkerRole`, `FamilyLedgerFxFetcherRole`, `FamilyLedgerMigrationRunnerRole`), and `FamilyLedgerMigrateRunnerFunction` (`familyledger-migrate-dev`) | **$0.00** |
 | `familyledger-services-dev` | `services-template.yaml` | `samconfig-services.toml` | API Gateway HTTP API (`CognitoJwtAuthorizer`, `X-Family-Id` CORS, default route throttling: burst 100 / rate 50), 7 stateless Rust HTTP Lambdas (`family_service`, `accounts_service`, `ledger_service`, `debt_planner_service`, `recurring_service`, `budget_service`, `planning_service` — 61 routes total — with `DSQL_USER=familyledger_app`, importing exports from `core` and `data`), and 6 async/scheduled workers (`snapshot_worker`, `ledger_events`, `debt_events`, `recurring_events`, `planning_events`, `exchange_rate_fetcher` with SQS queues, DLQs, EventBridge rules, CloudWatch alarms, and Scheduler jobs) | **$0.00** |
 
 > [!NOTE]
@@ -45,7 +45,7 @@ cargo lambda build --release --arm64 --package migrate_runner
 
 # 2. From backend/infrastructure/sam/: validate and deploy
 sam validate -t data-stream-template.yaml --lint
-sam deploy --template-file data-stream-template.yaml --config-file samconfig-data.toml --capabilities CAPABILITY_NAMED_IAM --no-confirm-changeset
+sam deploy --template-file data-stream-template.yaml --config-file samconfig-data.toml --capabilities CAPABILITY_NAMED_IAM --parameter-overrides "Environment=dev DsqlClusterIdentifier=<DSQL_ID>" --no-confirm-changeset
 
 # 3. Invoke the migration runner against Aurora DSQL & verify report
 aws lambda invoke --function-name familyledger-migrate-dev --region us-east-1 --log-type Tail --cli-binary-format raw-in-base64-out --payload '{}' target/migrate-response.json
@@ -87,7 +87,7 @@ cargo lambda build --release --arm64 --package exchange_rate_fetcher
 
 # 2. From backend/infrastructure/sam/: validate and deploy (exports ApiGatewayUrl)
 sam validate -t services-template.yaml --lint
-sam deploy --template-file services-template.yaml --config-file samconfig-services.toml --no-confirm-changeset
+sam deploy --template-file services-template.yaml --config-file samconfig-services.toml --parameter-overrides "Environment=dev DsqlClusterIdentifier=<DSQL_ID> CoreStackName=familyledger-core-dev DataStackName=familyledger-data-dev" --no-confirm-changeset
 ```
 
 > [!NOTE]
@@ -102,8 +102,8 @@ sam deploy --template-file services-template.yaml --config-file samconfig-servic
 > [!NOTE]
 > **Event-driven ledger choreography workers (`ledger_events`, `debt_events`, `recurring_events`, `planning_events`, ADR-0009)**: Built from `--package ledger_service` (`target/lambda/ledger_events/`), `--package debt_planner_service` (`target/lambda/debt_events/`), `--package recurring_service` (`target/lambda/recurring_events/`), and `--package planning_service` (`target/lambda/planning_events/`). `LedgerLoanPaymentEventsRule` routes `LoanPaymentRecorded` / `LoanPaymentReversed`, `RecurringPaymentRecorded` / `RecurringPaymentRecordReversed`, and `GoalContributionRecorded` / `GoalContributionReversed` to `LedgerEventsQueue`. `ledger_events` answers with `LoanPaymentLedgerized` / `LoanPaymentReversalLedgerized` (routed to `DebtEventsQueue`), `RecurringPaymentLedgerized` / `RecurringPaymentReversalLedgerized` (routed to `RecurringEventsQueue`), and `GoalContributionLedgerized` / `GoalContributionReversalLedgerized` (routed to `PlanningEventsQueue`); all four queues have 14-day DLQs + CloudWatch alarms. Each consumer bin also runs on a `rate(15 minutes)` Scheduler job (`{"job":"reconciliation_sweep"}`) that republishes pending events >= 10 min and emits EMF metrics under `FamilyLedger/Debt` (`StalePendingLoanPayments`, `FailedLoanPaymentLedgerizations`), `FamilyLedger/Recurring` (`StalePendingRecurringRecords`, `FailedRecurringRecordLedgerizations`), and `FamilyLedger/Planning` (`StalePendingGoalContributions`, `FailedGoalContributionLedgerizations`). Operations: [§4.8 of the main runbook](../../../documentation/deployment/aws-deployment-and-teardown.md#48-choreography-dlqs--reconciliation-sweep-operations-ledger_events-debt_events-recurring_events--planning_events).
 
-> [!WARNING]
-> **Scrub before publishing**: `samconfig-data.toml` and `samconfig-services.toml` contain the dev DSQL cluster ID (matching the Sprint 1 convention for this private repo). Replace it with a placeholder before making the repository public.
+> [!NOTE]
+> **No real IDs in `samconfig-*.toml`**: `samconfig-data.toml` and `samconfig-services.toml` store `<YOUR_DSQL_CLUSTER_ID>` placeholders. Always pass the real `DsqlClusterIdentifier` via `--parameter-overrides` (or use `deploy.sh` / `deploy.ps1`) and never commit live AWS IDs.
 
 ---
 

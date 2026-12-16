@@ -474,7 +474,7 @@ async fn set_reversed(
 async fn set_bookkeeping(
     pool: &PgPool,
     id: GoalContributionId,
-    (attempts, last_repub, failed): (i32, Option<DateTime<Utc>>, Option<DateTime<Utc>>),
+    (attempts, last_repub, failed): (i16, Option<DateTime<Utc>>, Option<DateTime<Utc>>),
 ) -> Result<()> {
     sqlx::query(
         "UPDATE goal_contributions SET ledger_attempts = $2, last_republished_at = $3, ledger_failed_at = $4 WHERE id = $1",
@@ -491,8 +491,8 @@ async fn set_bookkeeping(
 async fn bookkeeping(
     pool: &PgPool,
     id: GoalContributionId,
-) -> Result<(i32, Option<DateTime<Utc>>, Option<DateTime<Utc>>)> {
-    let row = sqlx::query_as::<_, (i32, Option<DateTime<Utc>>, Option<DateTime<Utc>>)>(
+) -> Result<(i16, Option<DateTime<Utc>>, Option<DateTime<Utc>>)> {
+    let row = sqlx::query_as::<_, (i16, Option<DateTime<Utc>>, Option<DateTime<Utc>>)>(
         "SELECT ledger_attempts, last_republished_at, ledger_failed_at FROM goal_contributions WHERE id = $1",
     )
     .bind(id.into_inner())
